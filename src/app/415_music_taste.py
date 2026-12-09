@@ -95,9 +95,10 @@ def _music_taste_forget(user_id):
 
 
 def _delete_music_taste_of(user_id):
-    """Delete a user's listening history, taste, hides, spotlight and prefs rows
-    (account deletion; the caller commits)."""
-    for model in (MusicListen, MusicAffinity, MusicHide, MusicSpotlightSeen, MusicUserPref):
+    """Delete a user's listening history, taste, hides, spotlight, prefs, catalog
+    requests and followed artists (account deletion; the caller commits)."""
+    for model in (MusicListen, MusicAffinity, MusicHide, MusicSpotlightSeen, MusicUserPref, MusicRequest,
+                  MusicArtistFollow):
         model.query.filter(model.user_id == user_id).delete(synchronize_session=False)
     _music_taste_forget(user_id)
 
@@ -1149,7 +1150,7 @@ def _music_build_foryou(user_id, now, ttl):
 
 
 @app.route('/music/api/foryou')
-@limiter.limit(music_api_rate_limit)
+@limiter.limit(music_api_rate_limit, deduct_when=_count_uncached_thumbnail)  # a 304 revalidation is free
 @_music_required
 def music_api_foryou():
     """Home's personal part: spotlight, new_for_you, recent (docs/music-taste.md

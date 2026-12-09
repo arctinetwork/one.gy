@@ -2,14 +2,16 @@
 {% block title %}Music{% endblock %}
 {% set nav_active = 'music' %}
 {% set ui_v2 = true %}
+{% block head_early %}{% if not music_disabled %}
+{# Home data (library + For you) is fetched before the stylesheets and scripts load (music.js takes MU_HOME, MU_FORYOU) when Home is what opens: not for a deep link, another saved view, or an update reload that reopens another view (core.js onegy_update_resume) #}
+<script nonce="{{ csp_nonce }}">try { var muAt = sessionStorage.getItem('onegy_music_at'), muR = JSON.parse(sessionStorage.getItem('onegy_update_resume') || 'null'), muH = { headers: { 'X-Requested-With': 'XMLHttpRequest' } }; if (!/^#(catalog-)?(album|artist):/.test(location.hash) && (!muAt || muAt === '["home"]') && !(muR && muR.music && muR.music[0] !== 'home')) { window.MU_HOME = fetch('/music/api/home', muH); window.MU_FORYOU = fetch('/music/api/foryou', muH) } } catch (e) {}</script>
+{% endif %}{% endblock %}
 {% block head_extra %}<link rel="stylesheet" href="{{ versioned_static('music-library.css') }}">
 {% if not music_disabled %}
 {# Weights the library uses on first paint; same unversioned URLs as core.css's @font-face rules #}
 <link rel="preload" href="{{ url_for('static', filename='vendor/fonts/inter-latin-500-normal.woff2') }}" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="{{ url_for('static', filename='vendor/fonts/inter-latin-700-normal.woff2') }}" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="{{ url_for('static', filename='vendor/fonts/jetbrains-mono-latin-400-normal.woff2') }}" as="font" type="font/woff2" crossorigin>
-{# Home data (library + For you) is fetched while the scripts load (music.js takes MU_HOME, MU_FORYOU) when Home is what opens #}
-<script nonce="{{ csp_nonce }}">try { var muAt = sessionStorage.getItem('onegy_music_at'), muH = { headers: { 'X-Requested-With': 'XMLHttpRequest' } }; if (!/^#(album|artist):/.test(location.hash) && (!muAt || muAt === '["home"]')) { window.MU_HOME = fetch('/music/api/home', muH); window.MU_FORYOU = fetch('/music/api/foryou', muH) } } catch (e) {}</script>
 {% endif %}{% endblock %}
 
 {% block content %}
@@ -91,6 +93,7 @@
           <svg class="mu-lib-playing" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9.5h3.2L11.5 6v12l-4.3-3.5H4z" fill="currentColor"/><path d="M15 9.2a4 4 0 0 1 0 5.6M17.8 6.6a7.6 7.6 0 0 1 0 10.8"/></svg>
         </button>
         <div id="muRailPlaylists"></div>
+        <div id="muRailFollows"></div>
       </nav>
       {% else %}
       <div class="mu-lib-head"><h2 class="mu-lib-title">Your library</h2></div>
@@ -168,7 +171,8 @@ var MUSIC_DISABLED = {{ 'true' if music_disabled else 'false' }};
 var MU_BOOT = {{ music_boot|tojson }};
 try { if (!MUSIC_DISABLED) localStorage.setItem('onegy_last_page', JSON.stringify({ page: '/music' })) } catch(e) {}</script>
 {% if not music_disabled %}
-{# crypto.js loads with the first encrypted track (music-player-playback.js) #}
+{# crypto.js loads with the first encrypted track (music-player-playback.js); music-catalog.js defines what music.js calls at boot #}
+<script src="{{ versioned_static('music-catalog.js') }}" defer></script>
 <script src="{{ versioned_static('music.js') }}" defer></script>
 {% endif %}
 {% endblock %}

@@ -27,7 +27,6 @@ def _load_parts():
         '020_http.py',
         '030_sources.py',
         '035_youtube.py',
-        '040_normalize.py',
         '050_library.py',
         '060_identity.py',
         '070_jobs.py',

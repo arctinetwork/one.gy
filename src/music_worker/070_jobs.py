@@ -21,7 +21,8 @@ def jobs_upsert(rows):
     """Queue wanted songs. rows: dicts with dedupe_key, norm_key, artist_dz,
     src_dz (optional), payload, bucket, priority. A finished key keeps its state;
     an open job takes the new score; a job skipped because it was blocked or no
-    longer wanted is queued again. Returns how many were new or revived."""
+    longer wanted is queued again. A user request (bucket 0) keeps its bucket and
+    score when discovery finds it again. Returns how many were new or revived."""
     if not rows:
         return 0
     with app.app_context():
@@ -45,6 +46,11 @@ def jobs_upsert(rows):
                 continue
             revive = job.state == 'skipped' and job.error_code in REVIVABLE
             if not revive and job.state not in OPEN_STATES:
+                continue
+            if job.bucket == 0 and row['bucket'] != 0:
+                if revive:
+                    job.state, job.error_code, job.run_after, job.updated_at = 'ready', None, None, t
+                    created += 1
                 continue
             payload = json.loads(job.payload)
             payload.update({k: row['payload'][k] for k in SCORE_FIELDS if k in row['payload']})
@@ -82,15 +88,17 @@ def jobs_of_source(src_dz):
 
 
 def jobs_refresh(updates, cfg, weights):
-    """Re-score open jobs a scan found again. updates: {job id: scoring fields
-    (merge_score)}. weights: {deezer id: artist weight}."""
+    """Re-score open jobs a scan found again (user requests, bucket 0, keep
+    theirs). updates: {job id: scoring fields (merge_score)}. weights: {deezer
+    id: artist weight}."""
     if not updates:
         return
     today = now().strftime('%Y-%m-%d')
     with app.app_context():
         ids = list(updates)
         for start in range(0, len(ids), 500):
-            for job in MusicJob.query.filter(MusicJob.id.in_(ids[start:start + 500]), MusicJob.state.in_(OPEN_STATES)):
+            for job in MusicJob.query.filter(MusicJob.id.in_(ids[start:start + 500]), MusicJob.state.in_(OPEN_STATES),
+                                             MusicJob.bucket > 0):
                 payload = merge_score(json.loads(job.payload), updates[job.id], cfg)
                 job.payload = json.dumps(payload)
                 job.bucket, job.priority = job_score(payload, weights.get(job.src_dz or job.artist_dz, 1.0), cfg, today)
@@ -98,28 +106,36 @@ def jobs_refresh(updates, cfg, weights):
         db.session.commit()
 
 
-def jobs_skip(job_ids, code):
-    """Skip not-yet-leased jobs: 'blocked' or 'unwanted' (queued again when wanted)."""
+def jobs_skip(job_ids, code, requests=False):
+    """Skip not-yet-leased jobs: 'blocked' or 'unwanted' (queued again when wanted).
+    User requests (bucket 0) only with requests=True (the artist is blocked)."""
     if not job_ids:
         return 0
     n = 0
     ids = list(job_ids)
     with app.app_context():
         for start in range(0, len(ids), 500):
-            n += MusicJob.query.filter(MusicJob.id.in_(ids[start:start + 500]), MusicJob.state == 'ready').update(
+            query = MusicJob.query.filter(MusicJob.id.in_(ids[start:start + 500]), MusicJob.state == 'ready')
+            if not requests:
+                query = query.filter(MusicJob.bucket > 0)
+            n += query.update(
                 {MusicJob.state: 'skipped', MusicJob.error_code: code}, synchronize_session=False)
         db.session.commit()
     return n
 
 
-def jobs_lease(limit=1):
-    """Lease up to `limit` ready acquire jobs, highest score first."""
+def jobs_lease(limit=1, requests_only=False):
+    """Lease up to `limit` ready acquire jobs, highest score first; only user
+    requests (bucket 0) with requests_only."""
     with app.app_context():
         t = now()
         query = MusicJob.query.filter(
             MusicJob.state == 'ready', MusicJob.kind == 'acquire',
             db.or_(MusicJob.run_after.is_(None), MusicJob.run_after <= t),
-        ).order_by(MusicJob.priority.desc(), MusicJob.id.desc()).limit(limit)  # id desc: ix_music_job_lease serves the order
+        )
+        if requests_only:
+            query = query.filter(MusicJob.bucket == 0)
+        query = query.order_by(MusicJob.priority.desc(), MusicJob.id.desc()).limit(limit)  # id desc: ix_music_job_lease serves the order
         if db.engine.dialect.name in ('mysql', 'mariadb'):
             query = query.with_for_update(skip_locked=True)
         leased = []

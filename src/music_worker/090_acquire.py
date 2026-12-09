@@ -1,6 +1,7 @@
 # Acquisition (plan section 11): song card -> identity check -> YouTube Music
 # match -> audio-only download -> verification gates -> art, lyrics, genres ->
-# publish. A song is published only after every gate passes.
+# publish. A song is published only after every gate passes. User requests
+# (bucket 0) publish with the Deezer cover and get the other extras after.
 
 ALBUM_MATCH_MIN = 0.85
 ALBUM_MATCH_LEAD = 0.10
@@ -140,12 +141,13 @@ def _probe(path):
     return json.loads(result.stdout)
 
 
-def download_and_verify(card, video_id, preview_fp, confidence, strict):
+def download_and_verify(card, video_id, preview_fp, confidence, strict, priority=False):
     """Download one audio-only stream and run the gates (plan 11.5). Returns the
-    audio dict for lib_publish; the file sits in a private folder under tmp/."""
+    audio dict for lib_publish; the file sits in a private folder under tmp/.
+    priority: a user request (next download slot)."""
     work = tempfile.mkdtemp(dir=TMP_DIR)
     try:
-        path = ytdlp_download(video_id, work)
+        path = ytdlp_download(video_id, work, priority)
         probe = _probe(path)
         streams = probe.get('streams') or []
         audio_streams = [s for s in streams if s.get('codec_type') == 'audio']
@@ -159,13 +161,16 @@ def download_and_verify(card, video_id, preview_fp, confidence, strict):
         if abs(duration - card['duration']) > (1 if strict else DURATION_TOLERANCE_S) + 1:
             raise AcquireError('duration_mismatch', f'{duration:.1f}s vs {card["duration"]}s')
         full_fp = fingerprint(path)
-        ber = None
+        ber = offset = None
         if preview_fp is not None:
-            ber = best_ber(preview_fp, full_fp)
+            ber, offset = best_match(preview_fp, full_fp)
             if FP_MATCH_BER <= ber <= FP_REJECT_BER:
                 second = preview_fingerprint(itunes_preview_url(card['artist']['name'], card['title'], card['duration']))
                 if second is not None:
-                    ber = min(ber, best_ber(second, full_fp))
+                    second_ber = best_ber(second, full_fp)
+                    if second_ber < ber:
+                        # The offset found is the iTunes preview's; the app plays Deezer's.
+                        ber, offset = second_ber, None
             if ber >= FP_MATCH_BER:
                 raise AcquireError('fp_mismatch', f'{video_id} BER {ber:.3f}')
         elif confidence < 0.9:
@@ -186,7 +191,8 @@ def download_and_verify(card, video_id, preview_fp, confidence, strict):
         return {'path': out, 'work': work, 'ext': ext, 'codec': codec, 'size': size,
                 'bitrate': int(float((probe.get('format') or {}).get('bit_rate') or 0)) or int(size * 8 / max(duration, 1)),
                 'duration_ms': int(duration * 1000), 'sha256': digest.hexdigest(), 'video_id': video_id,
-                'fp_ber': ber, 'confidence': round(confidence * (1 - (ber or 0)), 3)}
+                'fp_ber': ber, 'confidence': round(confidence * (1 - (ber or 0)), 3),
+                'preview_offset_ms': frames_ms(offset) if offset is not None else None}
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
@@ -216,20 +222,24 @@ def _image(urls):
     return None
 
 
-def gather_extras(card, album):
-    """Album art, artist images, lyrics and genres (plan section 12).
+def _itunes_cover_url(album):
+    try:
+        return itunes_cover_url(album.get('upc'))
+    except (SourceError, SourcePaused) as e:
+        log(f'iTunes cover lookup skipped: {str(e)[:200]}')
+        return None
+
+
+def gather_extras(card, album, cover=True):
+    """Album art, artist images, lyrics and genres (plan section 12). cover:
+    look up album art when the album has none.
 
     Runs after the audio is verified, so every extra is best effort: a failed
     or rate-limited lookup only drops that extra. A SourcePaused is not lost:
     the source's limiter already holds the pause for later calls."""
-    cover = None
-    if not lib_has_cover(album['id']):
-        try:
-            itunes = itunes_cover_url(album.get('upc'))
-        except (SourceError, SourcePaused) as e:
-            log(f'iTunes cover lookup skipped: {str(e)[:200]}')
-            itunes = None
-        cover = _image([('itunes', itunes), ('deezer', album.get('cover_xl'))])
+    cover_image = None
+    if cover and not lib_has_cover(album['id']):
+        cover_image = _image([('itunes', _itunes_cover_url(album)), ('deezer', album.get('cover_xl'))])
     artist_images = {}
     for dz_id, _name, _role in card['artists']:
         if not lib_has_artist_image(dz_id):
@@ -250,7 +260,20 @@ def gather_extras(card, album):
     except (SourceError, SourcePaused) as e:
         log(f'lyrics lookup skipped: {str(e)[:200]}')
     genres = [g['name'] for g in (album.get('genres') or {}).get('data') or []]
-    return {'cover': cover, 'artist_images': artist_images, 'lyrics': lyrics, 'genres': genres}
+    return {'cover': cover_image, 'artist_images': artist_images, 'lyrics': lyrics, 'genres': genres}
+
+
+def _extras_after_publish(song_id, card, album, had_cover):
+    """A request was published with the Deezer cover only: add the iTunes cover
+    (when the album had none before), artist images and lyrics. Never fails
+    the job, which is already done."""
+    try:
+        extras = gather_extras(card, album, cover=False)
+        if not had_cover:
+            extras['cover'] = _image([('itunes', _itunes_cover_url(album))])
+        lib_add_extras(song_id, card, album, extras)
+    except Exception as e:
+        log(f'song {song_id}: extras after publish skipped: {str(e)[:200]}')
 
 
 def _finish_published(job_id, song_id):
@@ -289,17 +312,27 @@ def acquire(job):
         video_id, confidence, strict = find_candidate(card, album, deny)
         if not job_renew(job['id']):
             return
-        audio = download_and_verify(card, video_id, preview_fp, confidence, strict)
+        request = job['bucket'] == 0
+        audio = download_and_verify(card, video_id, preview_fp, confidence, strict, request)
         if not job_renew(job['id']):
             return
-        extras = gather_extras(card, album)
-        if not job_renew(job['id']):
-            return
+        if request:
+            # A user is waiting: publish with the Deezer cover, the rest follows.
+            had_cover = lib_has_cover(album['id'])
+            extras = {'cover': None if had_cover else _image([('deezer', album.get('cover_xl'))]),
+                      'artist_images': {}, 'lyrics': None,
+                      'genres': [g['name'] for g in (album.get('genres') or {}).get('data') or []]}
+        else:
+            extras = gather_extras(card, album)
+            if not job_renew(job['id']):
+                return
         song_id = lib_publish(card, album, audio, extras)
         _finish_published(job['id'], song_id)
         ber = f'{audio["fp_ber"]:.3f}' if audio['fp_ber'] is not None else 'n/a'
         log(f'added {card["artist"]["name"]} - {card["title"]} (P{job["bucket"]}, {audio["codec"]} '
             f'{audio["bitrate"] // 1000} kbps, BER {ber})')
+        if request:
+            _extras_after_publish(song_id, card, album, had_cover)
     except SourcePaused as e:
         job_park(job['id'], resume_at(e))
     except Duplicate as e:

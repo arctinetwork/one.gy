@@ -14,6 +14,8 @@
   var SS_AT = 'onegy_music_at', SS_SCROLL = 'onegy_music_scroll', restoreScroll = 0
   var $ = function (id) { return document.getElementById(id) }
   var view, railEl
+  // music-catalog.js hooks (window.MuCatalog, set at boot): catalog rows, cards, pages and search
+  var CAT = null
 
   function esc (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] }) }
   function csrf () { var m = document.querySelector('meta[name="csrf-token"]'); return m ? m.getAttribute('content') : (window.CSRF || '') }
@@ -29,9 +31,15 @@
     p.catch(function () { if (cache.get(u) === entry) cache.delete(u) })
     return p
   }
-  function jgetCached (u) {
+  function jgetCached (u, signal) {
     var hit = cache.get(u)
-    return hit && Date.now() - hit.at < CACHE_MS ? hit.p : cachePut(u, jget(u))
+    return hit && Date.now() - hit.at < CACHE_MS ? hit.p : cachePut(u, jget(u, signal))
+  }
+  // The user's own lists (Liked songs, playlists) are kept the same way; a change drops
+  // its entry (u), or all of them (no u).
+  function uncache (u) {
+    if (u) { cache.delete(u); return }
+    cache.forEach(function (_, k) { if (/^\/music\/api\/(liked-songs|playlist\/)/.test(k)) cache.delete(k) })
   }
   // The page starts the home fetch while the scripts load (music.html)
   if (window.MU_HOME) cachePut('/music/api/home', window.MU_HOME.then(function (r) { if (!r.ok) throw new Error('/music/api/home'); return r.json() }))
@@ -48,7 +56,8 @@
   var ICON_SPEAKER = '<svg class="mu-lib-playing" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9.5h3.2L11.5 6v12l-4.3-3.5H4z" fill="currentColor"/><path d="M15 9.2a4 4 0 0 1 0 5.6M17.8 6.6a7.6 7.6 0 0 1 0 10.8"/></svg>'
 
   // size: 96 | 160 | 320 | 640 serves a small WebP (rows, tiles, cards, hero art); none: the original
-  function coverUrl (p, size) { if (!p) return ''; var id = String(p).replace('covers/', '').replace('artists/', '').replace('.jpg', ''); return '/music/cover/' + encodeURIComponent(id) + (size ? '?s=' + size : '') }
+  // Catalog covers (cover_url, same-origin proxy) are used as they are
+  function coverUrl (p, size) { if (!p) return ''; if (/^\/music\/catalog\/cover\?/.test(p)) return p; var id = String(p).replace('covers/', '').replace('artists/', '').replace('.jpg', ''); return '/music/cover/' + encodeURIComponent(id) + (size ? '?s=' + size : '') }
   // eager: the page's main image (hero art), fetched first instead of lazily
   function cover (p, cls, size, eager) {
     if (p) return '<img class="' + (cls || '') + '" src="' + esc(coverUrl(p, size)) + '" alt=""' + (eager ? ' fetchpriority="high"' : ' loading="lazy" decoding="async"') + '>'
@@ -90,7 +99,8 @@
     // Re-map index to the filtered array by position (ids may repeat)
     var playable = [], start = index < 0 ? 0 : -1
     tracks.forEach(function (t, i) {
-      if (t.available === false) return
+      // Catalog songs play a preview instead (music-catalog.js), never in the queue
+      if (t.available === false || String(t.id).indexOf('dz:') === 0) return
       if (i === index) start = playable.length
       playable.push(toPlayable(t, albumName))
     })
@@ -110,8 +120,8 @@
     var i = key.indexOf(':'), kind = i < 0 ? key : key.slice(0, i), id = encodeURIComponent(key.slice(i + 1))
     try {
       if (kind === 'album') { var r = await jgetCached('/music/api/album/' + id), a = r.album || r; playList(r.tracks || a.tracks || [], -1, a.name, key) }
-      else if (kind === 'playlist') { var p = await jget('/music/api/playlist/' + id); playList(p.songs || p.tracks || [], -1, '', key) }
-      else if (kind === 'liked') { var l = await jget('/music/api/liked-songs'); playList(Array.isArray(l) ? l : (l.songs || []), -1, '', key) }
+      else if (kind === 'playlist') { var p = await jgetCached('/music/api/playlist/' + id); playList(p.songs || p.tracks || [], -1, '', key) }
+      else if (kind === 'liked') { var l = await jgetCached('/music/api/liked-songs'); playList(Array.isArray(l) ? l : (l.songs || []), -1, '', key) }
       else if (kind === 'artist') { var ar = await jgetCached('/music/api/artist/' + id); playList(ar.songs || [], -1, '', key) }
     } catch (e) { toast('COULD NOT START PLAYBACK', 'error') }
   }
@@ -136,6 +146,7 @@
   }
   function setLiked (id, liked) {
     if (liked) S.likes.add(id); else S.likes.delete(id)
+    uncache('/music/api/liked-songs')
     syncHearts()
     syncPlayerHeart(id)
     updateLikedCount()
@@ -154,6 +165,7 @@
         var res = await r.json()
         if (typeof res.liked !== 'boolean') throw new Error('like')
         if (likeMutations[id] === mutation) setLiked(id, res.liked)
+        if (res.liked && CAT) CAT.watch(id)   // a catalog song: the server requested it
       } catch (e) {
         if (likeMutations[id] === mutation) setLiked(id, !want)
         toast('COULD NOT UPDATE LIKE', 'error')
@@ -167,7 +179,9 @@
     try {
       var r = await fetch('/music/api/playlist/' + encodeURIComponent(playlistId) + '/songs', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf(), 'X-Requested-With': 'XMLHttpRequest' }, body: JSON.stringify({ action: 'add', song_id: songId }) })
       if (!r.ok) throw new Error('add')
+      uncache('/music/api/playlist/' + encodeURIComponent(playlistId))
       toast('ADDED TO PLAYLIST', 'success')
+      if (CAT) CAT.watch(songId)
     } catch (e) { toast('COULD NOT ADD TO PLAYLIST', 'error') }
   }
   function addToPlaylistMenu (songId, button) {
@@ -190,9 +204,14 @@
   function currentTrackId () { return (typeof MusicPlayer !== 'undefined' && MusicPlayer.getCurrentTrackId) ? MusicPlayer.getCurrentTrackId() : null }
   // Level meter of the current row (music-library.css), added to that row only
   var EQ = '<span class="mu-eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>'
+  // What the page last showed (playing, current song, list playing from), so an
+  // unchanged player event (a mirror reports every poll) skips the rescan
+  var synced = ''
+  function playState () { return isPlaying() + ' ' + currentTrackId() + ' ' + (playing && playing.key) }
   // Current row, its level meter, and every play button ([data-ctx]) follow the player
   function syncPlaying () {
     if (!view) return
+    synced = playState()
     var id = currentTrackId(), on = isPlaying()
     view.classList.toggle('is-paused', !on)
     view.querySelectorAll('.mu-track').forEach(function (r) {
@@ -260,13 +279,19 @@
     return tintCache.get(url)
   }
   // Page wash follows the open view (url: a cover as shown); null falls back to the theme accent.
-  // The sticky title bar takes the same colour (--mu-bar on the main panel).
+  // The sticky title bar takes the same colour (--mu-bar on the bar only, so the view is not restyled).
+  var barTint = null
+  function paintBar () {
+    var b = view && view.firstElementChild
+    if (!b || !b.classList.contains('mu-sticky')) return
+    if (barTint) b.style.setProperty('--mu-bar', barTint); else b.style.removeProperty('--mu-bar')
+  }
   function wash (url) {
     var el = $('muWash'), token = ++washToken
     if (!el) return
     function set (c) {
-      if (c) { el.style.setProperty('--mu-tint', c); el.parentNode.style.setProperty('--mu-bar', c) }
-      else { el.style.removeProperty('--mu-tint'); el.parentNode.style.removeProperty('--mu-bar') }
+      if (c) el.style.setProperty('--mu-tint', c); else el.style.removeProperty('--mu-tint')
+      barTint = c; paintBar()
     }
     if (!url) { set(null); return }
     tintOf(url).then(function (c) { if (token === washToken) set(c) })
@@ -304,7 +329,7 @@
   // after the last item), built then (likes and the current track are up to
   // date). Handlers are delegated and rows keep data-track-index, so clicks,
   // the "Show all" collapse (CSS) and sorting work as before.
-  var CHUNK = 200, restJobs = [], restSeq = 0, restObserver = null
+  var CHUNK = 200, restJobs = [], restLive = [], restSeq = 0, restObserver = null
   // build(item, index) -> HTML; the remainder is marked by an empty .mu-rest
   function chunked (items, build) {
     if (items.length <= CHUNK) return items.map(build).join('')
@@ -312,20 +337,29 @@
     restJobs.push({ id: id, items: items, build: build, at: CHUNK })
     return items.slice(0, CHUNK).map(build).join('') + '<div class="mu-rest" data-rest="' + id + '" aria-hidden="true"></div>'
   }
-  // scrollTo: a scroll position about to be restored; enough goes in now to reach it
-  function fillRest (scrollTo) {
+  // scrollTo: a scroll position about to be restored; enough goes in now to reach it.
+  // more: lists added to the open view (or one just expanded) join those still filling.
+  // A list collapsed to its first rows (.mu-collapsed) fills only once "Show all" opens it.
+  function fillRest (scrollTo, more) {
     if (restObserver) { restObserver.disconnect(); restObserver = null }
-    var jobs = restJobs.filter(function (job) { return (job.el = view.querySelector('[data-rest="' + job.id + '"]')) })
+    var fresh = restJobs.filter(function (job) { return (job.el = view.querySelector('[data-rest="' + job.id + '"]')) })
     restJobs = []
-    function step (job) {   // true once the list is complete
-      var end = Math.min(job.items.length, job.at + CHUNK)
+    var all = restLive = (more ? restLive.filter(function (job) { return job.el.isConnected }) : []).concat(fresh)
+    var jobs = all.filter(function (job) { return !job.el.closest('.mu-collapsed') })
+    function step (job, n) {   // true once the list is complete
+      var end = Math.min(job.items.length, job.at + (n || CHUNK))
       job.el.insertAdjacentHTML('beforebegin', job.items.slice(job.at, end).map(function (t, k) { return job.build(t, job.at + k) }).join(''))
       job.at = end
       if (end < job.items.length) return false
-      job.el.remove(); jobs.splice(jobs.indexOf(job), 1)
+      job.el.remove(); jobs.splice(jobs.indexOf(job), 1); all.splice(all.indexOf(job), 1)
       return true
     }
-    while (scrollTo && jobs.length && view.scrollHeight < scrollTo + 2 * view.clientHeight) step(jobs[0])
+    // Rows needed from the list's height per item so far: one insert, one measure (more only if short)
+    while (scrollTo && jobs.length) {
+      var short = scrollTo + 2 * view.clientHeight - view.scrollHeight, job = jobs[0]
+      if (short <= 0) break
+      step(job, Math.ceil(short / Math.max(8, job.el.parentNode.offsetHeight / job.at)) + 1)
+    }
     if (!jobs.length) return
     if (typeof IntersectionObserver !== 'function') { while (jobs.length) step(jobs[0]); return }
     var obs = restObserver = new IntersectionObserver(function (entries) {
@@ -367,7 +401,8 @@
     addStickyBar()
     fillRest(S.scrollTo)
     if (S.scrollTo) { view.scrollTop = S.scrollTo; S.scrollTo = 0 }
-    syncStickyBar()
+    if (!stickyIO) syncStickyBar()
+    if (CAT) CAT.afterRender()
   }
 
   // ---- History (toolbar Back / Forward) ------------------------------------
@@ -398,13 +433,25 @@
   // ---- Sticky title bar ----------------------------------------------------
   // Once the page title scrolls under the top of the panel, a bar with the
   // title (and the page's play button) takes its place.
+  // The title is observed (no work per scroll): the bar is on once its bottom is above the bar's.
+  var stickyIO = null
   function addStickyBar () {
+    if (stickyIO) { stickyIO.disconnect(); stickyIO = null }
     var t = view.querySelector(STICKY_TITLE); if (!t) return
     var play = view.querySelector('[data-play-all]'), p = play ? ppClass(current.key) : ''
     view.insertAdjacentHTML('afterbegin', '<div class="mu-sticky" aria-hidden="true">' +
       (play ? '<button type="button" class="mu-sticky-play' + p + '" data-play-all data-ctx="' + esc(current.key) + '" tabindex="-1">' + ICON_PP + '</button>' : '') +
       '<span class="mu-sticky-title">' + esc(t.textContent) + '</span></div>')
+    var bar = view.firstElementChild
+    paintBar()
+    if (typeof IntersectionObserver !== 'function') return
+    stickyIO = new IntersectionObserver(function (en) {
+      var e = en[en.length - 1]
+      bar.classList.toggle('is-on', !e.isIntersecting && !!e.rootBounds && e.boundingClientRect.bottom <= e.rootBounds.top)
+    }, { root: view, rootMargin: -bar.offsetHeight + 'px 0px 0px 0px' })
+    stickyIO.observe(t)
   }
+  // Without IntersectionObserver: on every scroll
   function syncStickyBar () {
     var bar = view.querySelector('.mu-sticky'); if (!bar) return
     var t = view.querySelector(STICKY_TITLE)
@@ -422,19 +469,23 @@
   }
   function year (a) { return a.year || String(a.release_date || '').slice(0, 4) }
   // sub: 'artist' (default) shows year + album artists, 'type' shows year + release type
+  // Catalog albums and artists (dz_id) show their add button and state instead of play
   function albumCard (a, sub) {
-    var line = sub === 'type' ? [year(a), typeLabel(a.album_type)] : [year(a), (a.artists || []).map(function (x) { return x.name }).join(', ')]
+    var cat = CAT && a.dz_id
+    var line = (sub === 'type' ? [year(a), typeLabel(a.album_type)] : [year(a), (a.artists || []).map(function (x) { return x.name }).join(', ')]).concat(cat ? CAT.cardNote(a, 'album') : [])
     return '<button type="button" class="mu-card" data-album="' + esc(a.id) + '" title="' + esc(a.name) + '">' +
-      '<span class="mu-card-art">' + cover(a.cover_path, '', 320) + '<span class="mu-card-play' + ppClass('album:' + a.id) + '" data-play-ctx="album:' + esc(a.id) + '" data-ctx="album:' + esc(a.id) + '" aria-hidden="true">' + ICON_PP + '</span></span>' +
+      '<span class="mu-card-art">' + cover(a.cover_path || a.cover_url, '', 320) + (cat ? CAT.cardAction(a, 'album')
+        : '<span class="mu-card-play' + ppClass('album:' + a.id) + '" data-play-ctx="album:' + esc(a.id) + '" data-ctx="album:' + esc(a.id) + '" aria-hidden="true">' + ICON_PP + '</span>') + '</span>' +
       '<span class="mu-card-name">' + esc(a.name) + '</span>' +
       '<span class="mu-card-sub">' + esc(line.filter(Boolean).join(' · ')) + '</span></button>'
   }
   function albumCardType (a) { return albumCard(a, 'type') }
   function artistCard (a) {
+    var cat = CAT && a.dz_id
     return '<button type="button" class="mu-card mu-card-artist" data-artist="' + esc(a.id) + '" title="' + esc(a.name) + '">' +
-      '<span class="mu-card-art mu-round">' + cover(a.cover_path, '', 320) + '</span>' +
+      '<span class="mu-card-art mu-round' + (cat ? ' mu-cat-open' : '') + '">' + cover(a.cover_path || a.cover_url, '', 320) + (cat ? CAT.cardAction(a, 'artist') : '') + '</span>' +
       '<span class="mu-card-name">' + esc(a.name) + '</span>' +
-      '<span class="mu-card-sub">' + plural(a.song_count || 0, 'song') + '</span></button>'
+      '<span class="mu-card-sub">' + (cat ? esc(CAT.cardNote(a, 'artist') || 'Artist') : plural(a.song_count || 0, 'song')) + '</span></button>'
   }
   function genreTile (g) {
     return '<button type="button" class="mu-genre" data-genre="' + esc(g.name) + '"' + (g.cover_path ? ' data-tint="' + esc(coverUrl(g.cover_path, 160)) + '"' : '') + '>' +
@@ -447,27 +498,37 @@
     var unavailable = t.available === false
     var title = t.title || t.name
     var artists = artistLinks((t.artists || []).concat(t.featured_artists || []))
+    var act = CAT ? CAT.rowAction(t) : ''   // catalog songs: add button or state
     return '<div class="mu-track' + (unavailable ? ' is-unavail' : '') + (S.hidden.has(t.id) ? ' is-hidden' : '') + (t.id && t.id === currentTrackId() ? ' is-current' : '') + '" data-track-index="' + i + '" data-song-id="' + esc(t.id) + '"' + (unavailable ? '' : ' tabindex="0"') + '>' +
       '<span class="mu-track-num">' + esc(opts.art ? i + 1 : (t.track_number || (i + 1))) + icon(ICON_PLAY, 'mu-track-play') + icon(ICON_PAUSE, 'mu-track-pause') + (t.id && t.id === currentTrackId() ? EQ : '') + '</span>' +
-      (opts.art ? '<span class="mu-track-art">' + cover(t.cover_path, '', 96) + '</span>' : '') +
-      '<span class="mu-track-main"><span class="mu-track-title" title="' + esc(title) + '">' + esc(title) + '</span><span class="mu-track-artist">' + artists + (opts.when && t.played_at ? ' · ' + esc(playedTime(t.played_at)) : '') + '</span></span>' +
+      (opts.art ? '<span class="mu-track-art">' + cover(t.cover_path || t.cover_url, '', 96) + '</span>' : '') +
+      '<span class="mu-track-main' + (act ? ' has-act' : '') + '"><span class="mu-track-title" title="' + esc(title) + '">' + esc(title) + '</span><span class="mu-track-artist">' + artists + (opts.when && t.played_at ? ' · ' + esc(playedTime(t.played_at)) : '') + '</span>' + act + '</span>' +
       (opts.album ? '<span class="mu-track-album">' + (t.album_id ? '<button type="button" class="mu-link" data-album="' + esc(t.album_id) + '">' + esc(t.album_name || '') + '</button>' : '') + '</span>' : '') +
       '<button type="button" class="mu-track-like' + (liked ? ' is-liked' : '') + '" data-like="' + esc(t.id) + '" aria-label="' + (liked ? 'Unlike' : 'Like') + '">' + ICON_HEART + '</button>' +
       '<span class="mu-track-dur">' + fmtDur(t.duration_ms) + '</span></div>'
   }
   var ICON_CLOCK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>'
-  // Recently played: a heading where the local day changes, the time on each row
-  function localDay (iso) { return new Date(iso).toDateString() }
+  // Recently played: a heading where the local day changes, the time on each row.
+  // The formatters are made once and each row's day is worked out once.
+  var DAY_FMT = new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'short', day: 'numeric' })
+  var TIME_FMT = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' })
+  var dayKeys = new WeakMap()
+  function dayKey (d) { return isNaN(d) ? 0 : d.getFullYear() * 10000 + d.getMonth() * 100 + d.getDate() }
+  function localDay (t) {
+    var k = dayKeys.get(t)
+    if (k === undefined) dayKeys.set(t, k = dayKey(new Date(t.played_at)))
+    return k
+  }
   function dayHead (tracks, i) {
-    var d = localDay(tracks[i].played_at)
-    if (i && localDay(tracks[i - 1].played_at) === d) return ''
-    var now = new Date(), yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).toDateString()
-    var label = d === now.toDateString() ? 'Today' : d === yesterday ? 'Yesterday'
-      : new Date(tracks[i].played_at).toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })
+    var d = localDay(tracks[i])
+    if (i && localDay(tracks[i - 1]) === d) return ''
+    var now = new Date()
+    var label = d === dayKey(now) ? 'Today' : d === dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)) ? 'Yesterday'
+      : d ? DAY_FMT.format(new Date(tracks[i].played_at)) : ''
     return '<div class="mu-disc">' + esc(label) + '</div>'
   }
-  function playedTime (iso) { return new Date(iso).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }) }
-  // opts: { art, album, discs, days, when }. Header row + rows; discs adds a heading per disc,
+  function playedTime (iso) { var d = new Date(iso); return isNaN(d) ? '' : TIME_FMT.format(d) }
+  // opts: { art, album, discs, days, when, sec }. Header row + rows; sec names the list for catalog results; discs adds a heading per disc,
   // days one per day played (rows need played_at), when the time played after the artists.
   function trackList (tracks, opts) {
     opts = opts || {}
@@ -475,7 +536,7 @@
       (opts.album ? '<span class="mu-track-album">Album</span>' : '') + '<span></span><span class="mu-track-dur">' + ICON_CLOCK + '</span></div>'
     var multiDisc = opts.discs && tracks.some(function (t) { return (t.disc_number || 1) > 1 })
     var lastDisc = null
-    return '<div class="mu-tracks' + (opts.art ? ' has-art' : '') + (opts.album ? ' has-album' : '') + '">' + head + chunked(tracks, function (t, i) {
+    return '<div class="mu-tracks' + (opts.art ? ' has-art' : '') + (opts.album ? ' has-album' : '') + '"' + (opts.sec ? ' data-sec="' + opts.sec + '"' : '') + '>' + head + chunked(tracks, function (t, i) {
       var h = ''
       if (multiDisc && (t.disc_number || 1) !== lastDisc) { lastDisc = t.disc_number || 1; h = '<div class="mu-disc">Disc ' + lastDisc + '</div>' }
       if (opts.days) h = dayHead(tracks, i)
@@ -525,6 +586,11 @@
   // opens (or the tab comes back on Home) after its ttl, as a conditional
   // request; a failure waits a minute (or the old ttl) before the next try.
   var FY = { data: null, etag: null, at: 0, p: null }
+  // What the last For you had ('s' a banner, 'n' new releases; localStorage), so Home keeps
+  // their room while the next one loads. FY_WAIT_MS: how long Home waits for it first.
+  var LS_FY = 'onegy_music_fy', FY_WAIT_MS = 400
+  function fyKept () { try { return localStorage.getItem(LS_FY) || '' } catch (e) { return '' } }
+  var PH_CARD = '<span class="mu-card mu-ph" aria-hidden="true"><span class="mu-card-art rd-skel"></span><span class="mu-card-name">&nbsp;</span><span class="mu-card-sub">&nbsp;</span></span>'
   function foryouStale () { return Date.now() - FY.at > ((FY.data && FY.data.ttl) || 60) * 1000 }
   function loadForyou () {
     if (FY.p || !foryouStale()) return FY.p || Promise.resolve(FY.data)
@@ -536,14 +602,22 @@
       if (!r.ok) throw new Error('/music/api/foryou')
       FY.etag = r.headers.get('ETag')
       return r.json()
-    }).then(function (d) { FY.data = d; return d }, function () { return FY.data })
+    }).then(function (d) {
+      FY.data = d
+      try { localStorage.setItem(LS_FY, ((d && d.spotlight || []).length ? 's' : '') + ((d && d.new_for_you || []).length ? 'n' : '')) } catch (e) {}
+      return d
+    }, function () { return FY.data })
       .finally(function () { FY.at = Date.now(); FY.p = null })
     return FY.p
   }
-  // Home is open: fills in its personal parts once For you arrives (or changed)
+  // Home is open: fills in its personal parts once For you arrives (or changed);
+  // none (failed) only clears the room kept for them
   function refreshForyou () {
     var epoch = viewEpoch
-    loadForyou().then(function (f) { if (f && f !== S.homeFy && isCurrentView(epoch) && $('muSpotSlot')) fillForyou(f) })
+    loadForyou().then(function (f) {
+      if (!isCurrentView(epoch) || !$('muSpotSlot')) return
+      if (f ? f !== S.homeFy : view.querySelector('.mu-ph, .mu-spot-ph')) fillForyou(f || {})
+    })
   }
   function fillForyou (f) {
     var slot = $('muSpotSlot'), had = !!slot.querySelector('.mu-spot')
@@ -551,7 +625,7 @@
     spotStop()
     slot.classList.remove('is-gone')
     slot.innerHTML = spotHtml(f.spotlight)
-    // Arriving late, the banner grows in once instead of jumping in
+    // Arriving late, the banner fades in (where its placeholder kept the room)
     slot.classList.toggle('is-entering', !had && !!slot.firstChild)
     var q = $('muQuick'); if (q) q.innerHTML = quickTiles(S.home, f)
     var n = $('muNewForYou'); if (n) n.innerHTML = newForYou(f)
@@ -743,16 +817,22 @@
   }
   async function viewHome (_, again) {
     setActive('home'); var epoch = startView(['home'], again)
-    loadForyou()   // alongside /home; Home does not wait for it
+    loadForyou()   // alongside /home
     try {
       var d = await jgetCached('/music/api/home')
       if (!isCurrentView(epoch)) return
-      // A For you already here (even past its ttl) goes in now, so nothing shifts
-      var f = S.homeFy = FY.data, recent = d.recently_added || [], h = ''
+      // For you on its way: Home waits a moment for it, so it goes in whole
+      if (!FY.data && FY.p) {
+        await Promise.race([FY.p, new Promise(function (ok) { setTimeout(ok, FY_WAIT_MS) })])
+        if (!isCurrentView(epoch)) return
+      }
+      // A For you already here (even past its ttl) goes in now, so nothing shifts; a later
+      // one gets placeholders where the last one had a banner / new releases
+      var f = S.homeFy = FY.data, kept = f ? '' : fyKept(), recent = d.recently_added || [], h = ''
       S.home = d
       if (recent.length) {
         h += '<header class="mu-page-head"><h1 class="mu-page-title mu-greeting">' + esc(greeting()) + '</h1></header><div class="mu-quick-grid" id="muQuick">' + quickTiles(d, f) + '</div>'
-        h += '<div class="mu-fy-new" id="muNewForYou">' + newForYou(f) + '</div>'
+        h += '<div class="mu-fy-new" id="muNewForYou">' + (kept.indexOf('n') >= 0 ? sectionTitle('New from artists you play') + '<div class="mu-shelf">' + new Array(7).join(PH_CARD) + '</div>' : newForYou(f)) + '</div>'
         h += sectionTitle('Recently added', '', 'albums') + '<div class="mu-shelf">' + recent.map(albumCard).join('') + '</div>'
       }
       if ((d.new_releases || []).length) h += sectionTitle('New releases') + '<div class="mu-shelf">' + d.new_releases.map(albumCard).join('') + '</div>'
@@ -762,6 +842,7 @@
       S.tileWash = false
       var banner = h && f ? spotHtml(f.spotlight) : ''
       if (!banner) wash(S.homeWash)   // otherwise the shown slide's cover
+      if (h && kept.indexOf('s') >= 0) banner = '<div class="mu-spot-ph rd-skel" aria-hidden="true"></div>'
       render(h ? '<div class="mu-spot-slot" id="muSpotSlot">' + banner + '</div>' + h : empty('Your library is empty', 'Songs added to the music library show up here.'))
       spotStart()
       if (h) refreshForyou()
@@ -837,6 +918,7 @@
     } catch (e) { if (isCurrentView(epoch)) view.innerHTML = empty('Could not load this genre', 'It may no longer have any songs.') }
   }
   async function viewAlbum (id, again) {
+    if (CAT && String(id).indexOf('dz:') === 0) return CAT.views['catalog-album'](id.slice(3), again)
     setActive(''); var epoch = startView(['album', id], again)
     try {
       var r = await jgetCached('/music/api/album/' + encodeURIComponent(id))
@@ -859,6 +941,7 @@
     } catch (e) { if (isCurrentView(epoch)) view.innerHTML = empty('Could not load this album', 'Check your connection and try again.') }
   }
   async function viewArtist (id, again) {
+    if (CAT && String(id).indexOf('dz:') === 0) return CAT.views['catalog-artist'](id.slice(3), again)
     setActive(''); var epoch = startView(['artist', id], again)
     try {
       var r = await jgetCached('/music/api/artist/' + encodeURIComponent(id))
@@ -884,7 +967,7 @@
   async function viewLiked (_, again) {
     setActive('liked'); var epoch = startView(['liked'], again); wash(null)
     try {
-      var arr = await jget('/music/api/liked-songs')
+      var arr = await jgetCached('/music/api/liked-songs')
       if (!isCurrentView(epoch)) return
       arr = Array.isArray(arr) ? arr : (arr.songs || [])
       current = { tracks: arr, albumName: '', key: 'liked' }
@@ -923,8 +1006,9 @@
         if (!isCurrentView(epoch)) return
         var more = d.tracks || [], start = current.tracks.length
         // A new array: the chunked rest of the first page renders from its own
-        current.tracks = current.tracks.concat(more)
-        view.querySelector('.mu-tracks').insertAdjacentHTML('beforeend', more.map(function (t, k) { return dayHead(current.tracks, start + k) + trackRow(t, start + k, HIST_OPTS) }).join(''))
+        var all = current.tracks = current.tracks.concat(more)
+        view.querySelector('.mu-tracks').insertAdjacentHTML('beforeend', chunked(more, function (t, k) { return dayHead(all, start + k) + trackRow(t, start + k, HIST_OPTS) }))
+        fillRest(0, true)
         next = d.next
         if (!next) { el.remove(); if (histObs) { histObs.disconnect(); histObs = null } }
         else if (histObs) histObs.observe(el)   // reports at once if still in range
@@ -940,7 +1024,7 @@
   async function viewPlaylist (id, again) {
     setActive('', id); var epoch = startView(['playlist', id], again)
     try {
-      var p = await jget('/music/api/playlist/' + encodeURIComponent(id))
+      var p = await jgetCached('/music/api/playlist/' + encodeURIComponent(id))
       if (!isCurrentView(epoch)) return
       if (p.error) { view.innerHTML = empty(p.error); return }
       var tracks = p.songs || p.tracks || []
@@ -955,25 +1039,34 @@
     } catch (e) { if (isCurrentView(epoch)) view.innerHTML = empty('Could not load this playlist', 'Check your connection and try again.') }
   }
   // The search request in flight: a newer search or another view cancels it.
-  var searchCtl = null, shownQ = null
-  function abortSearch () { if (searchCtl) { searchCtl.abort(); searchCtl = null } }
+  // typedAt: the last keystroke (the catalog search waits for typing to settle)
+  var searchCtl = null, shownQ = null, typedAt = 0
+  // Results are kept a minute per query (jgetCached); an aborted one is dropped.
+  function abortSearch () { if (searchCtl) { searchCtl.abort(); uncache(searchCtl.u); searchCtl = null } if (CAT) CAT.abortSearch() }
   async function viewSearch (q, again) {
     var epoch
     // Typing on keeps the current results up until the new ones arrive (one history entry)
     if (S.searching) { abortSearch(); epoch = ++viewEpoch; setAt(['search', q]) } else { setActive(''); epoch = startView(['search', q], again); wash(null); S.searching = true }
     setSearchText(q)
-    shownQ = q
     var ctl = searchCtl = new AbortController()
+    ctl.u = '/music/api/search?q=' + encodeURIComponent(q)
     try {
-      var d = await jget('/music/api/search?q=' + encodeURIComponent(q), ctl.signal)
+      var d = await jgetCached(ctl.u, ctl.signal)
+      if (searchCtl === ctl) searchCtl = null
       if (!isCurrentView(epoch)) return
+      shownQ = q   // on screen now
+      // data-sec: the sections catalog results join (music-catalog.js), after a top result
       var h = ''
-      if ((d.songs || []).length) { current = { tracks: d.songs, albumName: '', key: 'search:' + q }; h += sectionTitle('Songs', String(d.songs.length)) + trackList(d.songs, { art: true, album: true }) }
-      if ((d.albums || []).length) h += sectionTitle('Albums', String(d.albums.length)) + '<div class="mu-grid">' + d.albums.map(albumCard).join('') + '</div>'
-      if ((d.artists || []).length) h += sectionTitle('Artists', String(d.artists.length)) + '<div class="mu-grid mu-grid-artists">' + d.artists.map(artistCard).join('') + '</div>'
-      render(h || empty('No results for “' + q + '”', 'Try a different spelling or a shorter search.'))
+      if ((d.songs || []).length) { current = { tracks: d.songs, albumName: '', key: 'search:' + q }; h += sectionTitle('Songs', String(d.songs.length)) + trackList(d.songs, { art: true, album: true, sec: 'songs' }) }
+      if ((d.albums || []).length) h += sectionTitle('Albums', String(d.albums.length)) + '<div class="mu-grid" data-sec="albums">' + d.albums.map(albumCard).join('') + '</div>'
+      if ((d.artists || []).length) h += sectionTitle('Artists', String(d.artists.length)) + '<div class="mu-grid mu-grid-artists" data-sec="artists">' + d.artists.map(artistCard).join('') + '</div>'
+      render(h ? (CAT ? CAT.topHtml(q, d) : '') + h : empty('No results for “' + q + '”', 'Try a different spelling or a shorter search.'))
       if (!again) view.scrollTop = 0
-    } catch (e) { if (isCurrentView(epoch)) view.innerHTML = empty('Search failed', 'Check your connection and try again.') }
+      if (CAT) CAT.search(q, epoch, d)
+    } catch (e) {
+      if (searchCtl === ctl) searchCtl = null
+      if (isCurrentView(epoch)) view.innerHTML = empty('Search failed', 'Check your connection and try again.')
+    }
   }
 
   // ---- Playlists in rail ---------------------------------------------------
@@ -1046,7 +1139,7 @@
     var items = [{ label: 'Add to playlist…', icon: MI.add, action: function () { addToPlaylistMenu(t.id, { getBoundingClientRect: function () { return { left: at.x, bottom: at.y } } }) } }]
     if (album && current.key !== 'album:' + album) items.push({ label: 'Go to album', icon: MI.album, action: function () { viewAlbum(album) } })
     if (artist && artist.id && current.key !== 'artist:' + artist.id) items.push({ label: 'Go to artist', icon: MI.artist, action: function () { viewArtist(artist.id) } })
-    items.push({ sep: true }, hidden
+    if (String(t.id).indexOf('dz:') !== 0) items.push({ sep: true }, hidden
       ? { label: 'Show in recommendations', icon: MI.show, action: function () { hideSong(t.id, false) } }
       : { label: 'Not for me', icon: MI.hide, action: function () { hideSong(t.id, true) } })
     window.RdMenu.open(at.x, at.y, items)
@@ -1132,11 +1225,12 @@
   }
   // Player title/artist links (window.MusicBrowse.navigate) and /music#album:<id> deep links
   function navigate (type, id) {
-    if (type === 'album') viewAlbum(id); else if (type === 'artist') viewArtist(id); else return false
+    if (type === 'album') viewAlbum(id); else if (type === 'artist') viewArtist(id)
+    else if (/^catalog-/.test(type) && VIEWS[type]) VIEWS[type](id); else return false
     return true
   }
   function navigateFromHash () {
-    var m = /^#(album|artist):(.+)$/.exec(location.hash)
+    var m = /^#((?:catalog-)?(?:album|artist)):(.+)$/.exec(location.hash)
     if (!m) return false
     var id
     try { id = decodeURIComponent(m[2]) } catch (e) { return false }
@@ -1153,6 +1247,7 @@
     })
     view.addEventListener('click', function (e) {
       if (e.target.closest('.mu-spot')) { spotClick(e); return }
+      var cat = CAT && e.target.closest('[data-cat-act]'); if (cat) { CAT.act(cat); return }
       var plm = e.target.closest('[data-playlist-menu]'); if (plm) { playlistMenu(plm); return }
       var like = e.target.closest('[data-like]'); if (like) { e.stopPropagation(); toggleLike(like.getAttribute('data-like')); return }
       var pc = e.target.closest('[data-play-ctx]'); if (pc) { playCtx(pc.getAttribute('data-play-ctx')); return }
@@ -1162,10 +1257,11 @@
       var gen = e.target.closest('[data-genre]'); if (gen) { viewGenre(gen.getAttribute('data-genre')); return }
       var pl = e.target.closest('[data-playlist]'); if (pl) { viewPlaylist(pl.getAttribute('data-playlist')); return }
       var at = e.target.closest('[data-album-type]'); if (at) { albumPrefs.type = at.getAttribute('data-album-type'); savePrefs(); renderAlbums(S.albums || []); return }
-      var mt = e.target.closest('[data-more-tracks]'); if (mt) { var c = mt.previousElementSibling; if (c) c.classList.remove('mu-collapsed'); mt.remove(); return }
+      var mt = e.target.closest('[data-more-tracks]'); if (mt) { var c = mt.previousElementSibling; if (c) c.classList.remove('mu-collapsed'); mt.remove(); fillRest(0, true); return }
       if (e.target.closest('[data-play-all]')) { if (ctxOn(current.key)) togglePlay(); else playList(current.tracks, -1, current.albumName, current.key); return }
       var tr = e.target.closest('[data-track-index]')
       if (tr) {
+        if (CAT && CAT.rowClick(tr)) return   // a catalog song: its preview
         // The current song: its play / pause icon toggles; elsewhere on the row only resumes
         if (tr.getAttribute('data-song-id') === currentTrackId()) { if (!isPlaying() || e.target.closest('.mu-track-num')) togglePlay(); return }
         playList(current.tracks, +tr.getAttribute('data-track-index'), current.albumName, current.key); return
@@ -1221,21 +1317,24 @@
     document.addEventListener('musicplayer:likechanged', function (e) {
       var d = e.detail; if (!d || !d.id) return
       if (d.liked) S.likes.add(d.id); else S.likes.delete(d.id)
+      uncache('/music/api/liked-songs')
       syncHearts(); updateLikedCount()
     })
     document.addEventListener('musicplayer:fslike', function (e) { if (e.detail && e.detail.id) toggleLike(e.detail.id) })
     document.addEventListener('musicplayer:trackchange', function (e) { if (e.detail && e.detail.id) { syncPlayerHeart(e.detail.id); syncPlaying() } })
-    document.addEventListener('musicplayer:playpause', function (e) { if (e.detail && e.detail.playing) pendingPlay = 0; syncPlaying() })
+    document.addEventListener('musicplayer:playpause', function (e) { if (e.detail && e.detail.playing) pendingPlay = 0; if (playState() !== synced) syncPlaying() })
     document.addEventListener('musicplayer:fsadd', function (e) { if (e.detail && e.detail.id) addToPlaylistMenu(e.detail.id, e.detail.button) })
 
-    view.addEventListener('scroll', syncStickyBar, { passive: true })
+    if (typeof IntersectionObserver !== 'function') view.addEventListener('scroll', syncStickyBar, { passive: true })
 
     var si = $('muSearch'), to = null
     si.addEventListener('input', function () {
       var q = this.value.trim()
+      typedAt = Date.now()
       $('muSearchBox').classList.toggle('has-q', !!this.value)
       clearTimeout(to)
       if (q === (S.searching ? shownQ : '')) return   // what is on screen already
+      abortSearch()
       var epoch = ++viewEpoch
       to = setTimeout(function () { if (isCurrentView(epoch)) { q ? viewSearch(q) : viewHome() } }, 260)
     })
@@ -1285,6 +1384,20 @@
     document.querySelectorAll('#muPlModal [data-rd-modal-close], #muClearModal [data-rd-modal-close]').forEach(function (b) { b.onclick = closeModal })
     document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && document.querySelector('#muPlModal.rd-open, #muClearModal.rd-open')) closeModal() })
   }
+  // What music-catalog.js renders and navigates with
+  function catalogApi () {
+    return {
+      view: view, S: S, esc: esc, jget: jget, csrf: csrf, toast: toast, cover: cover, plural: plural, typeLabel: typeLabel,
+      artistLinks: artistLinks, facts: facts, hero: hero, sectionTitle: sectionTitle, trackList: trackList, trackRow: trackRow,
+      albumCard: albumCard, albumCardType: albumCardType, artistCard: artistCard, playButton: playButton, empty: empty, totalDur: totalDur,
+      startView: startView, render: render, isCurrentView: isCurrentView, setActive: setActive, wash: wash, toPlayable: toPlayable,
+      syncHearts: syncHearts, closeRail: closeRail,
+      cur: function () { return current }, setCur: function (c) { current = c },
+      typedAt: function () { return typedAt },
+      // The open view again, in place (keeps its scroll)
+      reload: function () { uncache(); restoreScroll = view.scrollTop; VIEWS[S.at[0]](S.at[1], true) }
+    }
+  }
   function savePrefs () { try { localStorage.setItem('onegy_music_albums', JSON.stringify(albumPrefs)) } catch (e) {} }
   function openRail () { $('muRail').classList.add('is-open'); $('muRailScrim').classList.add('is-open'); $('muRailToggle').setAttribute('aria-expanded', 'true') }
   function closeRail () { var r = $('muRail'); if (r) r.classList.remove('is-open'); var s = $('muRailScrim'); if (s) s.classList.remove('is-open'); var t = $('muRailToggle'); if (t) t.setAttribute('aria-expanded', 'false') }
@@ -1301,6 +1414,7 @@
     if (window.MUSIC_DISABLED) return
     view = $('muView'); railEl = $('muRail')
     if (!view || !railEl) return
+    if (window.MuCatalog) { CAT = window.MuCatalog(catalogApi()); Object.assign(VIEWS, CAT.views) }
     wire()
     // The player loads after this script (_app_base.html) and starts itself
     // in the music-library context; nothing plays before it does.

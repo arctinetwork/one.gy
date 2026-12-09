@@ -70,9 +70,11 @@ def _load_parts():
         '378_apiv1_device_security.py',
         '380_cli_crypt_routes.py',
         '390_music_library_helpers.py',
+        '392_music_normalize.py',
         '400_music_browse_routes.py',
         '405_music_admin.py',
         '410_music_api_sync.py',
+        '412_music_requests.py',
         '415_music_taste.py',
         '420_main.py',
     ):

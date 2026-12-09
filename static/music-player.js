@@ -40,6 +40,16 @@
     isPhantomMode: () => mp._syncPhantomMode,
     sendSyncCommand: _initFirst(mp._syncSendCommand),
     updatePhantomTrack: function(track) { if (mp._syncPhantomUpdateTrack) mp._syncPhantomUpdateTrack(track) },
+    // Catalog previews (music-catalog.js, music-player-preview.js): the part
+    // is fetched ahead so a click starts the preview within its gesture
+    preparePreview: _initFirst(function() { return mp._loadPart('preview').catch(function() {}) }),
+    playPreview: _initFirst(function(t) {
+      if (mp._playPreview) mp._playPreview(t)
+      else mp._loadPart('preview').then(function() { mp._playPreview(t) }).catch(function(err) { console.warn('[MUSIC PLAYER]', err.message) })
+    }),
+    getPreviewId: () => mp._previewId ? mp._previewId() : null,
+    previewReady: (id, track, offsetMs, context) => mp._previewReady ? mp._previewReady(id, track, offsetMs, context) : false,
+    setPreviewLabel: (id, text) => { if (mp._previewLabel) mp._previewLabel(id, text) },
   }
 
   function init(context, shareToken) {

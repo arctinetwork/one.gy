@@ -154,10 +154,19 @@
     mp.titleEl.classList.remove('mp-title-scrolling')
   }
 
-  // Every play-state change (local audio, phantom, errors) comes through here: the music page follows it
+  // Every play-state change (local audio, phantom, errors) comes through here: the music page follows it.
+  // Mirrors call it on each poll: only a new state (or track) is announced and drawn.
+  var _playPauseKey = null, _shownPlaying = null
   function _updatePlayButton() {
-    try { document.dispatchEvent(new CustomEvent('musicplayer:playpause', { detail: { playing: !!mp.isPlaying } })) } catch(e) {}
-    if (!mp.playBtn) return
+    var playing = !!mp.isPlaying
+    var track = mp.playlist[mp.currentIndex]
+    var key = playing + ' ' + (track ? track.id : '')
+    if (key !== _playPauseKey) {
+      _playPauseKey = key
+      try { document.dispatchEvent(new CustomEvent('musicplayer:playpause', { detail: { playing: playing } })) } catch(e) {}
+    }
+    if (!mp.playBtn || playing === _shownPlaying) return
+    _shownPlaying = playing
     if (mp.isPlaying) {
       mp.playBtn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>'
       mp.playBtn.title = 'PAUSE'
@@ -216,6 +225,15 @@
 
   // ─── Playlist Panel ─────────────────────────────────────────────
   // Built only while the panel is open; opening it renders the current queue.
+  // A queue that only grew (auto-queue, a mirror's suggestions) gets its new
+  // rows appended; any other change rebuilds the list.
+  var _rowKeys = []        // one key per rendered queue row
+  var _currentRow = null   // the row marked current
+
+  function _rowKey(t) {
+    return [t.id, t.name, t.artistName || '', !!t.suggested, !!t.isE2E].join('\u0000')
+  }
+
   function _renderPlaylist() {
     if (!mp.playlistPanel || !mp.playlistPanel.classList.contains('mp-playlist-visible')) return
     const list = mp.playlistPanel.querySelector('.mp-playlist-list')
@@ -228,14 +246,22 @@
 
     if (mp.playlist.length === 0) {
       list.innerHTML = '<div class="mp-playlist-empty">No audio files in this folder</div>'
+      _rowKeys = []
+      _currentRow = null
       return
     }
 
+    const keys = mp.playlist.map(_rowKey)
+    let from = _rowKeys.length
+    if (!from || from > keys.length || !_rowKeys.every(function(k, i) { return k === keys[i] })) {
+      from = 0
+      list.textContent = ''
+      _currentRow = null
+    }
     let html = ''
-    let insertedDivider = false
-    for (let i = 0; i < mp.playlist.length; i++) {
+    let insertedDivider = mp.playlist.slice(0, from).some(function(t) { return t.suggested })
+    for (let i = from; i < mp.playlist.length; i++) {
       const track = mp.playlist[i]
-      const isCurrent = i === mp.currentIndex
       const nameparts = _splitTrackName(track.name)
       // Insert an "Up next: suggested" divider before the first suggested track
       if (!insertedDivider && track.suggested) {
@@ -243,13 +269,15 @@
         insertedDivider = true
       }
       var artistHtml = (track.artistName) ? `<span class="mp-playlist-artist">${_escMp(track.artistName)}</span>` : ''
-      html += `<div class="mp-playlist-item${isCurrent ? ' mp-playlist-current' : ''}${track.suggested ? ' mp-playlist-suggested' : ''}" data-index="${i}">
+      html += `<div class="mp-playlist-item${track.suggested ? ' mp-playlist-suggested' : ''}" data-index="${i}">
         <span class="mp-playlist-num">${i + 1}</span>
         <span class="mp-playlist-name">${_escMp(nameparts.base)}<span class="mp-playlist-ext">${_escMp(nameparts.ext)}</span>${artistHtml}</span>
         ${track.isE2E ? '<span class="mp-playlist-e2e">E2E</span>' : ''}
       </div>`
     }
-    list.innerHTML = html
+    if (html) list.insertAdjacentHTML('beforeend', html)
+    _rowKeys = keys
+    _markCurrentRow(list)
 
     // Event delegation for playlist clicks (single listener instead of per-item)
     if (!list._mpDelegated) {
@@ -270,16 +298,26 @@
     }
   }
 
+  // A closed panel is marked when it opens (_renderPlaylist)
   function _highlightPlaylistItem() {
-    if (!mp.playlistPanel) return
-    mp.playlistPanel.querySelectorAll('.mp-playlist-item').forEach(item => {
-      item.classList.toggle('mp-playlist-current', parseInt(item.dataset.index) === mp.currentIndex)
-    })
+    if (!mp.playlistPanel || !mp.playlistPanel.classList.contains('mp-playlist-visible')) return
+    var list = mp.playlistPanel.querySelector('.mp-playlist-list')
+    var row = list && _markCurrentRow(list)
     // Scroll the current track into view within the playlist panel
-    var currentEl = mp.playlistPanel.querySelector('.mp-playlist-current')
-    if (currentEl) {
-      try { currentEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) } catch(e) {}
+    if (row) {
+      try { row.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) } catch(e) {}
     }
+  }
+
+  // Moves the current mark from the old row to the new one
+  function _markCurrentRow(list) {
+    var row = mp.currentIndex >= 0 ? list.querySelector('.mp-playlist-item[data-index="' + mp.currentIndex + '"]') : null
+    if (row !== _currentRow) {
+      if (_currentRow) _currentRow.classList.remove('mp-playlist-current')
+      if (row) row.classList.add('mp-playlist-current')
+      _currentRow = row
+    }
+    return row
   }
 
   function _splitTrackName(name) {

@@ -258,11 +258,15 @@ body.music-player-active .mu-shell{ height:calc(100dvh - var(--nav-h) - 68px); }
    The active segment's fill is the 8 s timer: music.js advances on its
    animationend, so every pause below is animation-play-state. */
 @property --mu-spot{ syntax:'<color>'; inherits:false; initial-value:transparent; }
-/* The slot folds open once when the banner arrives after Home, and shut when its last slide is dismissed */
+/* The banner fades in when it arrives after Home (transform / opacity only: the room is
+   its placeholder's), and the slot folds shut when its last slide is dismissed */
 .mu-spot-slot{ display:grid; grid-template-rows:1fr; }
 .mu-spot-slot.is-entering{ animation:muSpotIn .5s cubic-bezier(.2,.8,.2,1) backwards; }
 .mu-spot-slot.is-gone{ grid-template-rows:0fr; opacity:0; transition:grid-template-rows .3s cubic-bezier(.2,.8,.2,1), opacity .2s; }
-@keyframes muSpotIn{ from{ grid-template-rows:0fr; opacity:0; } }
+@keyframes muSpotIn{ from{ opacity:0; transform:translateY(-6px); } }
+/* Room kept while For you loads (music.js): the banner's height, cards of the shelf */
+.mu-spot-slot > .mu-spot-ph{ height:248px; margin-bottom:16px; border-radius:12px; }
+.mu-ph{ pointer-events:none; }
 .mu-spot-clip{ min-height:0; overflow:hidden; }
 .mu-spot{
   --mu-spot:color-mix(in srgb,var(--mu-panel) 30%,rgb(0 0 0));
@@ -350,6 +354,7 @@ body.music-player-active .mu-shell{ height:calc(100dvh - var(--nav-h) - 68px); }
 /* Short windows keep both rows of tiles in view */
 @media (max-height:760px){
   .mu-spot-slide{ height:224px; padding:20px 24px; }
+  .mu-spot-slot > .mu-spot-ph{ height:224px; }
   .mu-spot-art{ width:184px; }
   .mu-spot-title{ font-size:clamp(1.9rem,1rem + 3cqi,2.6rem); }
   .mu-spot-actions{ margin-top:10px; }
@@ -365,6 +370,7 @@ body:has(.rd-cmenu.is-open, .rd-modal.rd-open) .mu-spot-seg > i{ animation-play-
 /* Narrow panel (phones): cover beside the title, reason and actions below, no arrows */
 @container (max-width:620px){
   .mu-spot{ margin-bottom:12px; border-radius:10px; }
+  .mu-spot-slot > .mu-spot-ph{ height:220px; margin-bottom:12px; border-radius:10px; }
   .mu-spot-slide{
     height:auto; padding:16px; display:grid; grid-template-columns:104px minmax(0,1fr); grid-template-rows:1fr auto auto auto auto;
     column-gap:14px; row-gap:2px;
@@ -583,6 +589,51 @@ body:has(.rd-cmenu.is-open, .rd-modal.rd-open) .mu-spot-seg > i{ animation-play-
   .mu-tracks .mu-track-album{ display:none; }
 }
 
+/* ---- Catalog (music-catalog.js) ---------------------------------------------
+   Items the library does not hold yet: one add / request button each, then
+   their state. Rows carry it at the end of the title column, cards over the
+   cover (where play sits), catalog pages beside the play button. */
+.mu-track-main.has-act{ display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:12px; align-items:center; }
+.mu-track-main.has-act > .mu-cat-slot{ grid-column:2; grid-row:1 / span 2; }
+.mu-cat-act{
+  min-width:32px; height:32px; display:inline-grid; place-items:center; padding:0; border:1px solid var(--line-strong); border-radius:var(--radius-pill);
+  background:none; color:var(--text-dim); font:inherit; font-size:.8rem; font-weight:700; white-space:nowrap; cursor:pointer; transition:color .12s, border-color .12s, transform .12s;
+}
+.mu-cat-act.is-text{ padding:0 12px; }
+.mu-cat-act:hover{ color:var(--text); border-color:var(--text); transform:scale(1.04); }
+.mu-cat-act svg{ width:16px; height:16px; }
+.mu-cat-state{ display:inline-flex; align-items:center; gap:6px; font-size:.8rem; font-weight:600; color:var(--text-dim); white-space:nowrap; font-variant-numeric:tabular-nums; }
+.mu-cat-card.is-text{ width:auto; height:36px; padding:0 16px; border-radius:var(--radius-pill); font-size:.84rem; font-weight:700; }
+.mu-cat-card svg{ width:20px; height:20px; }
+/* Catalog artists: the round cover is clipped by its image, so the button can sit on its edge */
+.mu-card-art.mu-cat-open{ overflow:visible; }
+.mu-card-art.mu-cat-open > :is(img, .mu-art-ph){ border-radius:inherit; }
+.mu-card-art.mu-cat-open > .mu-cat-card{ right:2px; bottom:2px; }
+.mu-cat-head{ display:inline-flex; flex-wrap:wrap; align-items:center; gap:12px; min-width:0; }
+.mu-cat-btn{
+  flex:none; display:inline-flex; align-items:center; gap:6px; height:32px; padding:0 16px; border:1px solid var(--line-strong); border-radius:var(--radius-pill);
+  background:none; color:var(--text); font:inherit; font-size:.84rem; font-weight:700; white-space:nowrap; cursor:pointer; transition:border-color .12s, transform .12s;
+}
+.mu-cat-btn:hover{ border-color:var(--text); transform:scale(1.03); }
+.mu-cat-btn svg{ width:16px; height:16px; margin-left:-4px; }
+.mu-cat-head .mu-cat-state{ font-size:.84rem; }
+:is(.mu-cat-act, .mu-cat-btn):focus-visible{ border-radius:var(--radius-pill); }
+.mu-spin{
+  flex:none; width:12px; height:12px; box-sizing:border-box; border:2px solid color-mix(in srgb,currentColor 25%,transparent); border-top-color:currentColor;
+  border-radius:50%; animation:muSpin .8s linear infinite;
+}
+@keyframes muSpin{ to{ transform:rotate(360deg); } }
+.mu-cat-wait{ display:flex; align-items:center; gap:10px; margin:28px 12px 0; font-size:.86rem; color:var(--text-dim); }
+/* Top result (search): the first section, even before it has one */
+.mu-top-slot:empty + .mu-sec-head{ margin-top:4px; }
+/* Following (library rail) */
+.mu-lib-group{ margin:0; padding:16px 8px 6px; font-size:.8rem; font-weight:700; color:var(--text-dim); }
+.mu-lib-row .mu-lib-art.mu-round{ border-radius:50%; }
+@media (pointer:coarse){
+  .mu-cat-act{ min-width:44px; height:44px; }
+  .mu-cat-btn{ height:44px; }
+}
+
 /* ---- Loading / empty -------------------------------------------------------- */
 /* Delayed fade so fast view switches never flash the skeleton */
 .mu-view > .mu-skel{ display:grid; grid-template-columns:repeat(auto-fill,minmax(164px,1fr)); gap:8px; padding:36px 6px 0; animation:muFade .2s .15s backwards; }
@@ -693,7 +744,8 @@ body:has(.rd-cmenu.is-open, .rd-modal.rd-open) .mu-spot-seg > i{ animation-play-
 }
 
 @media (prefers-reduced-motion:reduce){
-  .mu-view > *, .mu-view > .mu-skel, .mu-eq i{ animation:none !important; }
+  .mu-view > *, .mu-view > .mu-skel, .mu-eq i, .mu-spin{ animation:none !important; }
+  .mu-cat-act, .mu-cat-btn{ transition:none !important; }
   .mu-shell, .mu-wash, .mu-rail, .mu-card-play, .mu-genre, .mu-genre-art, .mu-play-big, .mu-play-big > svg, .mu-card-play > svg,
   .mu-home-btn, .mu-search, .mu-browse-btn, .mu-create, .mu-quick-play, .mu-quick-play > svg, .mu-sticky, .mu-sticky-play, .mu-sticky-play > svg,
   .mu-spot, .mu-spot-slot, .mu-spot-slide, .mu-spot-art, .mu-spot-seg, .mu-spot-play, .mu-spot-play > svg, .mu-spot-open, .mu-more{ transition:none !important; }

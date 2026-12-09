@@ -21,8 +21,21 @@ def music_page():
         music_boot = {
             'likes': [song_id for (song_id,) in db.session.query(MusicLike.song_id).filter_by(user_id=user.id)],
             'playlists': _music_playlists_payload(user.id),
+            'request_level': _music_request_level(user.id),
+            'follows': _music_follows_payload(user.id),
         }
     return render_template('music.html', user=user, music_disabled=music_disabled, music_boot=music_boot)
+
+
+def _music_follows_payload(user_id):
+    """Artists this user added: [{id, dz_id, name, cover_url}], newest first
+    (GET /music/api/follows, also inlined in /music)."""
+    covers = dict(db.session.query(MusicRequest.dz_id, MusicRequest.cover_url).filter(
+        MusicRequest.user_id == user_id, MusicRequest.kind == 'artist'))
+    return [{'id': f'dz:{f.artist_dz}', 'dz_id': f.artist_dz, 'name': f.name,
+             'cover_url': _music_cover_proxy_url(covers.get(f.artist_dz))}
+            for f in MusicArtistFollow.query.filter_by(user_id=user_id)
+            .order_by(MusicArtistFollow.created_at.desc(), MusicArtistFollow.id.desc())]
 
 
 # ─── Music Asset Routes ─────────────────────────────────────────────────────
@@ -228,19 +241,35 @@ def _music_genre_tiles(conn, limit=None):
     ''').fetchall()
     if limit:
         rows = rows[:limit]
+    # The cover of each genre's newest album; one row per genre (SQLite takes the
+    # bare columns from the MAX row). When that album has no cover of its own or
+    # per-song, the newest album with a cover_path stands in.
     covers = {}
+    uncovered = []
     for row in conn.execute(f'''
-        SELECT g.genre, s.album_id, a.cover_path
+        SELECT g.genre, s.album_id, a.cover_path, MAX(a.release_date)
         FROM song_genres g
         JOIN songs s ON s.id = g.song_id
-        LEFT JOIN albums a ON a.id = s.album_id
+        JOIN albums a ON a.id = s.album_id
         WHERE g.song_id IN {_MUSIC_AVAILABLE_SUBQUERY}
-        ORDER BY a.release_date DESC
+        GROUP BY g.genre
     ''').fetchall():
-        if row['genre'] not in covers and row['album_id']:
-            cover = _resolve_album_cover(conn, row['album_id'], row['cover_path'])
-            if cover:
-                covers[row['genre']] = cover
+        cover = _resolve_album_cover(conn, row['album_id'], row['cover_path'])
+        if cover:
+            covers[row['genre']] = cover
+        else:
+            uncovered.append(row['genre'])
+    for chunk in _music_chunks(uncovered):
+        for row in conn.execute(f'''
+            SELECT g.genre, a.cover_path, MAX(a.release_date)
+            FROM song_genres g
+            JOIN songs s ON s.id = g.song_id
+            JOIN albums a ON a.id = s.album_id
+            WHERE g.genre IN ({','.join('?' for _ in chunk)}) AND g.song_id IN {_MUSIC_AVAILABLE_SUBQUERY}
+                AND a.cover_path IS NOT NULL AND a.cover_path != ''
+            GROUP BY g.genre
+        ''', chunk).fetchall():
+            covers[row['genre']] = row['cover_path']
     return [{'name': r['genre'], 'song_count': r['song_count'], 'album_count': r['album_count'],
              'cover_path': covers.get(r['genre'])} for r in rows]
 
@@ -357,7 +386,7 @@ def _music_build_search_songs(conn):
 
 
 @app.route('/music/api/home')
-@limiter.limit(music_api_rate_limit)
+@limiter.limit(music_api_rate_limit, deduct_when=_count_uncached_thumbnail)  # a 304 revalidation is free
 @_music_required
 def music_api_home():
     """Home page data: recently added and new albums, genres, top artists."""
@@ -367,7 +396,7 @@ def music_api_home():
 
 
 @app.route('/music/api/albums')
-@limiter.limit(music_api_rate_limit)
+@limiter.limit(music_api_rate_limit, deduct_when=_count_uncached_thumbnail)  # a 304 revalidation is free
 @_music_required
 def music_api_albums():
     """All albums with available songs, newest release first."""
@@ -376,7 +405,7 @@ def music_api_albums():
         return jsonify([])
     if not artist_id:
         return _music_catalog_json('albums', _music_build_albums)
-    conn = _get_music_db(with_available=True)
+    conn = _get_music_db(available_of=('SELECT song_id FROM song_artists WHERE artist_id = ?', [artist_id]))
     try:
         albums = conn.execute(f'''{_MUSIC_ALBUM_CARD_SELECT}
             JOIN song_artists sa ON sa.song_id = s.id AND sa.artist_id = ?
@@ -390,7 +419,7 @@ def music_api_albums():
 
 
 @app.route('/music/api/genres')
-@limiter.limit(music_api_rate_limit)
+@limiter.limit(music_api_rate_limit, deduct_when=_count_uncached_thumbnail)  # a 304 revalidation is free
 @_music_required
 def music_api_genres():
     """All genres of available songs."""
@@ -408,7 +437,7 @@ def music_api_genre():
     if not name or not _AVAILABLE_SONG_IDS or not _music_library_available():
         return jsonify({'error': 'GENRE NOT FOUND'}), 404
     GENRE_SONGS_CAP, GENRE_ALBUMS_CAP, GENRE_ARTISTS_CAP = 200, 200, 50
-    conn = _get_music_db(with_available=True)
+    conn = _get_music_db(available_of=('SELECT song_id FROM song_genres WHERE genre = ?', [name]))
     try:
         song_rows = conn.execute(f'''
             SELECT s.id FROM song_genres g
@@ -538,7 +567,7 @@ def music_api_album(album_id):
 
 
 @app.route('/music/api/artists')
-@limiter.limit(music_api_rate_limit)
+@limiter.limit(music_api_rate_limit, deduct_when=_count_uncached_thumbnail)  # a 304 revalidation is free
 @_music_required
 def music_api_artists():
     """All artists with available songs."""
@@ -554,7 +583,7 @@ def music_api_artist(artist_id):
     """Artist detail with albums, top songs, and featuring albums."""
     if not _music_library_available():
         return jsonify({'error': 'ARTIST NOT FOUND'}), 404
-    conn = _get_music_db(with_available=True)
+    conn = _get_music_db(available_of=('SELECT song_id FROM song_artists WHERE artist_id = ?', [artist_id]))
     try:
         artist = conn.execute('SELECT id, name FROM artists WHERE id = ?', [artist_id]).fetchone()
         if not artist:

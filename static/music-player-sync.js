@@ -17,6 +17,8 @@
   const _SYNC_TAB_GONE_MS = 35000   // a closed tab's device stays online server-side for the 30 s window
   const _SYNC_KICK_KEY = 'mp_sync_kick'  // written after a command / transfer: sibling tabs poll at once
   const _SYNC_SIBLING_QUIET_MS = 30000  // a sibling's broadcast state is followed without fast polls this long
+  const _SYNC_LEADER_LOCK = 'onegy-music-sync-leader'  // Web Lock held by the tab that polls for this browser
+  const _SYNC_COMMAND_WAIT_MS = 10000  // a tab that sent a command polls for its result itself this long
   const _AUTO_NAME_RE = /^(Edge|Opera|Chrome|Firefox|Safari|Browser|ONE\.GY Desktop) on (iPad|iPhone|Android|Mac|Windows|Linux|ChromeOS|Device)$/
   let _syncTimer = null             // setTimeout handle for the next sync tick
   let _syncDueAt = 0                // when the scheduled tick runs (0: none scheduled)
@@ -44,6 +46,9 @@
   let _syncSiblingKicked = false    // a sibling tab sent a command or transfer
   let _syncChannel = null           // BroadcastChannel to this browser's other tabs (null: unavailable)
   let _syncSiblingHeard = null      // {id, at}: the active sibling tab whose state last came over the channel
+  let _syncLeader = false           // this tab holds the leader lock: its poll answers go to the other tabs
+  let _syncLeadAbort = null         // AbortController of this tab's leader lock request (null: none)
+  let _syncLeaderHeardAt = 0        // when the leader tab's last poll answer came over the channel
 
   // ─── Cross-Device Sync Engine ─────────────────────────────────
 
@@ -86,6 +91,7 @@
   // and a later tab may take it.
   window.addEventListener('pagehide', function() {
     _syncDropTab()
+    _syncResign()
     // The next page of this tab polls at once to show the mirror again
     if (mp._syncPhantomMode) _ssSet('mp_mirroring', '1')
     else _ssRemove('mp_mirroring')
@@ -156,6 +162,10 @@
   try { if (typeof BroadcastChannel === 'function') _syncChannel = new BroadcastChannel('onegy-music-sync') } catch (e) {}
   if (_syncChannel) _syncChannel.onmessage = function(e) {
     var m = e.data
+    if (_syncRunning && m && typeof m === 'object' && m.poll && typeof m.poll === 'object') {
+      _syncFollowLeader(m)
+      return
+    }
     if (!_syncRunning || !m || typeof m !== 'object' || !m.state || typeof m.device_id !== 'string' ||
         m.uid !== (mp.playerEl && mp.playerEl.dataset.uid) || m.device_id === mp._syncDeviceId ||
         !_syncSiblingIds()[m.device_id] || _syncPushing()) return
@@ -175,6 +185,66 @@
       _syncChannel.postMessage({ uid: mp.playerEl && mp.playerEl.dataset.uid, device_id: mp._syncDeviceId,
         device_name: mp._syncDeviceName, state: full, at: _syncLastPushSentAt })
     } catch (e) {}
+  }
+
+  // One tab per browser polls for all of them: the leader (a Web Lock, which
+  // passes to a waiting tab the moment the leader's page goes away) hands each
+  // poll answer to the others over the channel. A follower still polls for
+  // its own device, which a poll keeps online and which alone learns of the
+  // commands addressed to it and the results of the ones it sent, but at the
+  // idle rate unless it needs fast polls itself (it plays, controls a device,
+  // shows the devices panel, mirrors in a visible tab, waits on a command).
+  // Without Web Locks or BroadcastChannel every tab polls on its own.
+  function _syncLead() {
+    if (_syncLeadAbort || !_syncChannel || typeof AbortController !== 'function' ||
+        !navigator.locks || typeof navigator.locks.request !== 'function') return
+    var ctl = _syncLeadAbort = new AbortController()
+    navigator.locks.request(_SYNC_LEADER_LOCK, { signal: ctl.signal }, function() {
+      if (ctl.signal.aborted) return
+      _syncLeader = true
+      _syncKick()  // the other tabs wait on this tab's answers now
+      return new Promise(function(resolve) { ctl.signal.addEventListener('abort', resolve) })
+    }).catch(function() {})
+  }
+
+  function _syncResign() {
+    if (!_syncLeadAbort) return
+    _syncLeadAbort.abort()
+    _syncLeadAbort = null
+    _syncLeader = false
+  }
+
+  window.addEventListener('pageshow', function(e) {
+    if (e.persisted && _syncRunning) _syncLead()
+  })
+
+  function _syncShareAnswer(data) {
+    try {
+      _syncChannel.postMessage({ uid: mp.playerEl && mp.playerEl.dataset.uid, device_id: mp._syncDeviceId, poll: data })
+    } catch (e) {}
+  }
+
+  // The leader's answer, seen from this tab: devices are listed relative to
+  // this one, and what the server keeps per device (commands, results,
+  // registration) is left to this tab's own polls.
+  function _syncFollowLeader(m) {
+    if (_syncLeader || m.uid !== (mp.playerEl && mp.playerEl.dataset.uid) || m.device_id === mp._syncDeviceId ||
+        _syncPushing()) return
+    _syncLeaderHeardAt = Date.now()
+    var data = Object.assign({}, m.poll, {
+      devices: (Array.isArray(m.poll.devices) ? m.poll.devices : []).map(function(d) {
+        return Object.assign({}, d, { is_self: d.device_id === mp._syncDeviceId })
+      }),
+    })
+    if (data.state && typeof data.state_key === 'string') _syncKnownState = { key: data.state_key, state: data.state }
+    _syncApplyPoll(data, false)
+    _syncTightenSchedule()
+  }
+
+  function _syncFollowsLeader() {
+    var now = Date.now()
+    return !_syncLeader && now - _syncLeaderHeardAt < _SYNC_SIBLING_QUIET_MS &&
+      now - (mp._syncCommandSentAt || 0) > _SYNC_COMMAND_WAIT_MS
   }
 
   // The mirrored device is a sibling tab whose broadcasts arrive
@@ -212,11 +282,13 @@
   function _syncStart() {
     if (!mp._syncLoggedIn || !mp._syncEnabled) return
     _syncRunning = true
+    _syncLead()
     _syncKick()
   }
 
   function _syncStop() {
     _syncRunning = false
+    _syncResign()
     _syncClearTimers()
     _syncStopKeepAlive()
   }
@@ -318,16 +390,20 @@
   // devices panel is open. Another device online with nothing to follow: 3 s
   // (10 s hidden). Alone it only heartbeats under the server's 30 s online
   // window, and so does a paused track (its heartbeat is a push). A mirror of
-  // a sibling tab gets that tab's state over the channel, not by polling.
+  // a sibling tab gets that tab's state over the channel, not by polling,
+  // and a follower tab gets the leader tab's answers (_syncLead).
   // Failures back off exponentially.
   function _syncNextDelay() {
     var others = _syncOthersOnline()
     var pushing = _syncPushing()
+    var followsLeader = !pushing && _syncFollowsLeader()
     var delay
     if (pushing && _syncPlaying()) delay = others ? 1000 : 3000
-    else if ((mp._syncPhantomMode && !_syncFollowsBroadcast()) || mp._syncRemoteTarget) delay = document.hidden ? 5000 : 1000
+    else if ((mp._syncPhantomMode && !_syncFollowsBroadcast()) || mp._syncRemoteTarget) {
+      delay = !document.hidden ? 1000 : (followsLeader && !mp._syncRemoteTarget ? _SYNC_ALONE_MS : 5000)
+    }
     else if (mp.devicesPanel && mp.devicesPanel.classList.contains('mp-devices-visible')) delay = 1000
-    else if (others) delay = document.hidden ? 10000 : 3000
+    else if (others) delay = followsLeader ? _SYNC_ALONE_MS : (document.hidden ? 10000 : 3000)
     else delay = pushing ? _syncHeartbeatMs(false) : _SYNC_ALONE_MS
     // A paused track's heartbeat goes out on time, between slower ticks
     if (pushing && !_syncPlaying() && !_syncPushPending) {
@@ -541,12 +617,21 @@
     // The server leaves out a state this page already holds (state_unchanged)
     var known = _syncKnownState
     if (known) url += '&state_key=' + encodeURIComponent(known.key)
+    // ... and its queue when only the rest changed (playlist_unchanged)
+    var heldQueue = known && typeof known.state.queueKey === 'string' && Array.isArray(known.state.playlist) ? known.state : null
+    if (heldQueue) url += '&queue_key=' + encodeURIComponent(heldQueue.queueKey)
     _syncFetch(url, {
       credentials: 'same-origin',
       headers: { 'X-Requested-With': 'XMLHttpRequest' },
     }).then(function(data) {
       _syncPollInFlight = false
       _syncErrorCount = 0
+      if (data.playlist_unchanged === true) {
+        // The held queue goes back in before the answer is kept, shared or
+        // applied; one this page does not hold is never read as an empty queue.
+        if (!heldQueue || !data.state || data.state.queueKey !== heldQueue.queueKey) { _syncKnownState = null; return }
+        data.state = Object.assign({}, data.state, { playlist: heldQueue.playlist })
+      }
       if (data.state_unchanged === true) {
         // Not the state sent as state_key: drop it, the next poll gets it in full
         if (!known || data.state_key !== known.key) { _syncKnownState = null; return }
@@ -555,54 +640,60 @@
         _syncKnownState = { key: data.state_key, state: data.state }
       }
       if (data.registered === false) _syncRegisterDevice()
+      if (_syncLeader) _syncShareAnswer(data)
       if (epoch !== mp._syncEpoch) return
-      _syncLastPollData = data
-      mp._syncDevices = data.devices || []
-
-      // A command waits for this device: the active one claims it with a push
-      if (data.has_command) {
-        if (_syncPushing()) _syncPushState(_syncBuildState())
-        else _syncClaim()
-      }
-
-      // Check if we were requested to transfer to ourselves
-      if (data.transfer_to === mp._syncDeviceId) {
-        if (_syncPushing()) _syncClearTransfer()  // already playing here
-        else _syncAcceptTransfer(data)
-        return
-      }
-
-      if (_syncPushing()) {
-        if (data.transfer_to) _syncYieldToDevice(data.transfer_to)
-        // Another device claimed the session: the push response hands this one over
-        else if (data.active && data.active_device_id && data.active_device_id !== mp._syncDeviceId) _syncPushState(_syncBuildState())
-        mp._syncUpdateDevicesButton()
-        return
-      }
-
-      // The picked remote device went offline
-      if (mp._syncRemoteTarget && !mp._syncDevices.some(function(d) { return d.device_id === mp._syncRemoteTarget.id })) {
-        _syncClearRemoteTarget()
-      }
-
-      // A sibling tab's broadcasts are newer than an answer sent around them
-      if (!(_syncFollowsBroadcast() && data.active && data.active_device_id === mp._syncPhantomDeviceId)) _syncFollow(data)
-
-      // Results remain on the server until this requesting device acknowledges
-      // them. Retain the local ack state as well when the POST fails.
-      if (data.pending_result && data.pending_result.command_id) {
-        if (!_syncResultAckPending || _syncResultAckPending.command_id !== data.pending_result.command_id) {
-          _syncResultAckPending = data.pending_result
-          _syncHandleCommandResult(data.pending_result)
-        }
-        _syncAcknowledgeCommandResult()
-      }
-
-      mp._syncUpdateDevicesButton()
+      _syncApplyPoll(data, true)
     }).then(_syncTightenSchedule).catch(function(err) {
       _syncPollInFlight = false
       _syncOnError(err)
     })
+  }
+
+  // A poll answer: this tab's own (own), or the leader tab's (_syncFollowLeader)
+  function _syncApplyPoll(data, own) {
+    _syncLastPollData = data
+    mp._syncDevices = data.devices || []
+
+    // A command waits for this device: the active one claims it with a push
+    if (own && data.has_command) {
+      if (_syncPushing()) _syncPushState(_syncBuildState())
+      else _syncClaim()
+    }
+
+    // Check if we were requested to transfer to ourselves
+    if (data.transfer_to === mp._syncDeviceId) {
+      if (_syncPushing()) _syncClearTransfer()  // already playing here
+      else _syncAcceptTransfer(data)
+      return
+    }
+
+    if (_syncPushing()) {
+      if (data.transfer_to) _syncYieldToDevice(data.transfer_to)
+      // Another device claimed the session: the push response hands this one over
+      else if (data.active && data.active_device_id && data.active_device_id !== mp._syncDeviceId) _syncPushState(_syncBuildState())
+      mp._syncUpdateDevicesButton()
+      return
+    }
+
+    // The picked remote device went offline
+    if (mp._syncRemoteTarget && !mp._syncDevices.some(function(d) { return d.device_id === mp._syncRemoteTarget.id })) {
+      _syncClearRemoteTarget()
+    }
+
+    // A sibling tab's broadcasts are newer than an answer sent around them
+    if (!(_syncFollowsBroadcast() && data.active && data.active_device_id === mp._syncPhantomDeviceId)) _syncFollow(data)
+
+    // Results remain on the server until this requesting device acknowledges
+    // them. Retain the local ack state as well when the POST fails.
+    if (own && data.pending_result && data.pending_result.command_id) {
+      if (!_syncResultAckPending || _syncResultAckPending.command_id !== data.pending_result.command_id) {
+        _syncResultAckPending = data.pending_result
+        _syncHandleCommandResult(data.pending_result)
+      }
+      _syncAcknowledgeCommandResult()
+    }
+
+    mp._syncUpdateDevicesButton()
   }
 
   // Mirror the active remote device (a poll answer, or a sibling tab's broadcast)

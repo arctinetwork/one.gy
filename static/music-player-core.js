@@ -20,6 +20,7 @@
 //   music-player-phantom.js       phantom mode (mirroring a remote device)
 //   music-player-e2e.js           E2E encrypted track loading
 //   music-player-devices-panel.js devices panel list
+//   music-player-preview.js       catalog previews (music page)
 // Every file is an IIFE over the shared namespace `mp` (window._mpCore).
 // State used by more than one file lives on `mp` (mp.playlist, ...);
 // functions another file calls are exported with Object.assign(mp, ...) at

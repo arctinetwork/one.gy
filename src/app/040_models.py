@@ -881,7 +881,49 @@ class MusicUserPref(db.Model):
     # unfamiliar suggestions are kept rather than skipped.
     discovery_hits = db.Column(db.Float, nullable=False, default=1.0, server_default='1')
     discovery_misses = db.Column(db.Float, nullable=False, default=1.0, server_default='1')
+    # Adding songs from the catalog: 'off' | 'request' | 'add'; None follows music_user_requests.
+    request_level = db.Column(db.String(8), nullable=True)
     updated_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+
+# ─── Music requests (412_music_requests.py) ─────────────────────────────────
+# Songs, albums and artists users add from the catalog (Deezer). Ids are Deezer
+# ids. Download progress is read from the MusicJob rows ('dz:<track id>').
+
+class MusicRequest(db.Model):
+    """One user's add or request of a catalog song, album or artist. state is the
+    decision: 'pending' waits for an admin (request level), 'approved' is queued,
+    'rejected' was turned down."""
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id', ondelete='CASCADE'), nullable=False, index=True)
+    kind = db.Column(db.String(8), nullable=False)        # 'song' | 'album' | 'artist'
+    dz_id = db.Column(db.BigInteger, nullable=False)
+    title = db.Column(db.String(300), nullable=False)
+    subtitle = db.Column(db.String(300), nullable=True)   # artist name(s)
+    cover_url = db.Column(db.String(500), nullable=True)
+    artist_dz = db.Column(db.BigInteger, nullable=True)   # main artist (the artist itself for kind 'artist')
+    duration_ms = db.Column(db.Integer, nullable=True)
+    # Deezer track ids this request queued (JSON list), for progress.
+    tracks_json = db.Column(db.Text, nullable=True)
+    source = db.Column(db.String(12), nullable=False, default='search')
+    state = db.Column(db.String(10), nullable=False, default='approved')
+    note = db.Column(db.String(300), nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+    decided_at = db.Column(db.DateTime, nullable=True)
+    decided_by = db.Column(db.Integer, nullable=True)
+    __table_args__ = (
+        db.UniqueConstraint('user_id', 'kind', 'dz_id', name='uq_music_request'),
+        db.Index('ix_music_request_state', 'state', 'created_at'),
+        db.Index('ix_music_request_dz', 'kind', 'dz_id'),
+    )
+
+class MusicArtistFollow(db.Model):
+    """An artist a user added: followed for new releases, and kept on the roster."""
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id', ondelete='CASCADE'), nullable=False, index=True)
+    artist_dz = db.Column(db.BigInteger, nullable=False, index=True)
+    name = db.Column(db.String(300), nullable=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+    __table_args__ = (db.UniqueConstraint('user_id', 'artist_dz', name='uq_music_artist_follow'),)
 
 # ─── Music pipeline (music_worker.py) ───────────────────────────────────────
 # The worker owns library.db (what the site plays); these tables hold its queue,
@@ -1091,6 +1133,12 @@ _SETTING_DEFAULTS = {
     'music_spotlight_snooze_days': '14',
     # Worker: songs of artists users listen to are fetched sooner (075_priority.py).
     'music_boost_listened': '1.5',
+    # Catalog adds (412_music_requests.py): 'off' | 'request' (an admin approves) |
+    # 'add' (queued at once). Admins always add. Daily limits per user (0 = none).
+    'music_user_requests': 'add',
+    'music_request_daily_songs': '100',
+    'music_request_daily_albums': '20',
+    'music_request_daily_artists': '10',
     # Desktop sync (375_apiv1_sync.py / 376_apiv1_sync_uploads.py).
     'allow_desktop_sync': True,
     'max_devices_per_user': '20',

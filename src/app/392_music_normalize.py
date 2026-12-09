@@ -1,4 +1,6 @@
 # Title normalization and version classification (plan sections 7 and 11.1).
+# Shared by the app (catalog search, user requests) and the music worker, which
+# imports these names from app, so both decide "same song" the same way.
 #
 # Version words are read only from bracketed parts, " - " suffixes and Deezer's
 # title_version, never from the bare title: "Live Forever" is not a live song.
@@ -20,6 +22,8 @@ VERSION_RULES = (
     ('radio_edit', r'radio edit|\bedit\b|short version'),
     ('rerecording', r"taylor'?s version|re-?recorded|rerecorded"),
 )
+from difflib import SequenceMatcher
+
 _VERSION_RES = tuple((name, re.compile(rx, re.I)) for name, rx in VERSION_RULES)
 # Versions held by the default modes; the others need the Everything mode or a request.
 ORIGINAL_VERSIONS = ('original', 'rerecording')

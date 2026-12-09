@@ -6,6 +6,10 @@ import numpy as np
 
 # A 30 s preview yields ~240 frames; fewer than this is too little to judge.
 MIN_PREVIEW_FRAMES = 100
+# One raw Chromaprint frame (default algorithm, as ffmpeg's muxer runs it): the
+# audio is resampled to 11,025 Hz and frames start every 1,365 samples
+# (4,096-sample windows, two thirds overlapped), about 123.8 ms.
+FP_FRAME_MS = 1365 / 11025 * 1000
 
 
 def fingerprint(path):
@@ -18,14 +22,26 @@ def fingerprint(path):
     return np.frombuffer(result.stdout, dtype='<u4')
 
 
-def best_ber(short, long):
-    """Lowest bit error rate of `short` at any offset inside `long` (1.0 = no overlap)."""
+def best_match(short, long):
+    """(lowest bit error rate of `short` at any offset inside `long`, that
+    offset in frames); (1.0, None) when they cannot overlap."""
     n = len(short)
     if n == 0 or len(long) < n:
-        return 1.0
+        return 1.0, None
     windows = np.lib.stride_tricks.sliding_window_view(long, n)
     bits = np.bitwise_count(np.bitwise_xor(windows, short)).sum(axis=1, dtype=np.int64)
-    return float(bits.min()) / (32.0 * n)
+    offset = int(bits.argmin())
+    return float(bits[offset]) / (32.0 * n), offset
+
+
+def best_ber(short, long):
+    """Lowest bit error rate of `short` at any offset inside `long` (1.0 = no overlap)."""
+    return best_match(short, long)[0]
+
+
+def frames_ms(frames):
+    """Milliseconds from the start of the audio to a fingerprint frame offset."""
+    return int(round(frames * FP_FRAME_MS))
 
 
 def preview_fingerprint(url):

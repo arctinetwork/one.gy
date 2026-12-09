@@ -55,6 +55,8 @@
 /* Dashboard tracks are already the user's files: no like / add */
 .ui-v2 .music-player.mp-own-library :is(.mp-bar-heart, .mp-add-to-playlist, .mp-fs-heart-btn, .mp-fs-add-btn){ display:none; }
 .ui-v2 .music-player.mp-no-add :is(.mp-add-to-playlist, .mp-fs-add-btn){ display:none; }
+/* A catalog preview (music-player-preview.js): like / add would act on the paused queue track */
+.ui-v2 .music-player.mp-previewing :is(.mp-bar-heart, .mp-add-to-playlist, .mp-fs-heart-btn, .mp-fs-add-btn){ display:none; }
 
 /* Buttons */
 .ui-v2 .mp-btn{

@@ -1,10 +1,11 @@
 /* ============================================================================
    admin-music.js — Music tab of the admin console.
-   A seven-view dashboard (Overview, Discovery, Rules, Priorities, Downloads,
-   Connections, Limits) built from /admin/api/music, laid out like the Monitoring tab
+   An eight-view dashboard (Overview, Discovery, Rules, Priorities, Downloads,
+   Requests, Connections, Limits) built from /admin/api/music, laid out like the Monitoring tab
    (.mon-* panels). admin.js (tabMusic) loads the data, polls it and wires the
    controls (data-music-* attributes); this file owns the markup and the view
-   tabs. admin.js loads this file when the Music tab first opens.
+   tabs. The Requests view loads and wires its own data (data-mr-*).
+   admin.js loads this file when the Music tab first opens.
    ========================================================================== */
 (function () {
   'use strict'
@@ -32,7 +33,7 @@
     lease_expired: 'Interrupted'
   }
   var VIEWS = [['overview', 'Overview'], ['discovery', 'Discovery'], ['rules', 'Rules'], ['priorities', 'Priorities'],
-    ['downloads', 'Downloads'], ['connections', 'Connections'], ['limits', 'Limits']]
+    ['downloads', 'Downloads'], ['requests', 'Requests'], ['connections', 'Connections'], ['limits', 'Limits']]
   // Follow modes, widest first: [value, label, colour in the roster bar]
   var MODES = [['everything', 'Everything', 'var(--kind-code)'], ['discography', 'Full discography', 'var(--accent)'],
     ['essentials', 'Essentials', 'var(--kind-media)'], ['top_tracks', 'Top tracks', 'var(--kind-image)'],
@@ -515,6 +516,180 @@
       '</div>'
   }
 
+  // ---- Requests (catalog adds) ----------------------------------------------------
+  // Loaded from /admin/api/music/requests when the view opens, and wired here
+  // (data-mr-* attributes) rather than in admin.js.
+  var LEVELS = [['off', 'Off'], ['request', 'Request: an admin approves'], ['add', 'Add: added at once']]
+  var REQ_LIMITS = [['daily_songs', 'Songs a day', 'songs'], ['daily_albums', 'Albums a day', 'albums'], ['daily_artists', 'Artists a day', 'artists']]
+  var REQ_STATUS = { adding: ['Adding', 'accent'], ready: ['Added', 'good'], following: ['Following', 'good'], unavailable: ['Not available', 'warn'],
+    rejected: ['Turned down', ''], new: ['Unfollowed', ''], pending: ['Waiting', 'warn'] }
+  var KINDS = { song: 'Song', album: 'Album', artist: 'Artist' }
+  var REQ_TTL_MS = 20000
+  var req = { data: null, at: 0, loading: false, picked: {}, note: '' }
+
+  function reqCover (x) {
+    return x.cover_url ? '<img class="mu-adm-cover" src="' + H.esc(x.cover_url) + '" alt="" loading="lazy">' : '<span class="mu-adm-cover"></span>'
+  }
+  function reqItem (x) {
+    return '<span class="mon-node"><b>' + H.esc(x.title) + '</b><span>' +
+      H.esc([KINDS[x.kind] + (x.kind !== 'song' && x.tracks ? ' · ' + H.num(x.tracks) + ' songs' : ''), x.subtitle].filter(Boolean).join(' · ')) + '</span></span>'
+  }
+  function reqSettings (r) {
+    var s = r.settings
+    var level = '<div class="rd-field-row"><div class="rd-field-text"><label class="rd-field-label" for="muReqLevel">Adding from the catalog</label>' +
+      '<p class="rd-field-hint">Search also shows songs, albums and artists the library does not have yet. Admins always add at once.</p></div>' +
+      '<div class="adm-inline">' + select('id="muReqLevel" data-mr-level', LEVELS, s.level, 'Adding from the catalog') + '</div></div>'
+    var limits = REQ_LIMITS.map(function (l) {
+      return '<div class="rd-field-row"><div class="rd-field-text"><label class="rd-field-label" for="muReq_' + l[0] + '">' + H.esc(l[1]) + '</label>' +
+        '<p class="rd-field-hint">Per user, each day (UTC). 0 means no limit. Admins have none.</p></div><div class="adm-inline">' +
+        '<input class="form-input adm-num-input" type="number" id="muReq_' + l[0] + '" min="0" max="100000" step="1" data-mr-limit="' + l[0] + '" value="' + H.esc(s[l[0]]) + '">' +
+        '<span class="adm-unit">' + H.esc(l[2]) + '</span></div></div>'
+    }).join('')
+    return panel('Catalog adds', level + limits, { meta: 'Saved as you change a value' })
+  }
+  function reqOverrides (r) {
+    var opts = [['', 'Site setting']].concat(LEVELS)
+    var rows = r.overrides.map(function (o) {
+      return '<tr><td data-label="User"><b class="mu-adm-strong">' + H.esc(o.username) + '</b></td>' +
+        '<td data-label="Level">' + select('data-mr-override="' + o.user_id + '"', opts, o.level || '', 'Level for ' + o.username) + '</td></tr>'
+    })
+    var add = '<div class="mu-adm-pad mu-adm-genre-add"><label class="sr-only" for="muReqUser">Username</label>' +
+      '<input class="form-input" id="muReqUser" placeholder="Username" autocomplete="off" maxlength="100">' +
+      select('id="muReqUserLevel"', LEVELS, 'request', 'Level') +
+      '<button type="button" class="rd-btn rd-btn-sm rd-btn-primary" data-mr-override-add>Set</button></div>'
+    return panel('Per-user levels', add + (rows.length ? table([['User'], ['Level']], rows)
+      : '<p class="mon-sub mon-foot">Everyone follows the setting.</p>'), { flush: true, meta: H.num(r.overrides.length) + ' users' })
+  }
+  function reqPending (r) {
+    var all = r.pending.length && r.pending.every(function (x) { return req.picked[x.id] })
+    var rows = r.pending.map(function (x) {
+      return '<tr><td data-label=""><label class="rd-check"><input type="checkbox" data-mr-pick="' + x.id + '"' + (req.picked[x.id] ? ' checked' : '') +
+        ' aria-label="Select ' + H.esc(x.title) + '"></label></td><td data-label="Item">' + reqItem(x) + '</td>' +
+        '<td data-label="User">' + H.esc(x.username || '') + '</td><td data-label="Asked">' + ago(sinceIso(x.created_at)) + '</td>' +
+        '<td data-label=""><span class="adm-inline"><button type="button" class="rd-btn rd-btn-sm rd-btn-primary" data-mr-decide="approve" data-id="' + x.id + '">Approve</button>' +
+        '<button type="button" class="rd-btn rd-btn-sm rd-btn-ghost" data-mr-decide="reject" data-id="' + x.id + '">Reject</button></span></td></tr>'
+    })
+    var bar = '<div class="mu-adm-pad mu-adm-row-end"><label class="rd-check"><input type="checkbox" data-mr-pick-all' + (all ? ' checked' : '') + '> Select all</label>' +
+      '<span class="adm-inline"><label class="sr-only" for="muReqNote">Note to the user</label>' +
+      '<input class="form-input" id="muReqNote" maxlength="300" autocomplete="off" placeholder="Note to the user (optional)" value="' + H.esc(req.note) + '">' +
+      '<button type="button" class="rd-btn rd-btn-sm rd-btn-primary" data-mr-bulk="approve">Approve selected</button>' +
+      '<button type="button" class="rd-btn rd-btn-sm rd-btn-ghost" data-mr-bulk="reject">Reject selected</button></span></div>'
+    return panel('Waiting for approval', rows.length ? bar + table([[''], ['Item'], ['User'], ['Asked'], ['']], rows)
+      : '<p class="mon-sub mon-foot">Nothing is waiting. With Request, what users ask for waits here.</p>',
+    { flush: true, meta: H.num(r.pending.length) + ' waiting' })
+  }
+  function reqRecent (r) {
+    var rows = r.recent.map(function (x) {
+      var st = REQ_STATUS[x.status] || [x.status, '']
+      var count = x.kind !== 'artist' && x.total > 1 ? H.num(x.done) + ' of ' + H.num(x.total) + ' · ' : ''
+      return '<li class="mu-adm-song">' + reqCover(x) + '<span class="mu-adm-song-text"><b>' + H.esc(x.title) + '</b><span>' +
+        H.esc([KINDS[x.kind], x.subtitle, x.username].filter(Boolean).join(' · ')) + '</span></span>' +
+        '<span class="mu-adm-tags">' + H.pill(st[0], st[1]) + '</span><span class="mu-adm-faint">' + count + ago(sinceIso(x.created_at)) + '</span></li>'
+    }).join('')
+    return panel('Recent adds', rows ? '<ul class="mu-adm-songs">' + rows + '</ul>' : '<p class="mon-sub mon-foot">No adds yet.</p>',
+      { flush: true, meta: 'Last ' + r.recent.length })
+  }
+  function reqPane () {
+    var r = req.data
+    if (!r) return '<p class="mon-sub mon-foot">Loading requests…</p>'
+    return '<div class="mon-cols is-2">' + reqSettings(r) + reqOverrides(r) + '</div>' + reqPending(r) + reqRecent(r)
+  }
+
+  function toast (m, c) { if (window.showToast) window.showToast(m, c) }
+  function send (method, url, body) {
+    var m = document.querySelector('meta[name="csrf-token"]')
+    return fetch(url, {
+      method: method, body: body ? JSON.stringify(body) : undefined,
+      headers: { 'X-CSRFToken': m ? m.getAttribute('content') : '', 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/json' }
+    }).then(function (r) {
+      return r.json().catch(function () { return {} }).then(function (d) {
+        if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status))
+        return d
+      })
+    })
+  }
+  function busy (el, on) {
+    el.disabled = on
+    if (on) el.setAttribute('data-music-busy', ''); else el.removeAttribute('data-music-busy')
+  }
+  function paintRequests () {
+    var el = document.getElementById('mu-view-requests'), a = document.activeElement
+    if (!el || el.hidden || !H) return
+    // Never repaint under a field the admin is typing in.
+    if (a && el.contains(a) && a.matches('input:not([type="checkbox"]), select')) return
+    el.innerHTML = reqPane()
+  }
+  function loadRequests (force) {
+    if (req.loading || (!force && req.data && Date.now() - req.at < REQ_TTL_MS)) return
+    req.loading = true
+    send('GET', '/admin/api/music/requests').then(function (d) {
+      req.data = d; req.at = Date.now()
+      var open = {}
+      d.pending.forEach(function (x) { open[x.id] = true })
+      Object.keys(req.picked).forEach(function (id) { if (!open[id]) delete req.picked[id] })
+      paintRequests()
+    }).catch(function (err) { toast(err.message || 'COULD NOT LOAD REQUESTS', 'error') })
+      .then(function () { req.loading = false })
+  }
+  function reqSave (input, url, body) {
+    busy(input, true)
+    send('POST', url, body).then(function () { toast('SAVED', 'success') })
+      .catch(function (err) { toast(err.message || 'COULD NOT SAVE', 'error') })
+      .then(function () { busy(input, false); loadRequests(true) })
+  }
+  function reqDecide (btn, ids, action) {
+    busy(btn, true)
+    send('POST', '/admin/api/music/requests/decide', { ids: ids, action: action, note: req.note.trim() || null }).then(function (d) {
+      ids.forEach(function (id) { delete req.picked[id] })
+      if (!d.left) req.note = ''
+      toast(H.num(d.done) + (action === 'approve' ? ' approved' : ' turned down') +
+        (d.left ? ' · ' + H.num(d.left) + ' still waiting: the catalog is busy, try again in a minute' : ''), d.left ? 'error' : 'success')
+    }).catch(function (err) { toast(err.message || 'COULD NOT SAVE', 'error') })
+      .then(function () { busy(btn, false); loadRequests(true) })
+  }
+  var wired = false
+  function wireRequests () {
+    if (wired) return
+    wired = true
+    document.addEventListener('click', function (e) {
+      var t = e.target.closest && e.target.closest('[data-mr-decide], [data-mr-bulk], [data-mr-override-add]')
+      if (!t || !t.closest('.mu-adm')) return
+      if (t.hasAttribute('data-mr-override-add')) {
+        var name = document.getElementById('muReqUser'), level = document.getElementById('muReqUserLevel')
+        if (!name || !name.value.trim()) { toast('ENTER A USERNAME', 'error'); return }
+        reqSave(t, '/admin/api/music/users/request-level', { username: name.value.trim(), level: level.value })
+        return
+      }
+      var action = t.getAttribute('data-mr-decide') || t.getAttribute('data-mr-bulk')
+      var ids = t.hasAttribute('data-mr-decide') ? [Number(t.getAttribute('data-id'))]
+        : Object.keys(req.picked).filter(function (id) { return req.picked[id] }).map(Number)
+      if (!ids.length) { toast('SELECT AT LEAST ONE REQUEST', 'error'); return }
+      reqDecide(t, ids, action)
+    })
+    document.addEventListener('change', function (e) {
+      var t = e.target
+      if (!t.closest || !t.closest('.mu-adm')) return
+      if (t.matches('[data-mr-pick]')) {
+        req.picked[t.getAttribute('data-mr-pick')] = t.checked
+        var allBox = document.querySelector('[data-mr-pick-all]')
+        if (allBox && req.data) allBox.checked = req.data.pending.every(function (x) { return req.picked[x.id] })
+      } else if (t.matches('[data-mr-pick-all]')) {
+        if (req.data) req.data.pending.forEach(function (x) { req.picked[x.id] = t.checked })
+        document.querySelectorAll('[data-mr-pick]').forEach(function (c) { c.checked = t.checked })
+      } else if (t.matches('[data-mr-level]')) {
+        reqSave(t, '/admin/api/music/requests/settings', { level: t.value })
+      } else if (t.matches('[data-mr-limit]')) {
+        var v = parseInt(t.value, 10)
+        if (isNaN(v)) { loadRequests(true); return }
+        var body = {}; body[t.getAttribute('data-mr-limit')] = v
+        reqSave(t, '/admin/api/music/requests/settings', body)
+      } else if (t.matches('[data-mr-override]')) {
+        reqSave(t, '/admin/api/music/users/' + t.getAttribute('data-mr-override') + '/request-level', { level: t.value || null })
+      }
+    })
+    document.addEventListener('input', function (e) { if (e.target.id === 'muReqNote') req.note = e.target.value })
+  }
+
   // ---- Public API ------------------------------------------------------------------------
   // Only the open view is built; the others are built from `last` when first shown.
   var PANES = {
@@ -530,6 +705,10 @@
         '<div class="mon-cols is-2">' + queue(d) + problems(d) + '</div>' +
         '<div class="mon-cols is-2">' + recent(d) + sources(d) + '</div>'
     },
+    requests: function (d) {
+      setTimeout(function () { loadRequests(req.data && d.requests_pending !== req.data.pending.length) }, 0)
+      return reqPane()
+    },
     connections: function (d) { return '<div class="mon-cols is-2">' + workers(d) + proxies(d) + '</div>' },
     limits: function (d) { return limits(d) }
   }
@@ -537,6 +716,7 @@
 
   function render (d, helpers) {
     H = helpers
+    wireRequests()
     if (!VIEWS.some(function (v) { return v[0] === view })) view = 'overview'
     var rows = checks(d)
     last = { d: d, rows: rows }
@@ -545,7 +725,8 @@
     var tabs = '<div class="rd-tabs mon-tabs" role="tablist" aria-label="Music views">' + VIEWS.map(function (v) {
       var on = v[0] === view, tone = v[0] === 'overview' ? '' : worst[v[0]]
       return '<button type="button" class="rd-tab' + (on ? ' is-active' : '') + '" role="tab" id="mu-tab-' + v[0] + '" aria-controls="mu-view-' + v[0] + '" aria-selected="' + on + '" data-music-view="' + v[0] + '">' +
-        H.esc(v[1]) + (tone === 'bad' || tone === 'warn' ? '<span class="mon-tab-dot is-' + tone + '" aria-label="needs attention"></span>' : '') + '</button>'
+        H.esc(v[1]) + (tone === 'bad' || tone === 'warn' ? '<span class="mon-tab-dot is-' + tone + '" aria-label="needs attention"></span>' : '') +
+        (v[0] === 'requests' && d.requests_pending ? '<span class="rd-badge" aria-label="' + d.requests_pending + ' waiting">' + H.num(d.requests_pending) + '</span>' : '') + '</button>'
     }).join('') + '</div>'
     function pane (id) {
       var on = id === view
@@ -570,6 +751,7 @@
       if (on && !x.firstChild && last) x.innerHTML = PANES[v](last.d, last.rows)
       x.hidden = !on
     })
+    if (v === 'requests') loadRequests(false)
   }
 
   function preset (name) {

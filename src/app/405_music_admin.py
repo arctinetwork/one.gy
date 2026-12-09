@@ -224,6 +224,7 @@ def _music_live(now):
         'problems': problems,
         'sources': sources,
         'direct': bool(get_setting('music_proxy_direct')),
+        'requests_pending': MusicRequest.query.filter_by(state='pending').count(),
     }
 
 
@@ -541,3 +542,179 @@ def admin_api_music_genre_remove(rule_id):
     _music_invalidate_heavy()
     print(f'[ADMIN] Music genre rule {rule.genre} removed')
     return jsonify({'success': True})
+
+
+
+# ─── Admin: catalog requests (412_music_requests.py) ────────────────────────
+_MUSIC_REQUEST_LIMIT_KEYS = {'daily_songs': 'music_request_daily_songs', 'daily_albums': 'music_request_daily_albums',
+                             'daily_artists': 'music_request_daily_artists'}
+_MUSIC_REQUEST_LIMIT_MAX = 100000
+_MUSIC_REQUESTS_PENDING_MAX = 200
+_MUSIC_REQUESTS_RECENT = 50
+_MUSIC_REQUEST_DECIDE_MAX = 100
+# Approvals read Deezer again (the shared catalog limiter); the rest wait for the next press.
+_MUSIC_REQUEST_DECIDE_SECONDS = 20
+_MUSIC_REQUEST_NOTE_MAX = 300
+
+
+def _music_request_json(req, usernames, progress=None):
+    item = {'id': req.id, 'user_id': req.user_id, 'username': usernames.get(req.user_id), 'kind': req.kind,
+            'dz_id': req.dz_id, 'title': req.title, 'subtitle': req.subtitle,
+            'cover_url': _music_cover_proxy_url(req.cover_url), 'source': req.source, 'state': req.state,
+            'note': req.note, 'tracks': len(_music_json_ids(req.tracks_json)),
+            'created_at': _music_iso(req.created_at), 'decided_at': _music_iso(req.decided_at)}
+    if progress is not None:
+        item.update(status=progress['state'], done=progress['done'], total=progress['total'])
+    return item
+
+
+@app.route('/admin/api/music/requests')
+@limiter.limit(admin_rate_limit)
+@admin_required
+def admin_api_music_requests():
+    """Catalog request settings, pending requests (oldest first), recent
+    decisions with download progress, and per-user level overrides."""
+    pending = MusicRequest.query.filter_by(state='pending').order_by(MusicRequest.created_at.asc(), MusicRequest.id.asc()) \
+        .limit(_MUSIC_REQUESTS_PENDING_MAX).all()
+    recent = MusicRequest.query.filter(MusicRequest.state.in_(('approved', 'rejected'))) \
+        .order_by(MusicRequest.created_at.desc(), MusicRequest.id.desc()).limit(_MUSIC_REQUESTS_RECENT).all()
+    overrides = db.session.query(MusicUserPref.user_id, User.username, MusicUserPref.request_level) \
+        .join(User, User.id == MusicUserPref.user_id).filter(MusicUserPref.request_level.isnot(None)) \
+        .order_by(User.username).all()
+    user_ids = sorted({r.user_id for r in pending + recent})
+    usernames = dict(db.session.query(User.id, User.username).filter(User.id.in_(user_ids)).all()) if user_ids else {}
+    progress = _music_requests_progress(recent)
+    return jsonify({
+        'settings': {'level': get_setting_value('music_user_requests'),
+                     **{key: get_numeric_setting(setting) for key, setting in _MUSIC_REQUEST_LIMIT_KEYS.items()}},
+        'pending': [_music_request_json(r, usernames) for r in pending],
+        'recent': [_music_request_json(r, usernames, progress[r.id]) for r in recent],
+        'overrides': [{'user_id': u, 'username': name, 'level': level} for u, name, level in overrides],
+    })
+
+
+@app.route('/admin/api/music/requests/settings', methods=['POST'])
+@limiter.limit(admin_rate_limit)
+@admin_required
+def admin_api_music_requests_settings():
+    """{level?: off|request|add, daily_songs?, daily_albums?, daily_artists?} (0 = no limit). All or nothing."""
+    import math
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data:
+        return jsonify({'error': 'NOTHING TO CHANGE'}), 400
+    prepared = {}
+    for key, value in data.items():
+        if key == 'level':
+            if value not in _MUSIC_REQUEST_LEVELS:
+                return jsonify({'error': 'UNKNOWN LEVEL'}), 400
+            prepared['music_user_requests'] = value
+        elif key in _MUSIC_REQUEST_LIMIT_KEYS:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+                    or value != int(value) or not 0 <= value <= _MUSIC_REQUEST_LIMIT_MAX:
+                return jsonify({'error': f'{key.upper()} MUST BE A WHOLE NUMBER FROM 0 TO {_MUSIC_REQUEST_LIMIT_MAX}'}), 400
+            prepared[_MUSIC_REQUEST_LIMIT_KEYS[key]] = int(value)
+        else:
+            return jsonify({'error': f'UNKNOWN SETTING {str(key)[:64].upper()}'}), 400
+    try:
+        for key, value in prepared.items():
+            _stage_setting(key, value)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        print(f'[ADMIN] Music request settings not saved: {e}')
+        return jsonify({'error': 'FAILED TO SAVE'}), 500
+    for key in prepared:
+        _invalidate_settings_cache(key)
+    print(f'[ADMIN] Music request settings: {prepared}')
+    return jsonify({'success': True})
+
+
+@app.route('/admin/api/music/requests/decide', methods=['POST'])
+@limiter.limit(admin_rate_limit)
+@admin_required
+def admin_api_music_requests_decide():
+    """{ids, action: approve|reject, note?}. Approving runs the add path for the
+    requester. Approvals that do not fit in _MUSIC_REQUEST_DECIDE_SECONDS (or
+    find the catalog down) stay pending: {done, left}."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'INVALID REQUEST'}), 400
+    ids, action, note = data.get('ids'), data.get('action'), data.get('note')
+    if not isinstance(ids, list) or not ids or len(ids) > _MUSIC_REQUEST_DECIDE_MAX \
+            or not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
+        return jsonify({'error': f'CHOOSE 1 TO {_MUSIC_REQUEST_DECIDE_MAX} REQUESTS'}), 400
+    if action not in ('approve', 'reject'):
+        return jsonify({'error': 'UNKNOWN ACTION'}), 400
+    if note is not None and not isinstance(note, str):
+        return jsonify({'error': 'NOTE MUST BE TEXT'}), 400
+    note = (note or '').strip()[:_MUSIC_REQUEST_NOTE_MAX] or None
+    if note and _LOG_UNSAFE_RE.search(note):
+        return jsonify({'error': 'INVALID NOTE'}), 400
+    admin_id = session['logged_in_user_id']
+    deadline = time.monotonic() + _MUSIC_REQUEST_DECIDE_SECONDS
+    done = left = 0
+    for req in MusicRequest.query.filter(MusicRequest.id.in_(ids), MusicRequest.state == 'pending') \
+            .order_by(MusicRequest.created_at.asc(), MusicRequest.id.asc()).all():
+        if action == 'reject':
+            req.state, req.note, req.decided_at, req.decided_by = 'rejected', note, datetime.now(timezone.utc), admin_id
+            done += 1
+            continue
+        wait = deadline - time.monotonic()
+        if wait <= 0:
+            left += 1
+            continue
+        try:
+            _music_request_approve(req, admin_id, note, wait)
+            db.session.commit()
+            done += 1
+        except _MusicCatalogDown:
+            db.session.rollback()
+            left += 1
+    db.session.commit()
+    print(f'[ADMIN] Music requests {action}d: {done} (left pending: {left})')
+    return jsonify({'success': True, 'done': done, 'left': left})
+
+
+def _music_set_request_level(user, data):
+    if not isinstance(data, dict) or 'level' not in data:
+        return jsonify({'error': 'LEVEL IS REQUIRED'}), 400
+    level = data['level']
+    if level is not None and level not in _MUSIC_REQUEST_LEVELS:
+        return jsonify({'error': 'UNKNOWN LEVEL'}), 400
+    pref = MusicUserPref.query.filter_by(user_id=user.id).first()
+    if pref is None:
+        if level is None:
+            return jsonify({'success': True, 'user_id': user.id, 'username': user.username, 'level': None})
+        pref = MusicUserPref(user_id=user.id, autoplay=True)
+        db.session.add(pref)
+    pref.request_level = level
+    pref.updated_at = datetime.now(timezone.utc)
+    db.session.commit()
+    print(f'[ADMIN] Music request level of user {user.id}: {level or "site default"}')
+    return jsonify({'success': True, 'user_id': user.id, 'username': user.username, 'level': level})
+
+
+@app.route('/admin/api/music/users/<int:user_id>/request-level', methods=['POST'])
+@limiter.limit(admin_rate_limit)
+@admin_required
+def admin_api_music_user_request_level(user_id):
+    """{level: null|off|request|add}: one user's catalog level (null = the site setting)."""
+    user = db.session.get(User, user_id)
+    if user is None:
+        return jsonify({'error': 'USER NOT FOUND'}), 404
+    return _music_set_request_level(user, request.get_json(silent=True))
+
+
+@app.route('/admin/api/music/users/request-level', methods=['POST'])
+@limiter.limit(admin_rate_limit)
+@admin_required
+def admin_api_music_user_request_level_by_name():
+    """{username, level}: the same, by username."""
+    data = request.get_json(silent=True)
+    username = data.get('username') if isinstance(data, dict) else None
+    if not isinstance(username, str) or not username.strip():
+        return jsonify({'error': 'USERNAME IS REQUIRED'}), 400
+    user = User.query.filter(db.func.lower(User.username) == username.strip().lower()).first()
+    if user is None:
+        return jsonify({'error': 'USER NOT FOUND'}), 404
+    return _music_set_request_level(user, data)

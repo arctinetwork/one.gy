@@ -85,6 +85,8 @@ def cleanup_job():
                 ('note_versions',          _cleanup_note_versions),
                 # AUDIT FIX A16: pick up songs added to / removed from disk without a restart.
                 ('music_library_rescan',   maybe_rescan_available_songs),
+                # Likes and playlist rows of catalog songs ('dz:<id>') that were published since.
+                ('music_catalog_promote',  _music_promote_dz_rows),
             ):
                 # BUG FIX M6: re-verify ownership at every sub-task boundary.
                 if not _scheduler_owns_lease():

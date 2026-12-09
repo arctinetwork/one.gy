@@ -4,6 +4,8 @@
 # Download threads per egress (YouTube limits each IP separately), up to the max.
 ACQUIRE_THREADS_PER_EGRESS = 2
 MAX_ACQUIRE_THREADS = 16
+# Plus one thread for user requests only (bucket 0), which looks this often.
+REQUEST_POLL_S = 2
 DISK_CHECK_EVERY = 300
 HEARTBEAT_EVERY = 10
 # A worker not seen for this long is offline (and loses the discovery role).
@@ -153,6 +155,7 @@ def discovery_loop():
                 if listened - floored:
                     listened_floors(listened - floored)
                 floored = listened
+                user_floors()
                 due = artists_due()
                 for artist_id in due:
                     if STOP.is_set() or _discovery_allowed():
@@ -182,10 +185,11 @@ def discovery_loop():
         STOP.wait(30)
 
 
-def acquire_loop(index):
+def acquire_loop(index, requests_only=False):
+    """One download thread; requests_only: the fast lane for user requests."""
     while not STOP.is_set():
         try:
-            if index >= ACQUIRE_THREADS_PER_EGRESS * max(1, len(egresses())):
+            if not requests_only and index >= ACQUIRE_THREADS_PER_EGRESS * max(1, len(egresses())):
                 ACTIVITY.pop(threading.current_thread().name, None)
                 STOP.wait(HEARTBEAT_EVERY)
                 continue
@@ -210,10 +214,10 @@ def acquire_loop(index):
                              else f'Waiting for YouTube until {_until(e.until)}')
                 _wait_paused(e, cap=60)
                 continue
-            jobs = jobs_lease(1)
+            jobs = jobs_lease(1, requests_only)
             if not jobs:
-                set_activity('Idle: nothing queued')
-                STOP.wait(30)
+                set_activity('Idle: no requests' if requests_only else 'Idle: nothing queued')
+                STOP.wait(REQUEST_POLL_S if requests_only else 30)
                 continue
             acquire(jobs[0])
         except Exception:
@@ -317,6 +321,7 @@ def run():
                threading.Thread(target=heartbeat_loop, name='heartbeat', daemon=True)]
     threads += [threading.Thread(target=acquire_loop, args=(i,), name=f'acquire-{i}', daemon=True)
                 for i in range(MAX_ACQUIRE_THREADS)]
+    threads.append(threading.Thread(target=acquire_loop, args=(0, True), name='acquire-req', daemon=True))
     for thread in threads:
         thread.start()
     while not STOP.wait(1):

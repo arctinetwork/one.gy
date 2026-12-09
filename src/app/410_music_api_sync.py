@@ -21,6 +21,10 @@ def music_api_toggle_like(song_id):
     # persist arbitrary multi-KB junk into the likes table.
     if not _music_valid_song_id(song_id):
         return jsonify({'error': 'INVALID SONG ID'}), 400
+    # A catalog song ('dz:<id>') is requested first and stays 'dz:' until published.
+    dz_id = _music_dz_id(song_id)
+    if dz_id is None and song_id.startswith('dz:'):
+        return jsonify({'error': 'INVALID SONG ID'}), 400
     liked = _json_object_body().get('liked')
     if liked is not None and not isinstance(liked, bool):
         return jsonify({'error': 'LIKED MUST BE TRUE OR FALSE'}), 400
@@ -35,6 +39,10 @@ def music_api_toggle_like(song_id):
             _music_taste_signal(user_id, song_id, 'unlike')
         return jsonify({'liked': False})
     if not existing:
+        if dz_id is not None:
+            refused = _music_save_request(user_id, dz_id, 'like')
+            if refused:
+                return refused
         db.session.add(MusicLike(user_id=user_id, song_id=song_id, liked_at=datetime.now(timezone.utc)))
         try:
             db.session.commit()
@@ -46,16 +54,25 @@ def music_api_toggle_like(song_id):
     return jsonify({'liked': True})
 
 
+def _music_song_list_etag(prefix, song_ids, extra):
+    """Weak ETag of a song list: the ordered ids, the library snapshot, the
+    placeholders of catalog ('dz:') songs (their state moves without either) and extra."""
+    dz = _music_dz_placeholders(song_ids) if any(s.startswith('dz:') for s in song_ids) else {}
+    body = json.dumps([song_ids, extra, dz], sort_keys=True, separators=(',', ':'), default=str)
+    digest = hashlib.sha256(body.encode('utf-8')).hexdigest()[:32]
+    return f'{prefix}-{_MUSIC_CATALOG_KEY}-{_MUSIC_CATALOG_BOOT}-{digest}'
+
+
 @app.route('/music/api/liked-songs')
-@limiter.limit(music_api_rate_limit)
+@limiter.limit(music_api_rate_limit, deduct_when=_count_uncached_thumbnail)  # a 304 revalidation is free
 @_music_required
 def music_api_liked_songs():
-    """Full liked songs list with metadata, ordered by liked_at DESC."""
+    """Full liked songs list with metadata, ordered by liked_at DESC. ETag -> 304."""
     user_id = session['logged_in_user_id']
-    likes = MusicLike.query.filter_by(user_id=user_id).order_by(MusicLike.liked_at.desc()).all()
-    song_ids = [l.song_id for l in likes]
-    songs = _enrich_songs_from_library(song_ids)
-    return jsonify(songs)
+    song_ids = [song_id for (song_id,) in db.session.query(MusicLike.song_id).filter_by(user_id=user_id)
+                .order_by(MusicLike.liked_at.desc())]
+    return _music_etag_response(_music_song_list_etag('ml', song_ids, None),
+                                lambda: jsonify(_enrich_songs_from_library(song_ids)), weak=True)
 
 
 # ─── Music Playlists API ────────────────────────────────────────────────────
@@ -90,29 +107,18 @@ def _music_playlists_payload(user_id):
     ).group_by(MusicPlaylistSong.playlist_id).all()
     counts_by_playlist = {pid: int(cnt) for pid, cnt in count_rows}
 
-    # Single query: lowest-position song per playlist (the "cover" song).
-    # Group by playlist_id and take MIN(position) to find which row to fetch.
-    min_pos_rows = db.session.query(
-        MusicPlaylistSong.playlist_id, db.func.min(MusicPlaylistSong.position)
+    # Single query: the lowest-position song per playlist (the "cover" song),
+    # joined on each playlist's MIN(position) so only those rows are read.
+    min_pos = db.session.query(
+        MusicPlaylistSong.playlist_id.label('playlist_id'), db.func.min(MusicPlaylistSong.position).label('position')
     ).filter(
         MusicPlaylistSong.playlist_id.in_(playlist_ids)
-    ).group_by(MusicPlaylistSong.playlist_id).all()
-    min_pos_pairs = [(pid, mp) for pid, mp in min_pos_rows if mp is not None]
-
+    ).group_by(MusicPlaylistSong.playlist_id).subquery()
     first_song_by_playlist = {}
-    if min_pos_pairs:
-        # Build an OR query: (playlist_id=X AND position=Y) OR ...
-        # In practice the pair count is small (one per playlist).
-        first_song_rows = db.session.query(
-            MusicPlaylistSong.playlist_id, MusicPlaylistSong.song_id, MusicPlaylistSong.position
-        ).filter(
-            MusicPlaylistSong.playlist_id.in_([pid for pid, _ in min_pos_pairs])
-        ).all()
-        # Pick the (playlist_id, song_id) that matches the MIN(position) per playlist.
-        min_pos_map = dict(min_pos_pairs)
-        for pid, sid, pos in first_song_rows:
-            if pos == min_pos_map.get(pid) and pid not in first_song_by_playlist:
-                first_song_by_playlist[pid] = sid
+    for pid, sid in db.session.query(MusicPlaylistSong.playlist_id, MusicPlaylistSong.song_id).join(
+            min_pos, db.and_(MusicPlaylistSong.playlist_id == min_pos.c.playlist_id,
+                             MusicPlaylistSong.position == min_pos.c.position)):
+        first_song_by_playlist.setdefault(pid, sid)
 
     # Single enrich call with all first-song ids
     all_first_song_ids = list(first_song_by_playlist.values())
@@ -167,25 +173,28 @@ def music_api_create_playlist():
 
 
 @app.route('/music/api/playlist/<int:playlist_id>')
-@limiter.limit(music_detail_rate_limit)
+@limiter.limit(music_detail_rate_limit, deduct_when=_count_uncached_thumbnail)  # a 304 revalidation is free
 @_music_required
 def music_api_playlist_detail(playlist_id):
-    """Get playlist with enriched songs."""
+    """Get playlist with enriched songs. ETag -> 304."""
     user_id = session['logged_in_user_id']
     playlist = MusicPlaylist.query.filter_by(id=playlist_id, user_id=user_id).first()
     if not playlist:
         return jsonify({'error': 'PLAYLIST NOT FOUND'}), 404
-    song_entries = MusicPlaylistSong.query.filter_by(playlist_id=playlist_id).order_by(MusicPlaylistSong.position).all()
-    song_ids = [s.song_id for s in song_entries]
-    songs = _enrich_songs_from_library(song_ids)
-    total_duration = sum(s.get('duration_ms') or 0 for s in songs)
-    return jsonify({
+    song_ids = [song_id for (song_id,) in db.session.query(MusicPlaylistSong.song_id)
+                .filter_by(playlist_id=playlist_id).order_by(MusicPlaylistSong.position)]
+    playlist_data = {
         'id': playlist.id, 'name': playlist.name, 'description': playlist.description,
-        'song_count': len(songs), 'total_duration_ms': total_duration,
-        'songs': songs, 'exclude_taste': bool(playlist.exclude_taste),
+        'exclude_taste': bool(playlist.exclude_taste),
         'created_at': playlist.created_at.isoformat() if playlist.created_at else None,
         'updated_at': playlist.updated_at.isoformat() if playlist.updated_at else None,
-    })
+    }
+
+    def build():
+        songs = _enrich_songs_from_library(song_ids)
+        return jsonify(dict(playlist_data, song_count=len(songs),
+                            total_duration_ms=sum(s.get('duration_ms') or 0 for s in songs), songs=songs))
+    return _music_etag_response(_music_song_list_etag('mp', song_ids, playlist_data), build, weak=True)
 
 
 @app.route('/music/api/playlist/<int:playlist_id>', methods=['PUT'])
@@ -258,6 +267,14 @@ def music_api_playlist_songs(playlist_id):
         existing = MusicPlaylistSong.query.filter_by(playlist_id=playlist_id, song_id=song_id).first()
         if existing:
             return jsonify({'error': 'SONG ALREADY IN PLAYLIST'}), 409
+        # A catalog song ('dz:<id>') is requested first and stays 'dz:' until published.
+        dz_id = _music_dz_id(song_id)
+        if dz_id is None and song_id.startswith('dz:'):
+            return jsonify({'error': 'INVALID SONG ID'}), 400
+        if dz_id is not None:
+            refused = _music_save_request(user_id, dz_id, 'playlist')
+            if refused:
+                return refused
         # Get next position
         max_pos = db.session.query(db.func.max(MusicPlaylistSong.position)).filter_by(playlist_id=playlist_id).scalar() or 0
         entry = MusicPlaylistSong(
@@ -367,7 +384,7 @@ def music_api_sync_push():
         mailbox_lock = _music_mailbox_lock(user_id)
         try:
             db.session.flush()
-            _expire_music_sync_commands(user_id=user_id, now=now)
+            _music_expire_sync_commands_throttled(user_id, now)
             acknowledged = _music_store_command_result(user_id, device_id, data.get('command_result'), now)
             pending_command = _music_claim_next_command(user_id, device_id, now)
             db.session.commit()
@@ -412,7 +429,7 @@ def music_api_sync_push():
             db.session.add(sync)
             db.session.flush()
             is_accepted_active = True
-        _expire_music_sync_commands(user_id=user_id, now=now)
+        _music_expire_sync_commands_throttled(user_id, now)
         command_result = data.get('command_result')
         if command_result and isinstance(command_result, dict):
             command_result_acknowledged = _music_store_command_result(
@@ -484,7 +501,9 @@ def music_api_sync_poll():
     answer with nothing new costs three reads (devices, the sync row without
     its state, the mailbox) and no write: last_seen is rewritten at most every
     _MUSIC_LAST_SEEN_WRITE_INTERVAL, and the state is read only when the
-    poll's state_key differs from the stored one."""
+    poll's state_key differs from the stored one. A poll that sends the
+    queue_key of the queue it holds gets the state without its playlist
+    (playlist_unchanged) while the queue is the same."""
     user_id = session['logged_in_user_id']
     device_id = (request.args.get('device_id') or '').strip()
 
@@ -554,6 +573,7 @@ def music_api_sync_poll():
     state_age_ms = None
     state_key = None
     state_unchanged = False
+    playlist_unchanged = False
     is_stale = True
     if sync and sync.has_state and sync.updated_at:
         staleness = (now - _aware(sync.updated_at)).total_seconds()
@@ -579,6 +599,12 @@ def music_api_sync_poll():
                 except Exception:
                     state_data = None
                     state_key = None
+                # Opt-in: the up to 201-track queue is left out while it is the one the poll holds.
+                queue_key = request.args.get('queue_key')
+                if queue_key and isinstance(state_data, dict) and state_data.get('queueKey') == queue_key \
+                        and 'playlist' in state_data:
+                    del state_data['playlist']
+                    playlist_unchanged = True
             # Find active device name
             for d in all_devices:
                 if d.device_id == sync.active_device_id:
@@ -598,6 +624,7 @@ def music_api_sync_poll():
         'state': state_data,
         'state_key': state_key,
         'state_unchanged': state_unchanged,
+        'playlist_unchanged': playlist_unchanged,
         'state_updated_at': state_updated_at,
         'state_age_ms': state_age_ms,
         'devices': device_list,

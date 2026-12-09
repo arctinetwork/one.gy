@@ -75,12 +75,13 @@ class _YtdlpTooSlow(Exception):
     pass
 
 
-def ytdlp_download(video_id, dest_dir):
-    """Download one audio-only stream into dest_dir. Returns the file path."""
+def ytdlp_download(video_id, dest_dir, priority=False):
+    """Download one audio-only stream into dest_dir. Returns the file path.
+    priority: a user request, which takes the next download slot."""
     import yt_dlp
     egress = pick('youtube')
     src = egress.sources['youtube']
-    src.wait()
+    src.wait(priority)
     deadline = time.time() + YTDLP_MAX_S
 
     def too_slow(_status):

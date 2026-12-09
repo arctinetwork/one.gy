@@ -24,7 +24,10 @@ from difflib import SequenceMatcher
 from app import (app, db, get_setting, get_numeric_setting, get_float_setting, get_setting_value,
                  _invalidate_settings_cache, MUSIC_LIBRARY_PATH,
                  MusicJob, MusicArtist, MusicGenreRule, MusicSourceBudget, MusicAlbumMatch,
-                 MusicWorker, MusicLike, MusicPlaylistSong, MusicAffinity)
+                 MusicWorker, MusicLike, MusicPlaylistSong, MusicAffinity,
+                 MusicRequest, MusicArtistFollow,
+                 fold, split_title, classify, norm_title, song_norm_key, same_length, similarity,
+                 album_kind, ORIGINAL_VERSIONS)
 
 WORKER_VERSION = '1.0.0'
 USER_AGENT = f'ONEGY-Music/{WORKER_VERSION} ( https://{os.environ.get("DOMAIN", "localhost")} )'

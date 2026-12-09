@@ -40,6 +40,8 @@ _LIB_NEW_COLUMNS = {
     'albums': {'deezer_id': 'INTEGER', 'upc': 'TEXT', 'label': 'TEXT'},
     'songs': {'deezer_id': 'INTEGER', 'recording_mbid': 'TEXT', 'version_type': 'TEXT',
               'explicit': 'INTEGER', 'norm_key': 'TEXT', 'confidence': 'REAL', 'lyrics': 'TEXT'},
+    # Where the Deezer 30 s preview starts inside the file (NULL: unknown).
+    'files': {'preview_offset_ms': 'INTEGER'},
 }
 _LIB_INDEXES = '''
 CREATE INDEX IF NOT EXISTS idx_song_artists_artist ON song_artists(artist_id);
@@ -53,7 +55,16 @@ CREATE INDEX IF NOT EXISTS idx_songs_norm ON songs(norm_key);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_artists_deezer ON artists(deezer_id) WHERE deezer_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_albums_deezer ON albums(deezer_id) WHERE deezer_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_files_source_ref ON files(source_ref);
+CREATE INDEX IF NOT EXISTS idx_song_genres_genre ON song_genres(genre);
 '''
+# Tables the site's catalogs read. Any change to them bumps _meta
+# 'catalog_version', so the app keeps its catalog caches across writes that
+# leave them alone (meta_set bookkeeping).
+_LIB_CATALOG_TABLES = ('artists', 'albums', 'songs', 'song_artists', 'album_artists', 'song_genres', 'files')
+_LIB_CATALOG_TRIGGERS = "INSERT OR IGNORE INTO _meta (key, value) VALUES ('catalog_version', '0');\n" + ''.join(
+    f'CREATE TRIGGER IF NOT EXISTS trg_catalog_{table}_{op.lower()} AFTER {op} ON {table} BEGIN '
+    f"UPDATE _meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'catalog_version'; END;\n"
+    for table in _LIB_CATALOG_TABLES for op in ('INSERT', 'UPDATE', 'DELETE'))
 
 
 class Duplicate(Exception):
@@ -84,6 +95,7 @@ def lib_init():
                     if column not in have:
                         conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {kind}')
             conn.executescript(_LIB_INDEXES)
+            conn.executescript(_LIB_CATALOG_TRIGGERS)
             old = conn.execute("SELECT value FROM _meta WHERE key = 'schema_version'").fetchone()
             if old and old['value'] == '7':
                 _lib_rekey(conn)
@@ -310,7 +322,7 @@ def lib_publish(card, album, audio, extras):
     card:   Deezer track + 'version', 'norm_key', 'artists' [(dz_id, name, role)]
     album:  Deezer album
     audio:  {'path', 'ext', 'codec', 'bitrate', 'duration_ms', 'size', 'sha256',
-             'video_id', 'fp_ber', 'confidence'}
+             'video_id', 'fp_ber', 'confidence', 'preview_offset_ms' (optional)}
     extras: {'cover': bytes|None, 'artist_images': {dz_id: bytes}, 'lyrics': (synced, plain)|None,
              'genres': [names]}
     The resolver runs again inside the transaction, so two workers finishing
@@ -367,16 +379,56 @@ def lib_publish(card, album, audio, extras):
             conn.execute('INSERT INTO song_isrcs (isrc, song_id) VALUES (?, ?)', [card['isrc'], song_id])
             conn.execute("INSERT INTO song_aliases (kind, value, song_id) VALUES ('dz', ?, ?)", [str(card['id']), song_id])
             conn.execute('''INSERT INTO files (song_id, path, codec, bitrate, duration_ms, size, sha256, source,
-                                               source_ref, fp_ber, worker, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, 'youtube', ?, ?, ?, ?)''',
+                                               source_ref, fp_ber, worker, created_at, preview_offset_ms)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, 'youtube', ?, ?, ?, ?, ?)''',
                          [song_id, audio_rel, audio['codec'], audio['bitrate'], audio['duration_ms'], audio['size'],
-                          audio['sha256'], audio['video_id'], audio['fp_ber'], WORKER_NAME, now().isoformat()])
+                          audio['sha256'], audio['video_id'], audio['fp_ber'], WORKER_NAME, now().isoformat(),
+                          audio.get('preview_offset_ms')])
             conn.commit()
             return song_id
         except BaseException:
             conn.rollback()
             if song_dir and os.path.isdir(song_dir):
                 shutil.rmtree(song_dir, ignore_errors=True)
+            for path in written:
+                for leftover in (path, f'{path}.part'):
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        pass
+            raise
+        finally:
+            conn.close()
+
+
+def lib_add_extras(song_id, card, album, extras):
+    """Write the art and lyrics found after a song was published (requests
+    publish first). extras as for lib_publish: artist images and lyrics only
+    where still missing; a cover replaces the album's (the iTunes upgrade of a
+    Deezer cover)."""
+    with LIB_LOCK:
+        conn = lib_connect()
+        written = []
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            for dz_id, name, _role in card['artists']:
+                if extras['artist_images'].get(dz_id):
+                    _ensure_artist(conn, dz_id, name, extras['artist_images'][dz_id], written)
+            album_row = conn.execute('SELECT id FROM albums WHERE deezer_id = ?', [int(album['id'])]).fetchone()
+            if extras.get('cover') and album_row:
+                _write_file(os.path.join(COVERS_DIR, f'{album_row["id"]}.jpg'), extras['cover'])
+                conn.execute('UPDATE albums SET cover_path = ? WHERE id = ?',
+                             [f'covers/{album_row["id"]}.jpg', album_row['id']])
+            song = conn.execute('SELECT lyrics FROM songs WHERE id = ?', [song_id]).fetchone()
+            if extras.get('lyrics') and song and not song['lyrics']:
+                synced, plain = extras['lyrics']
+                kind = 'lrc' if synced else 'txt'
+                written.append(os.path.join(SONGS_DIR, song_id, f'lyrics.{kind}'))
+                _write_file(written[-1], (synced or plain).encode('utf-8'))
+                conn.execute('UPDATE songs SET lyrics = ? WHERE id = ?', [kind, song_id])
+            conn.commit()
+        except BaseException:
+            conn.rollback()
             for path in written:
                 for leftover in (path, f'{path}.part'):
                     try:

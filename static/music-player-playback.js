@@ -5,6 +5,9 @@
   const { _csrfToken, _ssRemove, _isIOS, audio, _clearAudioSrc } = mp
 
   var _autoQueuePrefetchKey = null    // track the end-of-track prefetch already ran for
+  var _warmed = null                  // {id, abort}: the next library track whose first bytes were fetched ahead
+  const _WARM_AHEAD_S = 20            // seconds before the end the next track is warmed
+  const _WARM_BYTES = 262144          // its first bytes: enough for the start, cheap if it is skipped
 
   function _onAudioPlay() {
     if (mp._syncPhantomMode) return  // silent keepalive — phantom manages its own state
@@ -58,6 +61,7 @@
   async function _loadTrack(index, reason) {
     if (!Number.isInteger(index) || index < 0 || index >= mp.playlist.length) return
     const loadSeq = ++mp._loadSeq
+    if (mp._abortE2ELoad) mp._abortE2ELoad()  // a skipped encrypted track stops downloading
 
     mp._syncResetForLocalPlayback()
 
@@ -345,6 +349,7 @@
   function closePlayer() {
     mp._listenEnd('stop')
     mp._loadSeq++  // invalidate any in-flight track load (e.g. a pending decrypt)
+    if (mp._abortE2ELoad) mp._abortE2ELoad()
     if (mp._isFullscreen) mp._collapseFullscreen(true)
     mp._cancelCrossfade()
     mp._stopIOSBackgroundKeepalive()
@@ -459,7 +464,27 @@
         var aheadIdx = _peekNextIndex()
         if (aheadIdx >= 0) mp._prefetchE2E(mp.playlist[aheadIdx])
       }
+      if (audio.duration - audio.currentTime <= _WARM_AHEAD_S) _warmNext()
     }
+  }
+
+  // The next library track's first bytes go into the HTTP cache (the stream
+  // is cacheable for a day), so it starts without a wait. A plain fetch: no
+  // media element plays it, so it is no play or listen. A track that is no
+  // longer next (the queue changed) stops downloading.
+  function _warmNext() {
+    var idx = _peekNextIndex()
+    var track = idx >= 0 ? mp.playlist[idx] : null
+    if (!track || track.isE2E || !/^\/music\/stream\//.test(track.sourceUrl || '')) return
+    if (_warmed && _warmed.id === track.id) return
+    if (_warmed && _warmed.abort) _warmed.abort.abort()
+    var abort = typeof AbortController === 'function' ? new AbortController() : null
+    _warmed = { id: track.id, abort: abort }
+    fetch(track.sourceUrl, {
+      credentials: 'same-origin',
+      headers: { Range: 'bytes=0-' + (_WARM_BYTES - 1) },
+      signal: abort ? abort.signal : undefined,
+    }).then(function(r) { return r.ok ? r.arrayBuffer() : null }).catch(function() {})
   }
 
   // The track playNext() loads next, or -1 (repeat one, the queue's end, a new shuffle)

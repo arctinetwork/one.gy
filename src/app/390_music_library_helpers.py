@@ -19,6 +19,10 @@ _AVAILABLE_SONGS_DB_MTIME = None
 # cached under a key always saw that scan's songs.
 _MUSIC_CATALOG_CACHE = {}
 _MUSIC_CATALOG_KEY = None
+# library.db _meta 'catalog_version' seen by the last scan: the worker bumps it
+# (triggers) on every change to the tables catalogs read, so a write that
+# leaves them alone (worker bookkeeping) keeps the key, the caches and the ETags.
+_MUSIC_CATALOG_VERSION = None
 # One catalog build at a time: requests that arrive together after a library
 # change wait for the first build instead of each running their own.
 _MUSIC_CATALOG_BUILD_LOCK = threading.Lock()
@@ -56,15 +60,35 @@ def _published_song_ids():
     finally:
         conn.close()
 
+def _music_catalog_version():
+    """library.db's catalog_version, or None (no library, or one from a worker
+    without the triggers: then every library.db change counts)."""
+    import sqlite3
+    db_path = os.path.join(MUSIC_LIBRARY_PATH, 'library.db')
+    if not os.path.isfile(db_path):
+        return None
+    conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+    try:
+        row = conn.execute("SELECT value FROM _meta WHERE key = 'catalog_version'").fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    return row[0] if row else None
+
 def _scan_available_songs():
     """Refresh the set of playable songs: the worker's `files` table when present,
     else songs with audio on disk."""
     global _AVAILABLE_SONG_IDS, _AVAILABLE_SONGS_SCANNED_AT, _AVAILABLE_SONGS_DB_MTIME, _MUSIC_CATALOG_KEY
+    global _MUSIC_CATALOG_VERSION
     # Recorded first so a failing scan is retried on the next change or
     # interval, not on every request.
     mtime = _music_library_mtime()
     _AVAILABLE_SONGS_DB_MTIME = mtime
     try:
+        # Read before the songs: a change landing in between moves the mtime
+        # again, and the next scan sees the new version.
+        version = _music_catalog_version()
         available = _published_song_ids()
     except Exception as e:
         print(f'[MUSIC] Error reading library.db files: {e}')
@@ -91,7 +115,9 @@ def _scan_available_songs():
         _AVAILABLE_SONG_IDS = available
         print(f'[MUSIC] Found {len(available)} songs with audio on disk (was {len(previous)})')
     # Metadata may have changed even when the set did not.
-    _MUSIC_CATALOG_KEY = mtime
+    if version is None or version != _MUSIC_CATALOG_VERSION or available != previous or _MUSIC_CATALOG_KEY is None:
+        _MUSIC_CATALOG_KEY = mtime
+    _MUSIC_CATALOG_VERSION = version
 
 def maybe_rescan_available_songs(force=False):
     """Re-scan the music library at most once per music_rescan_interval_seconds.
@@ -149,7 +175,7 @@ def _music_library_available():
     """True when library.db exists; ALLOW_MUSIC without a library must serve empty results, not 500s."""
     return os.path.isfile(os.path.join(MUSIC_LIBRARY_PATH, 'library.db'))
 
-def _get_music_db(with_available=False):
+def _get_music_db(with_available=False, available_of=None):
     """Open a read-only connection to the music library database.
 
     AUDIT FIX A16: pass with_available=True to get a TEMP table named
@@ -159,16 +185,22 @@ def _get_music_db(with_available=False):
     SQLITE_MAX_VARIABLE_NUMBER is 32766, so past ~32k songs EVERY music API
     hard-failed with `too many SQL variables`. A TEMP table has no such limit
     (~5ms to populate 8700 ids) and it lives in the connection's private temp
-    database, so it works even though the main database is opened read-only."""
+    database, so it works even though the main database is opened read-only.
+
+    available_of=(sql, params) selects the only songs the request's queries can
+    reach (one artist's, one genre's): the table then holds just the available
+    ones among them instead of every available id."""
     import sqlite3
     db_path = os.path.join(MUSIC_LIBRARY_PATH, 'library.db')
     conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
     conn.row_factory = sqlite3.Row
-    if with_available:
+    if with_available or available_of:
         try:
             conn.execute(
                 f'CREATE TEMP TABLE {_MUSIC_AVAILABLE_TABLE} (id TEXT PRIMARY KEY) WITHOUT ROWID')
             snapshot = _AVAILABLE_SONG_IDS
+            if available_of:
+                snapshot = [row[0] for row in conn.execute(*available_of) if row[0] in snapshot]
             conn.executemany(
                 f'INSERT OR IGNORE INTO {_MUSIC_AVAILABLE_TABLE} (id) VALUES (?)',
                 ((song_id,) for song_id in snapshot))
@@ -205,19 +237,32 @@ def _music_catalog(name, build):
                   f'(lock wait {(started - asked) * 1000:.0f} ms)')
     return entry
 
-def _music_catalog_json(name, build):
-    """A cached catalog payload as JSON. The browser keeps it and revalidates
-    (ETag -> 304) instead of downloading it again while the library is unchanged."""
+def _music_etag_response(etag, build, weak=False):
+    """build() (a response), or a 304 when the browser already holds etag.
+    Private and always revalidated."""
     from flask import Response
-    key, value = _music_catalog(name, build)
-    etag = f'mu-{name}-{key}-{_MUSIC_CATALOG_BOOT}'
     # Flask-Compress sends the tag as "<etag>:<algorithm>"; match either form.
     sent = {tag.split(':')[0] for tag in request.if_none_match.as_set(include_weak=True)}
-    resp = Response(status=304) if etag in sent else jsonify(value)
-    resp.set_etag(etag)
+    resp = Response(status=304) if etag in sent else build()
+    resp.set_etag(etag, weak=weak)
     resp.cache_control.private = True
     resp.cache_control.no_cache = True
     return resp
+
+def _music_catalog_json(name, build):
+    """A cached catalog payload as JSON. The browser keeps it and revalidates
+    (ETag -> 304) instead of downloading it again while the library is unchanged.
+    The JSON body is cached with the payload, so a 200 does not re-serialize it."""
+    from flask import Response
+    key, value = _music_catalog(name, build)
+
+    def body():
+        cached = _MUSIC_CATALOG_CACHE.get('json:' + name)
+        if cached is None or cached[0] != key:
+            cached = (key, jsonify(value).get_data())
+            _MUSIC_CATALOG_CACHE['json:' + name] = cached
+        return Response(cached[1], mimetype=app.json.mimetype)
+    return _music_etag_response(f'mu-{name}-{key}-{_MUSIC_CATALOG_BOOT}', body)
 
 # MusicDevice.device_id / MusicSyncState.active_device_id / .transfer_to are all
 # String(36); MusicDevice.device_name is String(100).
@@ -299,7 +344,12 @@ def _music_upsert_device(user_id, device_id, device_name, now):
                 raise
     # The name is only set on creation: a rename (PUT /music/api/sync/device),
     # possibly made from another device, must survive this device's pushes.
-    device.last_seen = now
+    # last_seen is rewritten at most every _MUSIC_LAST_SEEN_WRITE_INTERVAL, as by polls.
+    last_seen = device.last_seen
+    if last_seen and last_seen.tzinfo is None:
+        last_seen = last_seen.replace(tzinfo=timezone.utc)
+    if not last_seen or now - last_seen >= _MUSIC_LAST_SEEN_WRITE_INTERVAL:
+        device.last_seen = now
     return device
 
 
@@ -460,6 +510,21 @@ def _expire_music_sync_commands(user_id=None, now=None):
         MusicSyncCommand.status: 'expired',
         MusicSyncCommand.consumed_at: now,
     }, synchronize_session=False) or 0)
+
+
+# user id -> when sync pushes last expired that user's commands (monotonic).
+_MUSIC_EXPIRE_RUN_AT = {}
+
+
+def _music_expire_sync_commands_throttled(user_id, now):
+    """_expire_music_sync_commands for a sync push, at most every
+    _MUSIC_LAST_SEEN_WRITE_INTERVAL per user: commands live _MUSIC_COMMAND_TTL
+    and pending ones past it are never claimed, so a few seconds late is harmless."""
+    ran = _MUSIC_EXPIRE_RUN_AT.get(user_id)
+    if ran is not None and time.monotonic() - ran < _MUSIC_LAST_SEEN_WRITE_INTERVAL.total_seconds():
+        return 0
+    _MUSIC_EXPIRE_RUN_AT[user_id] = time.monotonic()
+    return _expire_music_sync_commands(user_id=user_id, now=now)
 
 
 def _prune_music_sync_commands(user_id=None, now=None):
@@ -628,10 +693,15 @@ def _music_search_score(tokens, song_title, artist_names, album_name):
     return score
 
 def _enrich_songs_from_library(song_ids):
-    """Given a list of song IDs, return enriched song data from library.db."""
-    if not song_ids or not _music_library_available():
+    """Given a list of song IDs, return enriched song data from library.db.
+    Catalog ids ('dz:<id>', likes and playlist rows of songs not published yet)
+    come back as placeholders (_music_dz_placeholders)."""
+    if not song_ids:
         return []
     song_ids = list(song_ids)
+    catalog = _music_dz_placeholders(song_ids)
+    if not _music_library_available():
+        return [catalog[sid] for sid in song_ids if sid in catalog]
     conn = _get_music_db()
     try:
         # AUDIT FIX A16: chunk the bind parameters. song_ids comes from playlists
@@ -691,9 +761,56 @@ def _enrich_songs_from_library(song_ids):
                 'featured_artists': featured,
                 'available': r['id'] in _AVAILABLE_SONG_IDS,
             }
+        song_map.update(catalog)
         return [song_map[sid] for sid in song_ids if sid in song_map]
     finally:
         conn.close()
+
+def _music_dz_placeholders(song_ids):
+    """'dz:<id>' -> placeholder song for the catalog ids among song_ids
+    (412_music_requests.py): title, artist and cover from a song request of any
+    user, album name from the download job, state from the job (else from the
+    request: 'pending' or 'rejected')."""
+    ids = {}
+    for song_id in song_ids:
+        dz_id = _music_dz_id(song_id)
+        if dz_id is not None:
+            ids[dz_id] = song_id
+    if not ids:
+        return {}
+    reqs = {}
+    for chunk in _music_chunks(list(ids)):
+        # Approved rows sort first.
+        for req in MusicRequest.query.filter(MusicRequest.kind == 'song', MusicRequest.dz_id.in_(chunk)) \
+                .order_by(MusicRequest.state, MusicRequest.id):
+            reqs.setdefault(req.dz_id, req)
+    jobs = _music_jobs(ids)
+    result = {}
+    for dz_id, song_id in ids.items():
+        req, job = reqs.get(dz_id), jobs.get(dz_id)
+        if req is None and job is None:
+            continue
+        try:
+            payload = json.loads(job.payload) if job is not None else {}
+        except ValueError:
+            payload = {}
+        mark = req.state if req is not None and req.state in ('pending', 'rejected') else None
+        artist_dz = req.artist_dz if req is not None else payload.get('artist_dz')
+        result[song_id] = {
+            'id': song_id,
+            'title': req.title if req is not None else payload.get('title') or '',
+            'duration_ms': req.duration_ms if req is not None else int(payload.get('duration') or 0) * 1000,
+            'artists': [{'id': f'dz:{artist_dz}', 'name': (req.subtitle if req is not None else payload.get('artist')) or ''}]
+            if artist_dz else [],
+            'featured_artists': [],
+            'album_id': None,
+            'album_name': payload.get('album_title'),
+            'cover_path': None,
+            'cover_url': _music_cover_proxy_url(req.cover_url) if req is not None else None,
+            'available': False,
+            'state': _music_track_state(job, None, mark)[0],
+        }
+    return result
 
 def _resolve_cover_path(album_cover_path, song_id):
     """Return the best available cover_path for a song.
@@ -708,10 +825,29 @@ def _resolve_cover_path(album_cover_path, song_id):
             return f'covers/{song_id}.jpg'
     return None
 
+# ((library path, catalog key), {key: cover}): album and artist covers cost a
+# query and file checks, so each is resolved once per library snapshot.
+# shortcut: a cover file that appears without a library.db change shows after the
+# next one (the worker writes covers in the transaction that records them).
+_MUSIC_COVER_MEMO = (None, {})
+
+def _music_cover_memo():
+    global _MUSIC_COVER_MEMO
+    key = (MUSIC_LIBRARY_PATH, _MUSIC_CATALOG_KEY)
+    if _MUSIC_COVER_MEMO[0] != key:
+        _MUSIC_COVER_MEMO = (key, {})
+    return _MUSIC_COVER_MEMO[1]
+
 def _resolve_album_cover(conn, album_id, album_cover_path):
     """For an album with no cover_path, find a per-song cover from its first track."""
     if album_cover_path:
         return album_cover_path
+    memo = _music_cover_memo()
+    if ('album', album_id) not in memo:
+        memo[('album', album_id)] = _find_album_cover(conn, album_id)
+    return memo[('album', album_id)]
+
+def _find_album_cover(conn, album_id):
     songs = conn.execute(
         'SELECT id FROM songs WHERE album_id = ? ORDER BY disc_number, track_number LIMIT 10',
         [album_id]
@@ -725,6 +861,13 @@ def _resolve_album_cover(conn, album_id, album_cover_path):
 def _resolve_artist_cover(conn, artist_id, current_cover_path):
     """For an artist, prefer their profile image from artists/ folder,
     then fall back to album cover or per-song cover."""
+    memo = _music_cover_memo()
+    key = ('artist', artist_id, current_cover_path)
+    if key not in memo:
+        memo[key] = _find_artist_cover(conn, artist_id, current_cover_path)
+    return memo[key]
+
+def _find_artist_cover(conn, artist_id, current_cover_path):
     # Check artist profile picture first
     artist_img = os.path.join(MUSIC_LIBRARY_PATH, 'artists', f'{artist_id}.jpg')
     if os.path.isfile(artist_img):

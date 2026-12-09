@@ -37,7 +37,8 @@ class SourceError(Exception):
 class Source:
     """Token-spacing limiter with adaptive back-off, for one source on one egress.
 
-    Calls are spaced `interval * slow` seconds apart. A rate-limit answer
+    Calls are spaced `interval * slow` seconds apart. A priority caller (a user
+    request) takes the next slot ahead of the others waiting. A rate-limit answer
     pauses the source (Retry-After, else 60 s doubling up to 6 h) and halves
     its rate, down to 1/MAX_SLOW; each hour without errors doubles it back."""
 
@@ -47,6 +48,8 @@ class Source:
         self.jitter = jitter
         self.daily_setting = daily_setting
         self.lock = threading.Lock()
+        self.turn = threading.Condition(self.lock)
+        self.priority_waiting = 0
         self.next_at = 0.0
         self.slow = 1.0
         self.strikes = 0
@@ -77,16 +80,25 @@ class Source:
             tomorrow = datetime.combine(self.day + timedelta(days=1), datetime.min.time(), timezone.utc)
             raise SourcePaused(self.name, tomorrow.timestamp())
 
-    def wait(self):
-        with self.lock:
+    def wait(self, priority=False):
+        with self.turn:
+            self.priority_waiting += priority
+            try:
+                while not STOP.is_set():
+                    t = time.time()
+                    delay = self.next_at - t
+                    if delay <= 0 and (priority or not self.priority_waiting):
+                        break
+                    # Short naps: a stop, a priority caller or a moved next_at is seen quickly.
+                    self.turn.wait(min(max(delay, 0.05), 1.0))
+            finally:
+                self.priority_waiting -= priority
             t = time.time()
             spacing = self.interval * self.slow * (1 + random.uniform(-self.jitter, self.jitter))
-            delay = max(0.0, self.next_at - t)
             self.next_at = max(t, self.next_at) + spacing
             self.used += 1
             self.dirty = True
-        if delay:
-            STOP.wait(delay)
+            self.turn.notify_all()
 
     def ok(self):
         with self.lock:

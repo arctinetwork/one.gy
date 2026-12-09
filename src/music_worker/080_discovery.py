@@ -13,6 +13,9 @@ CHARTS_EVERY = timedelta(hours=6)
 # A chart song gives its artist at least Top tracks for this long.
 CHART_FLOOR_DAYS = 90
 TOP_LIMIT = {'top_tracks': 10, 'essentials': 25}
+# A followed artist with fewer Deezer fans than this gets Full discography,
+# a bigger one Essentials.
+FOLLOW_DISCOGRAPHY_MAX_FANS = 50000
 
 
 class DiscoveryStopped(Exception):
@@ -166,6 +169,74 @@ def listened_floors(dz_ids):
         db.session.commit()
 
 
+def _user_demand():
+    """({deezer id: name} of followed artists, {deezer id: name} of the main
+    artists of approved song and album requests)."""
+    with app.app_context():
+        followed = dict(db.session.query(MusicArtistFollow.artist_dz, MusicArtistFollow.name).all())
+        requested = dict(db.session.query(MusicRequest.artist_dz, MusicRequest.subtitle).filter(
+            MusicRequest.kind.in_(('song', 'album')), MusicRequest.state == 'approved',
+            MusicRequest.artist_dz.isnot(None)).all())
+    return followed, requested
+
+
+def _user_floor(dz_id, nb_fan, followed, requested):
+    """The floor users ask for: Full discography or Essentials when followed
+    (by Deezer fans), Top tracks when a song or album of theirs was added."""
+    if dz_id in followed:
+        return 'discography' if (nb_fan or 0) < FOLLOW_DISCOGRAPHY_MAX_FANS else 'essentials'
+    return 'top_tracks' if dz_id in requested else None
+
+
+def _add_seed(artist, seed):
+    if seed not in (artist.seeds or '').split(','):
+        artist.seeds = ','.join(filter(None, [artist.seeds, seed]))[:200]
+
+
+# Followed artists whose Deezer fan count was looked up in this process.
+_FANS_LOOKED_UP = set()
+
+
+def user_floors():
+    """Every discovery cycle: followed and requested artists get their user floor
+    (missing roster rows are created) and a scan now when their mode goes up.
+    Floors are only raised here; roster_build drops them when nobody asks."""
+    followed, requested = _user_demand()
+    ids = sorted(set(followed) | set(requested))
+    if not ids:
+        return
+    with app.app_context():
+        have = {a.deezer_id: (a.nb_fan or 0) for a in MusicArtist.query.with_entities(
+            MusicArtist.deezer_id, MusicArtist.nb_fan).filter(MusicArtist.deezer_id.in_(ids))}
+    info = {}
+    for dz_id in ids:
+        if dz_id not in have or (dz_id in followed and not have[dz_id] and dz_id not in _FANS_LOOKED_UP):
+            info[dz_id] = dz_artist(dz_id) or {}
+            _FANS_LOOKED_UP.add(dz_id)
+    t = now()
+    with app.app_context():
+        rows = {a.deezer_id: a for a in MusicArtist.query.filter(MusicArtist.deezer_id.in_(ids))}
+        for dz_id in ids:
+            artist = rows.get(dz_id)
+            if artist is None:
+                name = info[dz_id].get('name') or followed.get(dz_id) or requested.get(dz_id) or f'deezer:{dz_id}'
+                artist = MusicArtist(deezer_id=dz_id, name=name[:300], nb_fan=0, auto_mode='off', created_at=t)
+                db.session.add(artist)
+            if info.get(dz_id, {}).get('nb_fan'):
+                artist.nb_fan = info[dz_id]['nb_fan']
+            _add_seed(artist, 'user')
+            before = effective_mode(artist)
+            floor = _user_floor(dz_id, artist.nb_fan, followed, requested)
+            if MODE_RANK.get(artist.floor_mode or 'off', 0) < MODE_RANK[floor]:
+                artist.floor_mode = floor
+            mode = effective_mode(artist)
+            if mode in MONITORED and artist.monitored_since is None:
+                artist.monitored_since = t
+            if mode != before:
+                artist.next_scan_at = t
+        db.session.commit()
+
+
 def _percentiles(values):
     """value -> percentile in [0, 1] (1 = highest)."""
     ordered = sorted(set(values))
@@ -222,6 +293,7 @@ def roster_build():
     fan_pct = _percentiles([c['nb_fan'] for c in cands.values()])
     # Liked, playlisted or listened to: at least Essentials.
     liked = _liked_artist_ids() | _listened_artist_ids()
+    followed, requested = _user_demand()
     t = now()
     with app.app_context():
         rows = {a.deezer_id: a for a in MusicArtist.query.all()}
@@ -261,6 +333,11 @@ def roster_build():
                 floor = 'essentials'
             elif artist.charted_at and t - _aware(artist.charted_at) <= timedelta(days=CHART_FLOOR_DAYS):
                 floor = 'top_tracks'
+            user = _user_floor(artist.deezer_id, artist.nb_fan, followed, requested)
+            if user:
+                _add_seed(artist, 'user')
+                if MODE_RANK[user] > MODE_RANK.get(floor or 'off', 0):
+                    floor = user
             artist.floor_mode = floor
             mode = effective_mode(artist)
             if mode in MONITORED:
@@ -433,7 +510,8 @@ def artist_sync(artist_row_id):
                 if code == 'blocked' or (payload.get('chart_until') or '') < today]
         if code == 'blocked':
             drop += [j[0] for jobs in jobs_open([dz_id]).values() for j in jobs]
-        skipped = jobs_skip(set(drop), code)
+        # User requests go only for an admin Blocked rule, not for a blocked genre.
+        skipped = jobs_skip(set(drop), code, requests=mode == 'blocked')
         if skipped:
             log(f'{name}: {"blocked" if code == "blocked" else "not followed"}; skipped {skipped} queued songs')
         with app.app_context():
@@ -578,9 +656,15 @@ def artist_name_safe(info, dz_id):
 
 
 def artists_due(limit=20):
+    """Artists due for a scan: the ones users follow or added songs of first."""
+    followed, requested = _user_demand()
+    users = sorted(set(followed) | set(requested))
+    order = [MusicArtist.score.desc()]
+    if users:
+        order.insert(0, db.case((MusicArtist.deezer_id.in_(users), 0), else_=1))
     with app.app_context():
         rows = MusicArtist.query.filter(MusicArtist.next_scan_at.isnot(None), MusicArtist.next_scan_at <= now()) \
-            .order_by(MusicArtist.score.desc()).limit(limit).all()
+            .order_by(*order).limit(limit).all()
         return [a.id for a in rows]
 
 
