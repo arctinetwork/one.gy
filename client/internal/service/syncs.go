@@ -167,7 +167,7 @@ func (s *Service) toSync(ctx context.Context, r *state.SyncRow) Sync {
 	json.Unmarshal([]byte(r.Config), &sc)
 	c := sc.SyncConfig
 	c.Name, c.Type, c.LocalPath, c.RemoteFolderID, c.Encryption = r.Name, r.Type, r.LocalRoot, r.RemoteRootID, r.Encryption
-	issues, _ := s.db.OpenIssueCount(ctx, r.ID)
+	issues, _ := s.db.Read().OpenIssueCount(ctx, r.ID)
 	st := r.State
 	if r.Paused {
 		st = "paused"
@@ -193,7 +193,7 @@ func (s *Service) toSync(ctx context.Context, r *state.SyncRow) Sync {
 }
 
 func (s *Service) syncsList(ctx context.Context, _ json.RawMessage) (any, error) {
-	rows, err := s.db.ListSyncs(ctx)
+	rows, err := s.db.Read().ListSyncs(ctx)
 	if err != nil {
 		return nil, err
 	}

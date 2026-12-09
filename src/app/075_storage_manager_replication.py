@@ -1,3 +1,7 @@
+# get_replication_status(): the entry is replaced whole (GIL-atomic).
+_REPLICATION_STATUS_CACHE = {'entry': None}
+
+
 class _StorageManagerReplication:
 
     # Pulling a payload from a remote node stages it on local disk. Leave this
@@ -309,7 +313,38 @@ class _StorageManagerReplication:
             return True
         return True
 
+    # The admin storage dashboard polls get_replication_status().
+    REPLICATION_STATUS_TTL_SECONDS = 10
+
+    def _replica_counts_by_node(self, model):
+        """{node_id: {'status': {status: rows}, 'unverified': n, 'exhausted': n}}
+        for one replica table from a single GROUP BY (node_id, status).
+        unverified: synced but not positively hash-confirmed; exhausted: in
+        'error' with MAX_ERROR_RETRIES used up."""
+        unverified = db.case((db.and_(
+            model.status == 'synced',
+            db.or_(model.checksum.is_(None), model.checksum_verified.isnot(True)),
+        ), 1), else_=0)
+        exhausted = db.case((db.and_(
+            model.status == 'error',
+            model.error_count >= self.MAX_ERROR_RETRIES,
+        ), 1), else_=0)
+        counts = {}
+        rows = db.session.query(
+            model.node_id, model.status, db.func.count(model.id),
+            db.func.sum(unverified), db.func.sum(exhausted),
+        ).group_by(model.node_id, model.status).all()
+        for node_id, status, rows_count, unverified_count, exhausted_count in rows:
+            node = counts.setdefault(node_id, {'status': {}, 'unverified': 0, 'exhausted': 0})
+            node['status'][status] = int(rows_count or 0)
+            node['unverified'] += int(unverified_count or 0)
+            node['exhausted'] += int(exhausted_count or 0)
+        return counts
+
     def get_replication_status(self):
+        cached = _REPLICATION_STATUS_CACHE.get('entry')
+        if cached and time.monotonic() - cached['at'] < self.REPLICATION_STATUS_TTL_SECONDS:
+            return cached['data']
         try:
             enabled_nodes = StorageNode.query.filter_by(is_enabled=True).all()
             node_count = len(enabled_nodes)
@@ -322,41 +357,31 @@ class _StorageManagerReplication:
             # is intentionally not being processed. Counting only enabled-node
             # rows reflects the work that will actually be done.
             enabled_node_ids = [n.id for n in enabled_nodes]
-            if enabled_node_ids:
-                pending_files = FileReplica.query.filter(
-                    FileReplica.status.in_(['pending', 'syncing']),
-                    FileReplica.node_id.in_(enabled_node_ids),
-                ).count()
-                pending_notes = NoteReplica.query.filter(
-                    NoteReplica.status.in_(['pending', 'syncing']),
-                    NoteReplica.node_id.in_(enabled_node_ids),
-                ).count()
-                pending_thumbs = ThumbnailReplica.query.filter(
-                    ThumbnailReplica.status.in_(['pending', 'syncing']),
-                    ThumbnailReplica.node_id.in_(enabled_node_ids),
-                ).count()
-                # AUDIT FIX (size-only replicas excluded from failover): a
-                # size-only-accepted write now RECORDS its checksum, so
-                # "checksum IS NULL" no longer captures the unverified set.
-                # Count anything that is not positively hash-confirmed.
-                unverified_file_replicas = FileReplica.query.filter(
-                    FileReplica.status == 'synced',
-                    db.or_(FileReplica.checksum.is_(None), FileReplica.checksum_verified.isnot(True)),
-                    FileReplica.node_id.in_(enabled_node_ids),
-                ).count()
-                unverified_note_replicas = NoteReplica.query.filter(
-                    NoteReplica.status == 'synced',
-                    db.or_(NoteReplica.checksum.is_(None), NoteReplica.checksum_verified.isnot(True)),
-                    NoteReplica.node_id.in_(enabled_node_ids),
-                ).count()
-                unverified_thumb_replicas = ThumbnailReplica.query.filter(
-                    ThumbnailReplica.status == 'synced',
-                    db.or_(ThumbnailReplica.checksum.is_(None), ThumbnailReplica.checksum_verified.isnot(True)),
-                    ThumbnailReplica.node_id.in_(enabled_node_ids),
-                ).count()
-            else:
-                pending_files = pending_notes = pending_thumbs = 0
-                unverified_file_replicas = unverified_note_replicas = unverified_thumb_replicas = 0
+            # One GROUP BY (node_id, status) per replica table instead of a
+            # COUNT per status, node and table.
+            counts = {
+                'files': self._replica_counts_by_node(FileReplica),
+                'notes': self._replica_counts_by_node(NoteReplica),
+                'thumbnails': self._replica_counts_by_node(ThumbnailReplica),
+            }
+            _no_counts = {'status': {}, 'unverified': 0, 'exhausted': 0}
+
+            def _pending(c):
+                return c['status'].get('pending', 0) + c['status'].get('syncing', 0)
+
+            def _sum(category, node_ids, value):
+                return sum(value(counts[category].get(nid, _no_counts)) for nid in node_ids)
+
+            pending_files = _sum('files', enabled_node_ids, _pending)
+            pending_notes = _sum('notes', enabled_node_ids, _pending)
+            pending_thumbs = _sum('thumbnails', enabled_node_ids, _pending)
+            # AUDIT FIX (size-only replicas excluded from failover): a
+            # size-only-accepted write now RECORDS its checksum, so
+            # "checksum IS NULL" no longer captures the unverified set.
+            # Count anything that is not positively hash-confirmed.
+            unverified_file_replicas = _sum('files', enabled_node_ids, lambda c: c['unverified'])
+            unverified_note_replicas = _sum('notes', enabled_node_ids, lambda c: c['unverified'])
+            unverified_thumb_replicas = _sum('thumbnails', enabled_node_ids, lambda c: c['unverified'])
             pending_remote_deletes = PendingRemoteDelete.query.count()
             stalled_remote_deletes = PendingRemoteDelete.query.filter(
                 PendingRemoteDelete.retry_count >= self.DEFERRED_DELETE_WARN_RETRIES
@@ -379,44 +404,14 @@ class _StorageManagerReplication:
             # nodes so operators can see the backlog instead of a flat
             # 'pending_files' number that hides the cause.
             offline_node_ids = [n.id for n in enabled_nodes if n.status in ('offline', 'error')]
-            blocked_files = 0
-            blocked_notes = 0
-            blocked_thumbs = 0
-            if offline_node_ids:
-                blocked_files = FileReplica.query.filter(
-                    FileReplica.status.in_(['pending', 'syncing']),
-                    FileReplica.node_id.in_(offline_node_ids)
-                ).count()
-                blocked_notes = NoteReplica.query.filter(
-                    NoteReplica.status.in_(['pending', 'syncing']),
-                    NoteReplica.node_id.in_(offline_node_ids)
-                ).count()
-                blocked_thumbs = ThumbnailReplica.query.filter(
-                    ThumbnailReplica.status.in_(['pending', 'syncing']),
-                    ThumbnailReplica.node_id.in_(offline_node_ids)
-                ).count()
+            blocked_files = _sum('files', offline_node_ids, _pending)
+            blocked_notes = _sum('notes', offline_node_ids, _pending)
+            blocked_thumbs = _sum('thumbnails', offline_node_ids, _pending)
             # AUDIT FIX P2-1: only count exhausted errors on enabled nodes — a
             # disabled node's stale 'error' rows are not actionable backlog.
-            _err_file_q = FileReplica.query.filter(
-                FileReplica.status == 'error',
-                FileReplica.error_count >= self.MAX_ERROR_RETRIES,
-            )
-            _err_note_q = NoteReplica.query.filter(
-                NoteReplica.status == 'error',
-                NoteReplica.error_count >= self.MAX_ERROR_RETRIES,
-            )
-            _err_thumb_q = ThumbnailReplica.query.filter(
-                ThumbnailReplica.status == 'error',
-                ThumbnailReplica.error_count >= self.MAX_ERROR_RETRIES,
-            )
-            # Unconditional: with no enabled node, nothing is actionable (an empty
-            # IN matches no rows instead of counting every disabled node).
-            _err_file_q = _err_file_q.filter(FileReplica.node_id.in_(enabled_node_ids))
-            _err_note_q = _err_note_q.filter(NoteReplica.node_id.in_(enabled_node_ids))
-            _err_thumb_q = _err_thumb_q.filter(ThumbnailReplica.node_id.in_(enabled_node_ids))
-            exhausted_error_files = _err_file_q.count()
-            exhausted_error_notes = _err_note_q.count()
-            exhausted_error_thumbs = _err_thumb_q.count()
+            exhausted_error_files = _sum('files', enabled_node_ids, lambda c: c['exhausted'])
+            exhausted_error_notes = _sum('notes', enabled_node_ids, lambda c: c['exhausted'])
+            exhausted_error_thumbs = _sum('thumbnails', enabled_node_ids, lambda c: c['exhausted'])
             total_files = File.query.count()
             total_notes = Note.query.count()
             # Count files that have data on at least one node (excludes files with missing data)
@@ -438,36 +433,27 @@ class _StorageManagerReplication:
             ).distinct().count()
             per_node = []
             for node in enabled_nodes:
-                synced_files = FileReplica.query.filter_by(node_id=node.id, status='synced').count()
-                pending_f = FileReplica.query.filter(FileReplica.node_id == node.id, FileReplica.status.in_(['pending', 'syncing'])).count()
-                error_f = FileReplica.query.filter_by(node_id=node.id, status='error').count()
-                missing_files = FileReplica.query.filter_by(node_id=node.id, status='missing').count()
+                c_f = counts['files'].get(node.id, _no_counts)
+                c_n = counts['notes'].get(node.id, _no_counts)
+                c_t = counts['thumbnails'].get(node.id, _no_counts)
+                synced_files = c_f['status'].get('synced', 0)
+                pending_f = _pending(c_f)
+                error_f = c_f['status'].get('error', 0)
+                missing_files = c_f['status'].get('missing', 0)
                 # Note counts per node
-                synced_n = NoteReplica.query.filter_by(node_id=node.id, status='synced').count()
-                pending_n = NoteReplica.query.filter(NoteReplica.node_id == node.id, NoteReplica.status.in_(['pending', 'syncing'])).count()
-                error_n = NoteReplica.query.filter_by(node_id=node.id, status='error').count()
-                missing_n_node = NoteReplica.query.filter_by(node_id=node.id, status='missing').count()
+                synced_n = c_n['status'].get('synced', 0)
+                pending_n = _pending(c_n)
+                error_n = c_n['status'].get('error', 0)
+                missing_n_node = c_n['status'].get('missing', 0)
                 # Thumbnail counts per node
-                synced_t = ThumbnailReplica.query.filter_by(node_id=node.id, status='synced').count()
-                pending_t = ThumbnailReplica.query.filter(ThumbnailReplica.node_id == node.id, ThumbnailReplica.status.in_(['pending', 'syncing'])).count()
-                error_t = ThumbnailReplica.query.filter_by(node_id=node.id, status='error').count()
-                missing_t = ThumbnailReplica.query.filter_by(node_id=node.id, status='missing').count()
-                total_t_node = ThumbnailReplica.query.filter_by(node_id=node.id).count()
-                unverified_f = FileReplica.query.filter(
-                    FileReplica.node_id == node.id,
-                    FileReplica.status == 'synced',
-                    db.or_(FileReplica.checksum.is_(None), FileReplica.checksum_verified.isnot(True)),
-                ).count()
-                unverified_n = NoteReplica.query.filter(
-                    NoteReplica.node_id == node.id,
-                    NoteReplica.status == 'synced',
-                    db.or_(NoteReplica.checksum.is_(None), NoteReplica.checksum_verified.isnot(True)),
-                ).count()
-                unverified_t = ThumbnailReplica.query.filter(
-                    ThumbnailReplica.node_id == node.id,
-                    ThumbnailReplica.status == 'synced',
-                    db.or_(ThumbnailReplica.checksum.is_(None), ThumbnailReplica.checksum_verified.isnot(True)),
-                ).count()
+                synced_t = c_t['status'].get('synced', 0)
+                pending_t = _pending(c_t)
+                error_t = c_t['status'].get('error', 0)
+                missing_t = c_t['status'].get('missing', 0)
+                total_t_node = sum(c_t['status'].values())
+                unverified_f = c_f['unverified']
+                unverified_n = c_n['unverified']
+                unverified_t = c_t['unverified']
                 # Combined sync percentage across files, notes, and thumbnails.
                 # A 'missing' replica is an absent mirror too, not a 100% node.
                 replicable_f_node = synced_files + pending_f + error_f + missing_files
@@ -506,7 +492,7 @@ class _StorageManagerReplication:
             # API so the admin UI can show them. TTL-cached so polling this
             # endpoint cannot re-run the GROUP BY scans on every request.
             _single_copy = self._single_copy_snapshot()
-            return {
+            status = {
                 'status_unavailable': False,
                 'nodes': node_count,
                 'single_node_mode': node_count <= 1,
@@ -537,6 +523,8 @@ class _StorageManagerReplication:
                 'single_copy_unavailable': bool(_single_copy.get('status_unavailable')),
                 'per_node': per_node,
             }
+            _REPLICATION_STATUS_CACHE['entry'] = {'at': time.monotonic(), 'data': status}
+            return status
         except Exception as e:
             # Zeros alone read as a healthy single node; flag the failure.
             print(f'[ERROR] [STORAGE] Failed to get replication status: {e}')

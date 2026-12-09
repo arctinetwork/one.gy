@@ -57,13 +57,14 @@ func (x *Executor) upload(ctx context.Context, j *job) (err error) {
 }
 
 func (x *Executor) uploadSteps(ctx context.Context, j *job, t *Transfer) error {
-	if err := t.Start(ctx); err != nil {
-		return err
-	}
 	ctx = t.Observe(ctx)
 	o := j.rec.Op
 	for restarts := 0; ; restarts++ {
 		if j.row.State == state.OpPlanned {
+			// Spooled before the transfer slot is taken (a restart keeps it).
+			if err := t.Prepare(ctx); err != nil {
+				return err
+			}
 			src := sourceFile{abs: x.abs(o.Path), expect: o.Local, fsKind: x.s.FSKind}
 			up, err := x.prepareUpload(ctx, j.rec, src, x.spoolDir(j.row.ID), t)
 			if err != nil {
@@ -73,6 +74,9 @@ func (x *Executor) uploadSteps(ctx context.Context, j *job, t *Transfer) error {
 			if err := j.set(ctx, state.OpStaged); err != nil {
 				return err
 			}
+		}
+		if err := t.Start(ctx); err != nil {
+			return err
 		}
 		if j.row.State != state.OpStaged {
 			break

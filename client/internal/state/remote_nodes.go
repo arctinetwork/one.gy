@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync/atomic"
 )
 
 // RemoteNode is one cached server node (sync-api.md "Node shapes"). For
@@ -78,11 +79,23 @@ var nodeUpdate = func() string {
 	return s + ` WHERE excluded.seq >= seq`
 }()
 
+// nodeGen counts writes to remote_node and remote_hash (NodeGen).
+var nodeGen atomic.Int64
+
+// NodeGen changes with every write to the cached nodes or the verified
+// hashes, so what a caller derived from them can be reused while it stays
+// the same. Read it before the tables: writes bump it inside their
+// transaction, which holds the one connection until it commits.
+func NodeGen() int64 { return nodeGen.Load() }
+
 // UpsertNode writes n into table (remote_node or remote_node_snapshot).
 // plain_sha256/mtime_ns/mode are reset: they are re-derived from the meta.
 func UpsertNode(tx *sql.Tx, table string, n *RemoteNode) error {
 	if table != "remote_node" && table != "remote_node_snapshot" {
 		return errors.New("bad node table")
+	}
+	if table == "remote_node" {
+		nodeGen.Add(1)
 	}
 	_, err := tx.Exec(`INSERT INTO `+table+` (`+nodeCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`+nodeUpdate,
 		n.Kind, n.ID, n.ParentID, n.Seq, n.IsTrashed, n.IsE2E, n.Name, n.EncryptedName, n.NameNonce, n.EncryptedKey,
@@ -94,6 +107,7 @@ func UpsertNode(tx *sql.Tx, table string, n *RemoteNode) error {
 
 // DeleteNode removes a hard-deleted node (tombstone).
 func DeleteNode(tx *sql.Tx, kind, id string) error {
+	nodeGen.Add(1)
 	_, err := tx.Exec(`DELETE FROM remote_node WHERE kind = ? AND id = ?`, kind, id)
 	return err
 }
@@ -175,6 +189,7 @@ func (s *DB) SubtreeTotals(ctx context.Context, root *int64) (files, bytes int64
 // SwapSnapshot replaces remote_node with the staged snapshot and sets the cursor.
 func (s *DB) SwapSnapshot(ctx context.Context, cursor int64) error {
 	return s.Tx(ctx, func(tx *sql.Tx) error {
+		nodeGen.Add(1)
 		for _, q := range []string{`DELETE FROM remote_node`, `INSERT INTO remote_node SELECT * FROM remote_node_snapshot`, `DELETE FROM remote_node_snapshot`} {
 			if _, err := tx.Exec(q); err != nil {
 				return err

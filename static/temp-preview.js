@@ -184,7 +184,7 @@
 
   async function _decryptE2EEFile(fileId, encData, onProgress, signal, unlocked) {
     unlocked = unlocked || await _unlockE2EEFile(fileId, signal)
-    var decrypted = await OneGyCrypto.decryptFileData(encData, unlocked.fileKey, onProgress)
+    var decrypted = await OneGyCrypto.decryptFileData(encData, unlocked.fileKey, onProgress, { transfer: true })
     _throwIfAborted(signal)
     return decrypted
   }
@@ -1669,12 +1669,13 @@
         previewBody.innerHTML = '<div class="preview-error">FAILED TO FETCH ENCRYPTED FILE</div>'
         return
       }
-      const encData = await encResp.arrayBuffer()
-      if (!_isPreviewCurrent(generation)) return
-
       previewBody.innerHTML = '<div class="preview-loading">DECRYPTING...</div>'
 
-      const decrypted = await _decryptE2EEFile(fileId, encData, undefined, signal)
+      // The body keeps downloading while the key unlocks; each chunk then
+      // decrypts as soon as it has arrived.
+      const unlocked = await _unlockE2EEFile(fileId, signal)
+      if (!_isPreviewCurrent(generation)) return
+      const decrypted = await OneGyCrypto.decryptResponse(encResp, unlocked.fileKey)
       if (!_isPreviewCurrent(generation)) return
 
       if (IMAGE_EXTS.includes(extension)) {
@@ -1710,7 +1711,9 @@
         }
 
       } else if (TEXT_EXTS.includes(extension)) {
-        const decodedText = decodeTextBytes(decrypted)
+        const textBytes = await decrypted.arrayBuffer()
+        if (!_isPreviewCurrent(generation)) return
+        const decodedText = decodeTextBytes(textBytes)
         decodedText.eol = detectEol(decodedText.text)
         const text = decodedText.text
         const blob = new Blob([decrypted], { type: 'text/plain' })
@@ -1720,7 +1723,7 @@
         downloadBtn.href = blobUrl
         downloadBtn.download = fileName
 
-        const byteSize = decrypted.byteLength || new TextEncoder().encode(text).byteLength
+        const byteSize = decrypted.size || new TextEncoder().encode(text).byteLength
         const tooBig = byteSize > EDITOR_MAX_SIZE
         previewBody.innerHTML = ''
         if (tooBig || decodedText.lossy) {

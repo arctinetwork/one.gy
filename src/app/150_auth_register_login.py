@@ -132,11 +132,9 @@ def create_welcome_folder(user):
 
         # AUDIT FIX: thumbnails only after the commit -- rendering commits or rolls
         # back the shared session, which split the folder+files transaction.
+        # Rendered in the background so registration does not wait for them.
         for file_record in file_records:
-            try:
-                generate_thumbnail(file_record)
-            except Exception as e:
-                print(f'[AUTH] Welcome folder: thumbnail failed for {file_record.id}: {e}')
+            _schedule_thumbnail_bg(file_record.id, log_prefix='AUTH')
         
     except Exception as e:
         print(f'[AUTH] Failed to create welcome folder for user {user.username}: {e}')

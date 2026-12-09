@@ -335,28 +335,11 @@ def apiv1_upload():
         if total_files == 0:
             return jsonify({'error': 'No valid files'}), 400
 
-        # --- Quota critical section 1: check + reserve (advisory) under lock ---
-        # The per-user quota flock serializes only the brief quota recheck and
-        # commit windows. ZIP creation, Fernet encryption, and storage I/O run
-        # OUTSIDE the lock so a large API upload cannot convoy other quota-
-        # affecting operations for this user. The authoritative enforcement is
-        # the recheck at commit (critical section 2); a concurrent same-user
-        # upload that commits between the two windows is visible there and is
-        # rejected if it would push the user over quota. Lock ordering
-        # (quota -> lifecycle -> folder tree) is preserved: the lifecycle lock
-        # taken in critical section 2 is acquired while holding the quota lock.
-        quota_lock = _acquire_finalize_quota_lock(user.id)
-        if quota_lock is None:
-            return _api_upload_busy()
-        try:
-            user = db.session.get(User, user.id)
-            if not user.has_storage_available(total_size):
-                return jsonify({'error': f'Storage limit exceeded. You have {user.get_storage_remaining_gb():.2f}GB remaining.'}), 413
-        finally:
-            _release_user_quota_lock(quota_lock)
-            quota_lock = None
-
         # --- I/O OUTSIDE the quota lock: ZIP, Fernet encrypt, publish to storage ---
+        # No quota check yet: the body was capped to the remaining quota before
+        # parsing, and the authoritative check is the recheck under the quota
+        # lock below, so a large API upload cannot convoy other quota-affecting
+        # operations for this user.
         temp_encrypted_path = os.path.join(temp_dir, encrypted_filename)
 
         # Server-side Fernet encryption (API uploads are never E2E)
@@ -396,7 +379,7 @@ def apiv1_upload():
                 print(f'[API] Reused existing upload for implicit idempotency key: {upload_key}')
                 return jsonify(_api_upload_payload(existing_upload)), 200
 
-        # --- Quota critical section 2: recheck + publish + commit under lock ---
+        # --- Quota critical section: recheck + publish + commit under lock ---
         # AUDIT FIX (U1): the bounded lock, fresh snapshot and recheck come BEFORE
         # store_file, and _commit_new_upload adds the File row first so the
         # FileReplica rows store_file records commit with it (a later snapshot

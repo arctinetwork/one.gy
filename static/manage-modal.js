@@ -699,6 +699,30 @@ window.ManageModal = (function() {
     await Promise.all(Array.from({ length: Math.min(LINK_KEY_CONCURRENCY, items.length) }, worker))
   }
 
+  // Stores link-wrapped folder name keys ({folder_id, encrypted_name_key, nonce})
+  // NAME_LINK_KEY_BATCH per request. Returns [{id, why}] for the folders not
+  // stored, in list order.
+  const NAME_LINK_KEY_BATCH = 500  // /folder/batch-name-link-key's cap per request
+  async function _postNameLinkKeys(items, csrfToken) {
+    const missed = []
+    for (let i = 0; i < items.length; i += NAME_LINK_KEY_BATCH) {
+      const part = items.slice(i, i + NAME_LINK_KEY_BATCH)
+      let failed = null, why = 'NOT STORED'
+      try {
+        const resp = await fetch('/folder/batch-name-link-key', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrfToken },
+          body: JSON.stringify({ items: part })
+        })
+        const body = await resp.json().catch(() => ({}))
+        if (resp.ok && body.success) failed = new Set((body.failed || []).map(String))
+        else why = `HTTP ${resp.status}`
+      } catch (err) { why = 'NETWORK ERROR' }
+      part.forEach(it => { if (!failed || failed.has(String(it.folder_id))) missed.push({ id: it.folder_id, why: why }) })
+    }
+    return missed
+  }
+
   // ─── E2E Folder Share Link Generation ───────────────────────
   // Returns true when every E2E file in the folder was keyed for the link,
   // false on a hard failure (caller must NOT present a link), null when N/A.
@@ -806,12 +830,8 @@ window.ManageModal = (function() {
           const folderNameKey = await OneGyCrypto.unwrapFolderNameKey(nameKeySource.encrypted_name_key, nameKeySource.name_key_nonce, masterKey)
           if (folderNameKey) {
             const linkNameKeyData = await OneGyCrypto.wrapFolderNameKeyForLink(folderNameKey, linkKey)
-            const nameResp = await fetch(`/folder/${targetFolderId}/name-link-key`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrfToken },
-              body: JSON.stringify({ encrypted_name_key: linkNameKeyData.encryptedNameKey, nonce: linkNameKeyData.nonce })
-            })
-            if (!nameResp.ok) throw new Error(`FOLDER NAME LINK KEY UPLOAD FAILED (HTTP ${nameResp.status})`)
+            const missed = await _postNameLinkKeys([{ folder_id: Number(targetFolderId), encrypted_name_key: linkNameKeyData.encryptedNameKey, nonce: linkNameKeyData.nonce }], csrfToken)
+            if (missed.length) throw new Error(`FOLDER NAME LINK KEY UPLOAD FAILED (${missed[0].why})`)
           }
         }
         // Also wrap name keys for subfolder names visible in the file listing.
@@ -844,22 +864,20 @@ window.ManageModal = (function() {
         // The first failure (in list order) fails the share, as before; no
         // further folders start once one has failed.
         const subErrors = []
+        const subItems = []
         await _runPool(allFolders.filter(sf => subtreeIds.has(String(sf.id)) && sf.encrypted_name_key && sf.name_key_nonce), async (sf, i) => {
           try {
             const sfNameKey = await OneGyCrypto.unwrapFolderNameKey(sf.encrypted_name_key, sf.name_key_nonce, masterKey)
             if (sfNameKey) {
               const sfLinkData = await OneGyCrypto.wrapFolderNameKeyForLink(sfNameKey, linkKey)
-              const sfNameResp = await fetch(`/folder/${sf.id}/name-link-key`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrfToken },
-                body: JSON.stringify({ encrypted_name_key: sfLinkData.encryptedNameKey, nonce: sfLinkData.nonce })
-              })
-              if (!sfNameResp.ok) throw new Error(`SUBFOLDER ${sf.id} NAME LINK KEY UPLOAD FAILED (HTTP ${sfNameResp.status})`)
+              subItems[i] = { folder_id: Number(sf.id), encrypted_name_key: sfLinkData.encryptedNameKey, nonce: sfLinkData.nonce }
             }
           } catch (err) { subErrors[i] = err }
         }, () => subErrors.length > 0)
         const subError = subErrors.find(Boolean)
         if (subError) throw subError
+        const subMissed = await _postNameLinkKeys(subItems.filter(Boolean), csrfToken)
+        if (subMissed.length) throw new Error(`SUBFOLDER ${subMissed[0].id} NAME LINK KEY UPLOAD FAILED (${subMissed[0].why})`)
       } catch (nkErr) {
         throw new Error(nkErr.message || 'FOLDER NAME LINK KEY PROVISIONING FAILED')
       }

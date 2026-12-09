@@ -1446,12 +1446,15 @@ class _StorageManagerNodeAdmin:
 
     def get_node_disk_usage(self, node_id):
         """Get disk usage for a storage node. Returns cached data if available
-        and fresh (within TTL), otherwise queries the backend live. Returns
-        None for unsupported backends (S3)."""
+        and fresh (within TTL), otherwise queries the backend live; when that
+        fails the stale entry (with its cached_at) is returned. S3 nodes report
+        app-tracked usage instead."""
         # AUDIT FIX P2-3: enforce a TTL on the disk-usage cache so stale
         # entries (e.g. after a node goes offline or disk fills) are not
-        # served indefinitely.
-        _DU_CACHE_TTL = 60  # seconds
+        # served indefinitely. health_check_all() refills it every
+        # health_check_interval, so a shorter TTL made most admin loads run a
+        # live df on the SSH node; two intervals tolerate one late check.
+        _DU_CACHE_TTL = max(60, 2 * get_numeric_setting('health_check_interval'))
         node = db.session.get(StorageNode, node_id)
         if not node:
             return None
@@ -1497,4 +1500,4 @@ class _StorageManagerNodeAdmin:
         finally:
             if temp_backend is not None:
                 self._close_backend_set({node_id: temp_backend})
-        return None
+        return cached or None

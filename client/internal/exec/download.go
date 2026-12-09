@@ -317,6 +317,7 @@ func (x *Executor) fetch(ctx context.Context, n *state.RemoteNode, encPath, plai
 			return nil, fmt.Errorf("download incomplete (%d of %d bytes)", got, n.CipherSize)
 		}
 		t.Phase(PFinishing)
+		t.Release()
 	}
 	if pf != nil {
 		if err := pf.Sync(); err != nil {
@@ -363,8 +364,13 @@ func (x *Executor) fetchCipher(ctx context.Context, c *api.Client, n *state.Remo
 		}
 	}
 	t.SetDone(off)
+	// Hashed as it arrives (a resumed part first), not read back afterwards.
+	h := sha256.New()
+	if _, err := io.Copy(h, io.NewSectionReader(f, 0, off)); err != nil {
+		return err
+	}
 	for stalls := 0; off < n.CipherSize; {
-		got, err := c.Content(ctx, n.ID, &meter{ctx: ctx, w: f, t: t}, off, n.CipherSize, n.PayloadChecksum)
+		got, err := c.Content(ctx, n.ID, &meter{ctx: ctx, w: io.MultiWriter(f, h), t: t}, off, n.CipherSize, n.PayloadChecksum)
 		off += got
 		switch {
 		case api.IsCode(err, "precondition_failed"):
@@ -383,14 +389,13 @@ func (x *Executor) fetchCipher(ctx context.Context, c *api.Client, n *state.Remo
 			return err
 		}
 	}
+	// Received: the rest is local work, the slot can carry another download.
+	t.Phase(PFinishing)
+	t.Release()
 	if err := f.Sync(); err != nil {
 		return err
 	}
-	sum, err := hashOpen(f)
-	if err != nil {
-		return err
-	}
-	if sum != n.PayloadChecksum {
+	if sum := hex.EncodeToString(h.Sum(nil)); sum != n.PayloadChecksum {
 		f.Close()
 		os.Remove(encPath)
 		return fmt.Errorf("downloaded content does not match its checksum")

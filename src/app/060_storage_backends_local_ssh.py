@@ -368,7 +368,13 @@ def _serialize_shared_ssh_connection(use_thread_position=None):
             if use_thread_conn:
                 return func(self, *args, **kwargs)
             with self._operation_lock:
-                return func(self, *args, **kwargs)
+                try:
+                    return func(self, *args, **kwargs)
+                except Exception:
+                    # _connect() trusts transport.is_active(), which stays True on
+                    # a hung socket: drop the connection so the next use reconnects.
+                    self._close()
+                    raise
         return wrapped
     return decorate
 
@@ -392,10 +398,14 @@ class _SSHBackend(_StorageBackend):
         self._thread_local = _threading.local()
         self._lock = _threading.Lock()
         # Paramiko SFTPClient/Transport instances are not safe for concurrent
-        # channel use or close. Parallel replication uses per-thread connections
-        # and bypasses this lock; all shared-connection operations are serialized.
+        # channel use or close. Parallel replication and request reads use
+        # per-thread connections and bypass this lock; all shared-connection
+        # operations are serialized.
         self._operation_lock = _threading.RLock()
-        self._thread_connections = []
+        # {id(sftp): {'sftp', 'transport', 'busy', 'last_used'}} of every
+        # per-thread connection, so idle ones can be closed from any thread.
+        self._thread_connections = {}
+        self._threads_retired = False
 
     # SSH socket timeout for initial connect/handshake (seconds).
     _CONNECT_TIMEOUT = 120
@@ -410,6 +420,9 @@ class _SSHBackend(_StorageBackend):
     # How long a "sha256sum/shasum not available" verdict is honoured before the
     # remote is re-probed (mirrors _S3Backend._CHECKSUM_UNSUPPORTED_RETRY_SECONDS).
     _SHA256SUM_UNAVAILABLE_RETRY_SECONDS = 3600
+    # Per-thread connections (request threads, the persistent replication pool)
+    # are kept between uses and closed after this long unused.
+    _THREAD_CONN_IDLE_SECONDS = 300
 
     def _timeout_for_category(self, category, local_path=None):
         """Calculate an adaptive socket timeout based on category and file size.
@@ -542,11 +555,9 @@ class _SSHBackend(_StorageBackend):
     @_serialize_shared_ssh_connection()
     def _connect(self, create_dirs=False):
         if self._sftp is not None:
-            try:
-                self._sftp.stat('.')
+            if self._transport is not None and self._transport.is_active():
                 return self._sftp
-            except Exception:
-                self._close()
+            self._close()
         import paramiko
         hostname = self._config['hostname']
         port = self._config.get('port', 22)
@@ -597,15 +608,21 @@ class _SSHBackend(_StorageBackend):
         self._check_category_dirs(self._connect(create_dirs=True), create=True)
 
     def _connect_thread(self):
-        """Get or create a per-thread SFTP connection for parallel replication."""
+        """Get or create this thread's SFTP connection (parallel replication and
+        request reads, which must not queue behind the shared connection's lock).
+        It counts as busy until _release_thread(), so it is never closed as idle
+        mid-operation."""
+        self.close_idle_threads()
         sftp = getattr(self._thread_local, 'sftp', None)
-        transport = getattr(self._thread_local, 'transport', None)
+        transport = None
         if sftp is not None:
-            try:
-                sftp.stat('.')
-                return sftp
-            except Exception:
-                self._close_thread()
+            with self._lock:
+                entry = self._thread_connections.get(id(sftp))
+                if entry is not None and entry['sftp'] is sftp and entry['transport'].is_active():
+                    entry['busy'] = True
+                    entry['last_used'] = time.monotonic()
+                    return sftp
+            self._close_thread()
         import paramiko
         hostname = self._config['hostname']
         port = self._config.get('port', 22)
@@ -643,19 +660,50 @@ class _SSHBackend(_StorageBackend):
         self._thread_local.sftp = sftp
         self._thread_local.transport = transport
         with self._lock:
-            self._thread_connections.append((sftp, transport))
+            self._thread_connections[id(sftp)] = {
+                'sftp': sftp, 'transport': transport, 'busy': True, 'last_used': time.monotonic(),
+            }
         return sftp
+
+    def _release_thread(self):
+        """End of an operation on this thread's connection (see _connect_thread)."""
+        sftp = getattr(self._thread_local, 'sftp', None)
+        if sftp is None:
+            return
+        with self._lock:
+            entry = self._thread_connections.get(id(sftp))
+            if entry is not None and entry['sftp'] is sftp:
+                entry['busy'] = False
+                entry['last_used'] = time.monotonic()
+        if self._threads_retired:
+            self._close_thread()
+
+    def close_idle_threads(self, max_idle=None):
+        """Close per-thread connections unused for max_idle seconds (default
+        _THREAD_CONN_IDLE_SECONDS) or already dead. Their threads may be gone
+        (a replaced replication pool); one that is not reconnects on next use."""
+        limit = self._THREAD_CONN_IDLE_SECONDS if max_idle is None else max_idle
+        now = time.monotonic()
+        with self._lock:
+            stale = [key for key, entry in self._thread_connections.items()
+                     if not entry['busy'] and (now - entry['last_used'] >= limit
+                                               or not entry['transport'].is_active())]
+            entries = [self._thread_connections.pop(key) for key in stale]
+        for entry in entries:
+            for handle in (entry['sftp'], entry['transport']):
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
     def _close_thread(self):
         """Close the per-thread SFTP connection."""
         sftp = getattr(self._thread_local, 'sftp', None)
         transport = getattr(self._thread_local, 'transport', None)
         with self._lock:
-            self._thread_connections = [
-                (tracked_sftp, tracked_transport)
-                for tracked_sftp, tracked_transport in self._thread_connections
-                if tracked_sftp is not sftp and tracked_transport is not transport
-            ]
+            entry = self._thread_connections.get(id(sftp)) if sftp is not None else None
+            if entry is not None and entry['sftp'] is sftp:
+                del self._thread_connections[id(sftp)]
         if sftp:
             try:
                 sftp.close()
@@ -670,20 +718,11 @@ class _SSHBackend(_StorageBackend):
             self._thread_local.transport = None
 
     def close_all_threads(self):
-        """Close all thread-local connections. Called after parallel replication cycle."""
-        with self._lock:
-            connections = self._thread_connections[:]
-            self._thread_connections = []
-        for sftp, transport in connections:
-            try:
-                sftp.close()
-            except Exception:
-                pass
-            try:
-                transport.close()
-            except Exception:
-                pass
-        self._close_thread()
+        """Close every per-thread connection of a retired backend (refresh,
+        node removal). One still in use is closed when its operation ends, and
+        later operations on this backend close theirs right away."""
+        self._threads_retired = True
+        self.close_idle_threads(max_idle=0)
 
     def _mkdir_p_sftp(self, sftp, remote_path):
         dirs_to_create = []
@@ -946,6 +985,9 @@ class _SSHBackend(_StorageBackend):
             else:
                 self._close()
             raise
+        finally:
+            if use_thread_conn:
+                self._release_thread()
         # AUDIT FIX (per-object checksum confirmation): report ONLY what was
         # proven for THIS object. Previously this returned
         # `self._sha256sum_available is True`, a NODE-WIDE latch that stayed True
@@ -961,10 +1003,11 @@ class _SSHBackend(_StorageBackend):
 
     @_serialize_shared_ssh_connection(use_thread_position=3)
     def get(self, category, file_id, local_path, use_thread_conn=False,
-            verify_checksum=False):
+            verify_checksum=False, known_size=None):
         """Download a file from the remote via SFTP.
         Uses atomic temp-file + rename locally to prevent serving partial downloads.
-        Verifies downloaded file size matches the remote source.
+        Verifies downloaded file size matches the remote source (known_size: the
+        size a stat() just read, which saves another round trip).
         If verify_checksum=True, also computes SHA-256 of the downloaded file and
         compares against a remote sha256sum of the source file."""
         try:
@@ -972,8 +1015,10 @@ class _SSHBackend(_StorageBackend):
             timeout = self._timeout_for_category(category, local_path)
             self._set_channel_timeout(sftp, timeout)
             remote_path = self._remote_path(category, file_id)
-            remote_stat = sftp.stat(remote_path)
-            remote_size = remote_stat.st_size
+            if known_size is not None:
+                remote_size = int(known_size)
+            else:
+                remote_size = sftp.stat(remote_path).st_size
             # Download to a UNIQUE temp sibling first, then rename locally
             # (atomic local write). AUDIT FIX (finding 12): the old fixed
             # '.sftp_tmp' name let two concurrent downloads of the same
@@ -1012,6 +1057,30 @@ class _SSHBackend(_StorageBackend):
             else:
                 self._close()
             raise
+        finally:
+            if use_thread_conn:
+                self._release_thread()
+
+    @_serialize_shared_ssh_connection(use_thread_position=2)
+    def stat(self, category, file_id, use_thread_conn=False):
+        """Existence + size from one SFTP stat, as {'exists', 'size', 'checksum'}
+        like _S3Backend.stat() (checksum is always None: it needs a remote
+        sha256sum, see checksum()). A confirmed-missing object returns
+        exists=False; any other error raises."""
+        try:
+            sftp = self._connect_thread() if use_thread_conn else self._connect()
+            try:
+                st = sftp.stat(self._remote_path(category, file_id))
+            except FileNotFoundError:
+                return {'exists': False, 'size': None, 'checksum': None}
+        except Exception:
+            if use_thread_conn:
+                self._close_thread()
+            raise
+        finally:
+            if use_thread_conn:
+                self._release_thread()
+        return {'exists': True, 'size': st.st_size, 'checksum': None}
 
     @_serialize_shared_ssh_connection()
     def delete(self, category, file_id):
@@ -1067,11 +1136,13 @@ class _SSHBackend(_StorageBackend):
 
     @_serialize_shared_ssh_connection()
     def health_check(self):
+        self.close_idle_threads()
         try:
             sftp = self._connect()
             sftp.stat('.')
             return True
         except Exception:
+            self._close()
             return False
 
     @_serialize_shared_ssh_connection()

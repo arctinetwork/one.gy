@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestMigrateReopenAndSyncUpsertKeepsChildren(t *testing.T) {
@@ -54,5 +55,36 @@ func TestMigrateReopenAndSyncUpsertKeepsChildren(t *testing.T) {
 	db.QueryRow(`SELECT COUNT(*) FROM synced`).Scan(&n)
 	if n != 0 {
 		t.Fatal("delete did not cascade")
+	}
+}
+
+// IPC reads do not wait for a running write transaction, and cannot write.
+func TestReadersBesideAWrite(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "engine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.PutSync(ctx, &SyncRow{ID: "s", Name: "S", LocalRoot: "/x", Type: "two_way", Encryption: "e2ee", Config: "{}", State: "scanning", CreatedAt: "t"})
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`UPDATE sync SET name = 'T'`); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	rows, err := db.Read().ListSyncs(short)
+	if err != nil || len(rows) != 1 || rows[0].Name != "S" {
+		t.Fatalf("read beside a write: %v %v", rows, err)
+	}
+	tx.Commit()
+	if rows, _ = db.Read().ListSyncs(ctx); rows[0].Name != "T" {
+		t.Fatal("reader did not see the commit")
+	}
+	if err := db.Read().PutSync(ctx, rows[0]); err == nil {
+		t.Fatal("a reader wrote")
 	}
 }

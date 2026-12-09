@@ -437,10 +437,17 @@
       var masterKey = await OneGyCrypto.getMasterKeyFromSession()
       if (!masterKey) throw new Error('KEYS LOCKED')
       var efk = item.encrypted_file_key, fkn = item.file_key_nonce
-      if (!efk) { var ki = await (await okFetch('/f/' + item.id + '/key-info', signal)).json(); efk = ki.encrypted_file_key; fkn = ki.file_key_nonce }
-      var enc = await readBytes(await okFetch('/f/' + item.id + '/encrypted?preview=1', signal), step('Downloading'))
-      var dec = step('Decrypting')
-      return await OneGyCrypto.decryptFileForDownload(enc, efk, fkn, masterKey, dec && function (pct) { dec(pct / 100) })
+      // The key (when the item lacks it) and the content load together, and
+      // each chunk decrypts as soon as it has arrived.
+      var got = await Promise.all([
+        okFetch('/f/' + item.id + '/encrypted?preview=1', signal),
+        efk ? null : okFetch('/f/' + item.id + '/key-info', signal).then(function (r) { return r.json() })
+      ])
+      if (got[1]) { efk = got[1].encrypted_file_key; fkn = got[1].file_key_nonce }
+      var fileKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(efk, fkn, masterKey)
+      var dl = step('Downloading')
+      var dec = await OneGyCrypto.decryptResponse(got[0], fileKey, dl && function (pct) { dl(pct / 100) })
+      return await dec.arrayBuffer()
     }
     return await readBytes(await okFetch('/file/' + item.id + '/preview', signal), step('Loading'))
   }

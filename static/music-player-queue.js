@@ -184,6 +184,8 @@
           extension: f.extension,
           isE2E: f.is_e2e === true,
           sourceUrl: _buildSourceUrl(f.id, f.name, f.is_e2e === true),
+          encryptedFileKey: f.encrypted_file_key,
+          fileKeyNonce: f.file_key_nonce,
         })
         added++
       }
@@ -220,7 +222,11 @@
         if (!AUDIO_EXTS.includes(ext) || !track.id || !track.name) return
         const id = String(track.id)
         const isE2E = track.isE2E === true || track.is_e2e === true
-        newPlaylist.push({ id, name: track.name, extension: ext, isE2E, sourceUrl: _buildSourceUrl(id, track.name, isE2E) })
+        // The listing's wrapped key spares the player a /key-info round trip.
+        newPlaylist.push({
+          id, name: track.name, extension: ext, isE2E, sourceUrl: _buildSourceUrl(id, track.name, isE2E),
+          encryptedFileKey: track.encryptedFileKey, fileKeyNonce: track.fileKeyNonce,
+        })
       })
     }
     const rows = document.querySelectorAll('.file-row, .file-tile')

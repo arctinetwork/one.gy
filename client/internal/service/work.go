@@ -199,7 +199,7 @@ func (s *Service) issuesList(ctx context.Context, params json.RawMessage) (any, 
 	if err := ipc.Params(params, &in); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.OpenIssues(ctx, in.SyncID)
+	rows, err := s.db.Read().OpenIssues(ctx, in.SyncID)
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +335,7 @@ func (s *Service) activityRecent(ctx context.Context, params json.RawMessage) (a
 		return nil, err
 	}
 	in.Limit = min(max(in.Limit, 1), 200)
-	ops, err := s.db.RecentOps(ctx, in.Limit*4)
+	ops, err := s.db.Read().RecentOps(ctx, in.Limit*4)
 	if err != nil {
 		return nil, err
 	}

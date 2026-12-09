@@ -75,16 +75,18 @@ func (t *Tree) folderKey(ctx context.Context, id int64, depth int) ([]byte, erro
 	if depth > maxTreeDepth {
 		return nil, fmt.Errorf("key tree too deep at folder %d", id)
 	}
+	// Cached by id, before the node is read: folder keys never change
+	// (sync-api.md), and a stored node drops the entry (forgetFolderKey).
+	cacheKey := folderKeyCache(id)
+	if k, ok := t.keys.get(cacheKey); ok {
+		return k, nil
+	}
 	n, err := t.db.GetNode(ctx, "folder", strconv.FormatInt(id, 10))
 	if err != nil {
 		return nil, err
 	}
 	if n == nil || n.TreeWrap == "" {
 		return nil, account.ErrNeedsUnlock
-	}
-	cacheKey := "fk:" + n.ID + ":" + n.TreeWrap
-	if k, ok := t.keys.get(cacheKey); ok {
-		return k, nil
 	}
 	pk, err := t.folderKey(ctx, treeParent(n.TreeParent), depth+1)
 	if err != nil {
@@ -96,6 +98,28 @@ func (t *Tree) folderKey(ctx context.Context, id int64, depth int) ([]byte, erro
 	}
 	t.keys.put(cacheKey, k)
 	return k, nil
+}
+
+func folderKeyCache(id int64) string { return "fk:" + strconv.FormatInt(id, 10) }
+
+// forgetFolderKey drops the cached folder key of a folder just stored or deleted.
+func (t *Tree) forgetFolderKey(kind, id string) {
+	if kind == "folder" {
+		t.keys.del("fk:" + id)
+	}
+}
+
+// needsWraps: n is not (or no longer) covered by the key tree: no wrap yet,
+// or one under another folder than its parent (moved). Backfill adds it.
+func needsWraps(n *state.RemoteNode) bool {
+	if n.IsTrashed {
+		return false
+	}
+	moved := treeParent(n.TreeParent) != treeParent(n.ParentID)
+	if n.Kind == "folder" {
+		return n.TreeWrap == "" || moved || (n.IsE2E && n.EncryptedKey != "" && n.TreeNameWrap == "")
+	}
+	return n.IsE2E && n.EncryptedKey != "" && (n.TreeWrap == "" || moved)
 }
 
 func treeParent(p *int64) int64 {
@@ -213,12 +237,18 @@ func folderKeys(id, under int64, pk []byte, current string, fk, nameKey []byte) 
 // Needs the master key and an unlocked app (writes outside the scope). Folders
 // go parents first, one level per request, so children are wrapped under the
 // folder key the server kept. Returns how many wraps it stored.
-func (t *Tree) Backfill(ctx context.Context, roots []*int64) (int, error) {
+func (t *Tree) Backfill(ctx context.Context, roots []*int64) (n int, err error) {
 	mk, err := t.acct.MasterKey()
 	if err != nil {
 		return 0, err
 	}
 	clear(mk)
+	t.wrapsDue.Store(false)
+	defer func() {
+		if err != nil {
+			t.wrapsDue.Store(true) // the next poll tries again
+		}
+	}()
 	c, err := t.acct.Client()
 	if err != nil {
 		return 0, err
@@ -235,15 +265,8 @@ func (t *Tree) Backfill(ctx context.Context, roots []*int64) (int, error) {
 			if err != nil {
 				return err
 			}
-			for i := range res.Folders {
-				if _, err := t.Store(ctx, &res.Folders[i]); err != nil {
-					return err
-				}
-			}
-			for i := range res.Files {
-				if _, err := t.Store(ctx, &res.Files[i]); err != nil {
-					return err
-				}
+			if err := t.storeAll(ctx, res.Folders, res.Files); err != nil {
+				return err
 			}
 			stored += nf + nl - len(res.Conflicts)
 			fs, fl = fs[nf:], fl[nl:]

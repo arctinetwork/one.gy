@@ -7,8 +7,11 @@
 # jobs. Catalog ids are 'dz:<deezer id>' strings. Likes and playlist rows may
 # hold a 'dz:' id until the song is published; they are then rewritten to the
 # library id (_music_promote_dz_rows).
-import urllib.request
+import http.cookiejar
 from concurrent.futures import ThreadPoolExecutor
+
+import requests
+from requests.adapters import HTTPAdapter
 
 _MUSIC_DZ_API = 'https://api.deezer.com'
 _MUSIC_DZ_TIMEOUT = 8
@@ -50,11 +53,18 @@ _MUSIC_REQUEST_ATTEMPTS_MAX = 3
 _MUSIC_REQUEST_STATUS_SONGS = 200
 _MUSIC_REQUEST_STATUS_REQUESTS = 50
 _MUSIC_PROMOTE_BATCH = 2000
+# A status poll promotes this user's catalog rows when one of its songs is ready
+# (the page then reloads its liked / playlist view), else at most this often;
+# the cleanup tick promotes every user.
+_MUSIC_PROMOTE_POLL_SECONDS = 30
+# Catalog calls that run side by side (_music_dz_parallel), and the kept-alive
+# connections per Deezer host.
+_MUSIC_DZ_WORKERS = 6
 
 _MUSIC_DZ_LOCK = threading.Lock()
 _MUSIC_DZ_TOKENS = [_MUSIC_DZ_BURST, time.monotonic()]
 _MUSIC_DZ_CACHE = OrderedDict()  # url -> (monotonic expiry, data)
-_MUSIC_DZ_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix='music-dz')
+_MUSIC_DZ_POOL = ThreadPoolExecutor(max_workers=_MUSIC_DZ_WORKERS, thread_name_prefix='music-dz')
 _MUSIC_PROXY_LOCK = threading.Lock()
 _MUSIC_COVER_PROXY_CACHE = OrderedDict()  # url -> (bytes, mimetype)
 _MUSIC_PREVIEW_CACHE = OrderedDict()  # deezer track id -> (monotonic expiry, bytes)
@@ -62,30 +72,37 @@ _MUSIC_PREVIEW_CACHE = OrderedDict()  # deezer track id -> (monotonic expiry, by
 # so reads that only have the id (status) still find held copies.
 _MUSIC_TRACK_KEYS = OrderedDict()
 _MUSIC_TRACK_KEYS_MAX = 20000
+# user id -> when a status poll last promoted that user's catalog rows (monotonic).
+_MUSIC_PROMOTE_POLL_AT = {}
 
 
 class _MusicCatalogDown(Exception):
     """Deezer failed or answered a quota error, or the limiter refused the call."""
 
 
-class _MusicNoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None  # a redirect could lead anywhere: it fails as an HTTPError instead
-
-
-_MUSIC_HTTP = urllib.request.build_opener(_MusicNoRedirect)
+# One kept-alive connection pool for every Deezer and CDN request: a new
+# TCP + TLS handshake per call cost 100-300 ms. No cookies, no compression.
+_MUSIC_HTTP = requests.Session()
+_MUSIC_HTTP.mount('https://', HTTPAdapter(pool_connections=4, pool_maxsize=_MUSIC_DZ_WORKERS, max_retries=0))
+_MUSIC_HTTP.headers.update({'User-Agent': _MUSIC_DZ_USER_AGENT, 'Accept-Encoding': 'identity'})
+_MUSIC_HTTP.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
 
 
 def _music_fetch(url, max_bytes):
     """(body, content type) of one GET; redirects are refused and a body over
     max_bytes raises ValueError. Every Deezer and CDN request goes through here."""
-    req = urllib.request.Request(url, headers={'User-Agent': _MUSIC_DZ_USER_AGENT})
-    with _MUSIC_HTTP.open(req, timeout=_MUSIC_DZ_TIMEOUT) as resp:
-        data = resp.read(max_bytes + 1)
+    with _MUSIC_HTTP.get(url, timeout=_MUSIC_DZ_TIMEOUT, allow_redirects=False, stream=True) as resp:
+        # A redirect could lead anywhere: it fails like any other non-2xx answer.
+        if not 200 <= resp.status_code < 300:
+            raise requests.HTTPError(f'HTTP {resp.status_code}')
+        data = bytearray()
+        # Read to the end (the connection then goes back to the pool) or past the cap.
+        for chunk in resp.iter_content(64 * 1024):
+            data += chunk
+            if len(data) > max_bytes:
+                raise ValueError('response too large')
         content_type = resp.headers.get('Content-Type') or ''
-    if len(data) > max_bytes:
-        raise ValueError('response too large')
-    return data, content_type
+    return bytes(data), content_type
 
 
 def _music_dz_take(wait=0.0):
@@ -334,24 +351,28 @@ def _music_library_dz(album_ids, artist_ids):
     """(Deezer album ids with playable songs in the library, {Deezer artist id:
     library artist id} of artists with playable songs)."""
     albums, artists = set(), {}
-    if not (album_ids or artist_ids) or not _AVAILABLE_SONG_IDS or not _music_library_available():
+    available = _AVAILABLE_SONG_IDS
+    if not (album_ids or artist_ids) or not available or not _music_library_available():
         return albums, artists
-    conn = _get_music_db(with_available=True)
+    # Filtered against the in-memory set: a TEMP table of every available id
+    # per catalog request cost more than these few albums' and artists' songs.
+    conn = _get_music_db()
     try:
         if album_ids and 'deezer_id' in _music_lib_columns(conn, 'albums'):
             for chunk in _music_chunks(sorted(set(album_ids))):
                 albums.update(row[0] for row in conn.execute(f'''
-                    SELECT DISTINCT a.deezer_id FROM albums a JOIN songs s ON s.album_id = a.id
-                    WHERE a.deezer_id IN ({','.join('?' for _ in chunk)}) AND s.id IN {_MUSIC_AVAILABLE_SUBQUERY}
-                ''', chunk))
+                    SELECT a.deezer_id, s.id FROM albums a JOIN songs s ON s.album_id = a.id
+                    WHERE a.deezer_id IN ({','.join('?' for _ in chunk)})
+                ''', chunk) if row[1] in available)
         if artist_ids and 'deezer_id' in _music_lib_columns(conn, 'artists'):
             for chunk in _music_chunks(sorted(set(artist_ids))):
                 for row in conn.execute(f'''
-                    SELECT DISTINCT ar.deezer_id, ar.id FROM artists ar
+                    SELECT ar.deezer_id, ar.id, sa.song_id FROM artists ar
                     JOIN song_artists sa ON sa.artist_id = ar.id AND sa.role = 'primary'
-                    WHERE ar.deezer_id IN ({','.join('?' for _ in chunk)}) AND sa.song_id IN {_MUSIC_AVAILABLE_SUBQUERY}
+                    WHERE ar.deezer_id IN ({','.join('?' for _ in chunk)})
                 ''', chunk):
-                    artists[row[0]] = row[1]
+                    if row[2] in available:
+                        artists[row[0]] = row[1]
     finally:
         conn.close()
     return albums, artists
@@ -1012,7 +1033,6 @@ def music_api_request_status():
             or len(songs) > _MUSIC_REQUEST_STATUS_SONGS or len(request_ids) > _MUSIC_REQUEST_STATUS_REQUESTS:
         return jsonify({'error': 'INVALID REQUEST'}), 400
     user_id = session['logged_in_user_id']
-    _music_promote_dz_rows(user_id)
     ids = {}
     for song_id in songs:
         dz_id = _music_dz_id(song_id)
@@ -1022,6 +1042,9 @@ def music_api_request_status():
     resolved = _music_resolved(ids, jobs)
     marks = _music_user_track_marks(user_id)
     states = {dz_id: _music_track_state(jobs.get(dz_id), resolved.get(dz_id), marks.get(dz_id)) for dz_id in ids}
+    # Before answering: a song reported ready makes the page reload its liked /
+    # playlist view, which must then show the library id.
+    _music_promote_dz_rows_polled(user_id, any(state == 'ready' for state, _ in states.values()))
     held = [sid for _, sid in states.values() if sid]
     library = {s['id']: s for s in _enrich_songs_from_library(held)}
     offsets = _music_preview_offsets(held)
@@ -1195,7 +1218,38 @@ def _music_promote_dz_rows(user_id=None):
         db.session.rollback()  # a concurrent promotion got there first; the next run settles the rest
         print(f'[MUSIC] Catalog rows not promoted: {type(e).__name__}')
         return 0
+    by_owner = {}
     for owner, song_id, signal in signals:
-        _music_taste_signal(owner, song_id, signal)
+        by_owner.setdefault(owner, []).append((song_id, signal))
+    for owner, owner_signals in by_owner.items():
+        _music_taste_signals(owner, owner_signals)
     print(f'[MUSIC] Promoted {changed} catalog likes and playlist rows to library songs')
     return changed
+
+
+def _music_promote_dz_rows_polled(user_id, ready):
+    """_music_promote_dz_rows for a status poll: when a polled song is ready,
+    else at most every _MUSIC_PROMOTE_POLL_SECONDS per user."""
+    ran = _MUSIC_PROMOTE_POLL_AT.get(user_id)
+    if not ready and ran is not None and time.monotonic() - ran < _MUSIC_PROMOTE_POLL_SECONDS:
+        return 0
+    _MUSIC_PROMOTE_POLL_AT[user_id] = time.monotonic()
+    return _music_promote_dz_rows(user_id)
+
+
+def _music_taste_signals(user_id, signals):
+    """_music_taste_signal for several (song id, signal) of one user: one
+    locking read and one commit. Never raises: it runs after the action committed."""
+    try:
+        if not get_setting('music_taste_enabled'):
+            return
+        metas = _music_song_meta([song_id for song_id, _ in signals])
+        acc = {}
+        for song_id, signal in signals:
+            if metas.get(song_id):
+                _music_add_targets(acc, song_id, metas[song_id], *_MUSIC_TASTE_SIGNALS[signal])
+        if acc:
+            _music_commit_taste(user_id, acc)
+    except Exception as e:
+        db.session.rollback()
+        print(f'[MUSIC] Taste signals failed for user {user_id}: {type(e).__name__}: {e}')

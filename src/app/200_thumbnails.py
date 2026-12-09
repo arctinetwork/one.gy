@@ -208,11 +208,13 @@ def file_thumbnail(file_id):
             return _send_cached_thumbnail(thumb_bytes, etag=etag, versioned=versioned)
 
     # Fill: generate on first view for previewable Fernet files.
+    # Nothing rendered inline (queued or skipped): there is nothing new to load,
+    # so don't probe the remotes again.
     if not file.is_trashed and _is_thumbnailable_name(file.orig_name):
-        generate_thumbnail(file, wait=False)
-        thumb_bytes = load_thumbnail_from_disk(file.id, is_e2e=False)
-        if thumb_bytes:
-            return _send_cached_thumbnail(thumb_bytes)
+        if generate_thumbnail(file, wait=False):
+            thumb_bytes = load_thumbnail_from_disk(file.id, is_e2e=False)
+            if thumb_bytes:
+                return _send_cached_thumbnail(thumb_bytes)
 
     abort(404)
 

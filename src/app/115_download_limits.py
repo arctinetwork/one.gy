@@ -331,26 +331,25 @@ def finalize_reserved_download(file_id, completed):
 def increment_folder_download_counts(root_folder_id):
     """
     Increment download_count for a folder and all its non-trashed sub-folders.
-    Uses BFS to collect all folder IDs in the tree, then a single bulk UPDATE.
+    Uses BFS (one IN query per tree level) to collect all folder IDs in the
+    tree, then a single bulk UPDATE.
     File download_counts are NOT touched -- those are handled by individual file download routes.
     """
     try:
         # AUDIT FIX D3: visited set + size bound. Without them a parent_id cycle
         # turned this into an unbounded DB-query loop.
-        folder_ids = []
-        visited = set()
-        queue = [root_folder_id]
-        while queue:
-            parent_id = queue.pop(0)
-            if parent_id in visited:
-                continue
-            visited.add(parent_id)
-            folder_ids.append(parent_id)
-            if len(visited) > _MAX_FOLDER_TREE_NODES:
-                print(f'[WARNING] Folder download-count walk from {root_folder_id} exceeded {_MAX_FOLDER_TREE_NODES} folders; truncating')
-                break
-            sub_ids = [f.id for f in Folder.query.filter_by(parent_id=parent_id, is_trashed=False).with_entities(Folder.id).all()]
-            queue.extend(sub_ids)
+        folder_ids = [root_folder_id]
+        visited = {root_folder_id}
+        frontier = [root_folder_id]
+        while frontier and len(folder_ids) <= _MAX_FOLDER_TREE_NODES:
+            rows = db.session.query(Folder.id).filter(
+                Folder.parent_id.in_(frontier), Folder.is_trashed == False).all()
+            frontier = [fid for (fid,) in rows if fid not in visited]
+            visited.update(frontier)
+            folder_ids.extend(frontier)
+        if len(folder_ids) > _MAX_FOLDER_TREE_NODES:
+            print(f'[WARNING] Folder download-count walk from {root_folder_id} exceeded {_MAX_FOLDER_TREE_NODES} folders; truncating')
+            folder_ids = folder_ids[:_MAX_FOLDER_TREE_NODES + 1]
 
         Folder.query.filter(Folder.id.in_(folder_ids)).update(
             {Folder.download_count: db.func.coalesce(Folder.download_count, 0) + 1},

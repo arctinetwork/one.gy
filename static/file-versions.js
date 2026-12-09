@@ -77,11 +77,13 @@
     var url = '/file/' + encodeURIComponent(state.fileId) + '/versions/' + encodeURIComponent(v.version_id) + '/content'
     var name = 'v' + v.content_version + ' - ' + baseName()
     if (!v.encrypted_file_key) { window.location.href = url; return }
+    var fileKey = await window.OneGyCrypto.unwrapFileKeyWithMasterKey(v.encrypted_file_key, v.file_key_nonce, await masterKey())
     var r = await fetch(url)
     if (!r.ok) throw new Error('DOWNLOAD FAILED (HTTP ' + r.status + ')')
-    var plain = await window.OneGyCrypto.decryptFileForDownload(await r.arrayBuffer(), v.encrypted_file_key, v.file_key_nonce, await masterKey())
+    // Decrypted chunk by chunk as it downloads; the ciphertext is never held whole.
+    var plain = await window.OneGyCrypto.decryptResponse(r, fileKey)
     var a = document.createElement('a')
-    a.href = URL.createObjectURL(new Blob([plain]))
+    a.href = URL.createObjectURL(plain)
     a.download = name
     document.body.appendChild(a); a.click(); a.remove()
     setTimeout(function () { URL.revokeObjectURL(a.href) }, 30000)

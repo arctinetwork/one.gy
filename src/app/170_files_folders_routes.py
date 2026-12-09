@@ -764,6 +764,18 @@ def _bfs_folder_ids(start_id, children_map):
         stack.extend(children_map.get(fid, []))
     return ordered
 
+def _user_folders_in_trash_state(user_id, is_trashed, user_folders=None):
+    """The user's folders with this trash state, for the recursive trash,
+    restore and purge walks. user_folders: the user's Folder rows a caller that
+    walks several roots loaded ONCE (in the same transaction), instead of one
+    reload per root. Flushing first does what the reload's autoflush did, so the
+    in-memory rows reflect every earlier walk (trashed, restored or deleted)."""
+    if user_folders is None:
+        return Folder.query.filter_by(user_id=user_id, is_trashed=is_trashed).all()
+    db.session.flush()
+    return [fld for fld in user_folders
+            if fld.user_id == user_id and fld.is_trashed == is_trashed and not inspect(fld).was_deleted]
+
 def _folder_ancestor_ids(folder_id):
     """Return folder_id plus every ancestor id, walking parent_id upwards.
 
@@ -899,10 +911,11 @@ def _clear_e2e_link_keys_for_folder_tree(folder_id):
             cleared += 1
     return cleared
 
-def trash_folder_recursive(folder_id, trashed_at=None):
+def trash_folder_recursive(folder_id, trashed_at=None, user_folders=None):
     """Recursively trash a folder, all its subfolders, and their files.
     Files remain in their folders (folder_id preserved) so structure is retained in trash.
-    Uses bulk-load + BFS instead of per-subfolder recursive queries."""
+    Uses bulk-load + BFS instead of per-subfolder recursive queries.
+    user_folders: see _user_folders_in_trash_state."""
     if trashed_at is None:
         trashed_at = datetime.now(timezone.utc)
 
@@ -910,7 +923,7 @@ def trash_folder_recursive(folder_id, trashed_at=None):
     root_folder = db.session.get(Folder, folder_id)
     if not root_folder:
         return
-    all_folders = Folder.query.filter_by(user_id=root_folder.user_id, is_trashed=False).all()
+    all_folders = _user_folders_in_trash_state(root_folder.user_id, False, user_folders)
     children_map = {}
     for fld in all_folders:
         children_map.setdefault(fld.parent_id, []).append(fld.id)

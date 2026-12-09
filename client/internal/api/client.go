@@ -130,6 +130,9 @@ func New(server string, opt Options) (*Client, error) {
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: opt.InsecureTLS && DevTLS}
+	// Parallel transfers, the poller and IPC-driven calls share one host: keep
+	// their connections (the default 2 idle per host would redial each time).
+	tr.MaxIdleConnsPerHost = 20
 	switch opt.ProxyURL {
 	case "":
 		tr.Proxy = http.ProxyFromEnvironment

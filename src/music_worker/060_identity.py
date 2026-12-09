@@ -10,6 +10,12 @@ MIN_PREVIEW_FRAMES = 100
 # audio is resampled to 11,025 Hz and frames start every 1,365 samples
 # (4,096-sample windows, two thirds overlapped), about 123.8 ms.
 FP_FRAME_MS = 1365 / 11025 * 1000
+# Held songs' fingerprints by path, with the (size, mtime) they were read at:
+# resolve() compares every candidate against the same few library files, and a
+# full decode costs 1-3 s. About 7 KB each.
+HELD_FP_MAX = 1000
+_HELD_FP = {}
+_HELD_FP_LOCK = threading.Lock()
 
 
 def fingerprint(path):
@@ -20,6 +26,23 @@ def fingerprint(path):
     if result.returncode:
         raise AcquireError('decode_failed', result.stderr.decode('utf-8', 'replace')[-300:])
     return np.frombuffer(result.stdout, dtype='<u4')
+
+
+def held_fingerprint(path):
+    """fingerprint() of a library file, decoded again only when it changed."""
+    st = os.stat(path)
+    stamp = (st.st_size, st.st_mtime_ns)
+    with _HELD_FP_LOCK:
+        entry = _HELD_FP.pop(path, None)
+        if entry is not None and entry[0] == stamp:
+            _HELD_FP[path] = entry
+            return entry[1]
+    frames = fingerprint(path)
+    with _HELD_FP_LOCK:
+        _HELD_FP[path] = (stamp, frames)
+        while len(_HELD_FP) > HELD_FP_MAX:
+            del _HELD_FP[next(iter(_HELD_FP))]
+    return frames
 
 
 def best_match(short, long):
@@ -79,7 +102,7 @@ def resolve(card, preview_fp):
     for song_id, duration_ms, path in lib_songs_by_norm(card['norm_key']):
         if abs((duration_ms or 0) / 1000 - card['duration']) > 3 or not os.path.isfile(path):
             continue
-        if best_ber(preview_fp, fingerprint(path)) < FP_MATCH_BER:
+        if best_ber(preview_fp, held_fingerprint(path)) < FP_MATCH_BER:
             lib_add_aliases(song_id, isrc=card['isrc'], deezer_id=card['id'])
             return 'equivalent', song_id
     return 'new', None

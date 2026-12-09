@@ -1456,8 +1456,8 @@
       var masterKey = await OneGyCrypto.getMasterKeyFromSession()
       var r = await fetch('/f/' + f.id + '/encrypted')
       if (!r.ok) throw new Error('fetch')
-      var enc = await r.arrayBuffer()
-      var dec = await OneGyCrypto.decryptFileForDownload(enc, f.encrypted_file_key, f.file_key_nonce, masterKey)
+      var fileKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(f.encrypted_file_key, f.file_key_nonce, masterKey)
+      var dec = await OneGyCrypto.decryptResponse(r, fileKey)
       var url = URL.createObjectURL(new Blob([dec], { type: 'application/octet-stream' }))
       triggerDownload(url, nm); setTimeout(function () { URL.revokeObjectURL(url) }, 4000)
     } catch (e) { toast('DOWNLOAD FAILED', 'error') }
@@ -1679,9 +1679,11 @@
   var UPLOAD_MAX_LABEL = '2 GB'
   var UPLOAD_MAX_RETRIES = 3
   // Small files go up a few at a time; a large one holds its plaintext
-  // stream and whole ciphertext in memory, so those go one at a time after.
+  // stream and whole ciphertext in memory, so those upload one at a time
+  // after (the next one encrypting meanwhile, within UPLOAD_AHEAD_MAX).
   var UPLOAD_CONCURRENCY = 3
   var UPLOAD_PARALLEL_MAX = 64 * 1024 * 1024
+  var UPLOAD_AHEAD_MAX = 1024 * 1024 * 1024
   // dest: folder id to upload into (null = root); omitted = the open folder.
   async function uploadFiles (fileList, dest) {
     var files = Array.prototype.slice.call(fileList || [])
@@ -1705,17 +1707,39 @@
     var ok = 0, failed = 0, firstErr = ''
     upInFlight++
     updateUnloadGuard()
-    async function one (file, i) {
+    function addRow (file, i) {
       var rowId = 'up' + Date.now() + '_' + i
       var row = document.createElement('div'); row.className = 'fx-up-row'; row.id = rowId
       row.innerHTML = '<div class="fx-up-row-top"><span class="fx-name">' + esc(file.name) + '</span><span class="fx-up-pct">0%</span></div><div class="fx-up-bar"><div class="fx-up-bar-fill"></div></div>'
       list.insertBefore(row, list.firstChild)
-      try { await uploadOne(file, row, destFolderId); ok++ } catch (e) { failed++; failRow(row, e && e.message); if (!firstErr) firstErr = String((e && e.message) || 'UPLOAD FAILED').toUpperCase() }
+      return row
+    }
+    function rowFailed (row, e) { failed++; failRow(row, e && e.message); if (!firstErr) firstErr = String((e && e.message) || 'UPLOAD FAILED').toUpperCase() }
+    async function one (file, i) {
+      var row = addRow(file, i)
+      try { await uploadOne(file, row, destFolderId); ok++ } catch (e) { rowFailed(row, e) }
+    }
+    // A large file starts encrypting while the one before it uploads (one
+    // ahead). Both ciphertexts are then in memory, so only when they fit in
+    // UPLOAD_AHEAD_MAX together.
+    function encryptAhead (file, i) {
+      var row = addRow(file, i)
+      var ready = encryptForUpload(file, row, destFolderId)
+      ready.catch(function () {})
+      return { row: row, ready: ready }
     }
     try {
       await runPool(files.filter(function (f) { return f.size <= UPLOAD_PARALLEL_MAX }), UPLOAD_CONCURRENCY, one)
       var large = files.filter(function (f) { return f.size > UPLOAD_PARALLEL_MAX })
-      for (var i = 0; i < large.length; i++) await one(large[i], files.length + i)
+      var ahead = null
+      for (var i = 0; i < large.length; i++) {
+        var cur = ahead || encryptAhead(large[i], files.length + i)
+        ahead = null
+        var send
+        try { send = await cur.ready } catch (e) { rowFailed(cur.row, e); continue }
+        if (i + 1 < large.length && large[i].size + large[i + 1].size <= UPLOAD_AHEAD_MAX) ahead = encryptAhead(large[i + 1], files.length + i + 1)
+        try { await send(); ok++ } catch (e) { rowFailed(cur.row, e) }
+      }
     } finally {
       upInFlight = Math.max(0, upInFlight - 1)
       updateUnloadGuard()
@@ -1756,6 +1780,11 @@
   }
 
   async function uploadOne (file, row, destFolderId) {
+    await (await encryptForUpload(file, row, destFolderId))()
+  }
+
+  // Encrypts file for upload; resolves to the function that sends it.
+  async function encryptForUpload (file, row, destFolderId) {
     setSpin(true)
     // Never silently downgrade encryption: a file we cannot end-to-end encrypt
     // is rejected outright, never uploaded in the clear.
@@ -1801,13 +1830,15 @@
     }
     // Bounded retry with exponential backoff, mirroring static/script.js.
     // 4xx is a client error (quota, validation) and is never retried.
-    for (var attempt = 1; attempt <= UPLOAD_MAX_RETRIES; attempt++) {
-      try { await sendUpload(buildForm(), row); return } catch (err) {
-        var retryable = !!(err && (err.retryable || (err.status && err.status >= 500)))
-        if (!retryable || attempt === UPLOAD_MAX_RETRIES) throw err
-        row.querySelector('.fx-up-pct').textContent = 'RETRY ' + attempt
-        await new Promise(function (r) { setTimeout(r, Math.pow(2, attempt) * 1000) })
-        setPct(row, 0)
+    return async function send () {
+      for (var attempt = 1; attempt <= UPLOAD_MAX_RETRIES; attempt++) {
+        try { await sendUpload(buildForm(), row); return } catch (err) {
+          var retryable = !!(err && (err.retryable || (err.status && err.status >= 500)))
+          if (!retryable || attempt === UPLOAD_MAX_RETRIES) throw err
+          row.querySelector('.fx-up-pct').textContent = 'RETRY ' + attempt
+          await new Promise(function (r) { setTimeout(r, Math.pow(2, attempt) * 1000) })
+          setPct(row, 0)
+        }
       }
     }
   }
@@ -1843,7 +1874,8 @@
         tracks: sortItems(S.files, false).map(function (file) {
           return {
             id: String(file.id), name: displayName(file, false),
-            extension: extOf(file.name, file.extension), isE2E: file.is_e2e === true
+            extension: extOf(file.name, file.extension), isE2E: file.is_e2e === true,
+            encryptedFileKey: file.encrypted_file_key, fileKeyNonce: file.file_key_nonce
           }
         })
       })
@@ -2116,6 +2148,7 @@
   // errors.
   var LINK_KEY_CONCURRENCY = 6
   var LINK_KEY_BATCH = 200   // /f/batch-link-key's cap per request
+  var NAME_LINK_KEY_BATCH = 500   // /folder/batch-name-link-key's cap per request
   async function runPool (items, n, fn) {
     var next = 0
     async function worker () { while (next < items.length) { var i = next++; await fn(items[i], i) } }
@@ -2185,16 +2218,30 @@
       var masterKey = await OneGyCrypto.getMasterKeyFromSession()
       if (!masterKey) return { success: false, keyed: 0, total: folders.length, error: 'E2E KEYS NOT AVAILABLE' }
       var linkKey = (await OneGyCrypto.deriveLinkSecret(masterKey, 'folder', shareToken)).linkKey
-      var errs = []
+      var errs = [], items = []
       await runPool(folders, LINK_KEY_CONCURRENCY, async function (fo, i) {
         try {
           var nameKey = await OneGyCrypto.unwrapFolderNameKey(fo.encrypted_name_key, fo.name_key_nonce, masterKey)
           var wrapped = await OneGyCrypto.wrapFolderNameKeyForLink(nameKey, linkKey)
-          var r = await fetch('/folder/' + fo.id + '/name-link-key', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrf() }, body: JSON.stringify({ encrypted_name_key: wrapped.encryptedNameKey, nonce: wrapped.nonce }) })
-          if (r.ok) keyed++
-          else errs[i] = 'FOLDER ' + fo.id + ' NAME LINK KEY HTTP ' + r.status
+          items[i] = { folder_id: Number(fo.id), encrypted_name_key: wrapped.encryptedNameKey, nonce: wrapped.nonce }
         } catch (e) { errs[i] = 'FOLDER ' + fo.id + ' NAME LINK KEY FAILED' }
       })
+      // The wrapped keys go up NAME_LINK_KEY_BATCH per request.
+      var ready = []
+      items.forEach(function (it, i) { if (it) ready.push(i) })
+      for (var c = 0; c < ready.length; c += NAME_LINK_KEY_BATCH) {
+        var part = ready.slice(c, c + NAME_LINK_KEY_BATCH), failed = null, why = 'NAME LINK KEY FAILED'
+        try {
+          var r = await fetch('/folder/batch-name-link-key', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrf() }, body: JSON.stringify({ items: part.map(function (i) { return items[i] }) }) })
+          var rd = await r.json().catch(function () { return {} })
+          if (r.ok && rd.success) { failed = (rd.failed || []).map(String); why = 'NAME LINK KEY NOT STORED' }
+          else why = 'NAME LINK KEY HTTP ' + r.status
+        } catch (e) {}
+        part.forEach(function (i) {
+          if (failed && failed.indexOf(String(items[i].folder_id)) === -1) keyed++
+          else errs[i] = 'FOLDER ' + folders[i].id + ' ' + why
+        })
+      }
       firstError = errs.filter(Boolean)[0] || ''
     } catch (e) { if (!firstError) firstError = 'FOLDER NAME LINK KEY GENERATION FAILED' }
     return { success: keyed === folders.length, keyed: keyed, total: folders.length, error: firstError }

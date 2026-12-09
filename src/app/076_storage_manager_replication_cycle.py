@@ -187,6 +187,31 @@ class _StorageManagerReplicationCycle:
     _late_replication_lock = threading.Lock()
     _late_replication_rows = set()
 
+    # (workers, ThreadPoolExecutor) reused by every Phase B; see _replication_pool_for.
+    _replication_pool_lock = threading.Lock()
+    _replication_pool = None
+
+    def _replication_pool_for(self, workers):
+        """The persistent Phase B pool, replaced when the worker count changes.
+        A new pool per cycle meant new threads, so every cycle re-opened each
+        SSH node's per-thread connections."""
+        from concurrent.futures import ThreadPoolExecutor
+        with self._replication_pool_lock:
+            current = self._replication_pool
+            if current is not None and current[0] == workers:
+                return current[1]
+            if current is not None:
+                current[1].shutdown(wait=False)
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='replication')
+            self._replication_pool = (workers, pool)
+            return pool
+
+    def _discard_replication_pool(self, pool):
+        with self._replication_pool_lock:
+            if self._replication_pool is not None and self._replication_pool[1] is pool:
+                self._replication_pool = None
+        pool.shutdown(wait=False, cancel_futures=True)
+
     def _run_replication_cycle_locked(self):
         """Run one replication cycle — copy pending files/notes/thumbnails.
         Uses a thread pool for parallel replication to multiple nodes simultaneously.
@@ -282,13 +307,10 @@ class _StorageManagerReplicationCycle:
 
             # Execute replication — parallel if workers > 1, sequential otherwise
             if _use_threads:
+                # The pool persists, so its threads keep their SSH connections
+                # between cycles; the backend closes them once idle.
                 replicated, errors, _timed_out = self._replicate_in_pool(
                     _thread_args, _do_replicate, _update_replica_status, _cycle_start, _item_delay, _num_workers)
-
-                # Clean up thread-local SSH connections after the cycle
-                for _nid, backend in cycle_backends.items():
-                    if isinstance(backend, _SSHBackend):
-                        backend.close_all_threads()
             else:
                 replicated, errors, _timed_out = self._replicate_sequentially(
                     _thread_args, _do_replicate, _update_replica_status, _cycle_start, _item_delay)
@@ -1259,7 +1281,7 @@ class _StorageManagerReplicationCycle:
     def _replicate_in_pool(self, _thread_args, _do_replicate, _update_replica_status, _cycle_start, _item_delay, _num_workers):
         """Phase B on a thread pool, bounded by the cycle deadline. Returns (replicated, errors, timed_out)."""
         import time as _time
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from concurrent.futures import as_completed
         _replica_models = self._REPLICA_MODELS
         replicated = 0
         errors = 0
@@ -1274,8 +1296,10 @@ class _StorageManagerReplicationCycle:
         # the pool down WITHOUT waiting (cancel_futures) in a finally, so a
         # stuck remote can never block the replication loop (and, behind
         # it, deferred deletes / health checks / admin actions) past the
-        # cycle deadline.
-        pool = ThreadPoolExecutor(max_workers=_num_workers)
+        # cycle deadline. A pool that may still run such a transfer is
+        # discarded the same way; a cleanly finished one is kept.
+        pool = self._replication_pool_for(_num_workers)
+        _pool_drained = False
         future_map = {}
         _handled = set()
         reset_to_pending = []
@@ -1423,11 +1447,13 @@ class _StorageManagerReplicationCycle:
                     f.add_done_callback(
                         lambda fut, cat=targ[1], rid=targ[0]: self._apply_late_replication_result(fut, cat, rid))
                 print(f'[REPLICATION] Cycle timed out ({self._CYCLE_TIMEOUT}s) with in-flight workers requeued')
+            _pool_drained = not _timed_out and len(_handled) == len(future_map)
         finally:
             # AUDIT FIX P0-3: never wait on stuck transfers. Cancel queued
             # futures and let any already-running ones drain in the
             # background instead of blocking the scheduler.
-            pool.shutdown(wait=False, cancel_futures=True)
+            if not _pool_drained:
+                self._discard_replication_pool(pool)
         return replicated, errors, _timed_out
 
     def _apply_late_replication_result(self, future, category, replica_id):

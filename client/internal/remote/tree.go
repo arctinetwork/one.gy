@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/tifuck/one.gy/client/e2ee"
@@ -44,13 +45,22 @@ type Tree struct {
 	db   *state.DB
 	acct Keys
 	keys *lru
+	// wrapsDue: a change applied since the last Backfill may need key tree
+	// wraps (WrapsDue), so a poll that brought none skips the Backfill.
+	wrapsDue atomic.Bool
 
 	syncMu sync.Mutex
 }
 
 func New(db *state.DB, acct Keys) *Tree {
-	return &Tree{db: db, acct: acct, keys: newLRU(4096)}
+	// Sized for every node of a large drive: a pass decrypts all names under
+	// its root, and a smaller cache would unwrap each key again every pass.
+	return &Tree{db: db, acct: acct, keys: newLRU(1 << 16)}
 }
+
+// WrapsDue reports whether changes applied since the last Backfill may need
+// key tree wraps.
+func (t *Tree) WrapsDue() bool { return t.wrapsDue.Load() }
 
 // ResetKeys drops cached unwrapped keys (sign-out, revoke).
 func (t *Tree) ResetKeys() { t.keys.clear() }
@@ -123,6 +133,8 @@ func (t *Tree) snapshot(ctx context.Context, c *api.Client) error {
 	if err := t.db.SwapSnapshot(ctx, asOf); err != nil {
 		return err
 	}
+	t.keys.clear() // folder keys are cached by id: the nodes were all replaced
+	t.wrapsDue.Store(true)
 	slog.Info("remote snapshot complete", "as_of_seq", asOf)
 	_, err := t.catchUp(ctx, c, asOf)
 	return err
@@ -143,11 +155,14 @@ func (t *Tree) catchUp(ctx context.Context, c *api.Client, cursor int64) (bool, 
 			return changed, fmt.Errorf("change feed did not advance (cursor %d, next %d)", cursor, ch.NextCursor)
 		}
 		next := ch.NextCursor
+		due := false
 		err = t.db.Tx(ctx, func(tx *sql.Tx) error {
 			for i := range ch.Changes {
-				if err := state.UpsertNode(tx, "remote_node", toState(&ch.Changes[i])); err != nil {
+				n := toState(&ch.Changes[i])
+				if err := state.UpsertNode(tx, "remote_node", n); err != nil {
 					return err
 				}
+				due = due || needsWraps(n)
 			}
 			for i := range ch.Tombstones {
 				if err := state.DeleteNode(tx, ch.Tombstones[i].Type, ch.Tombstones[i].IDString()); err != nil {
@@ -158,6 +173,15 @@ func (t *Tree) catchUp(ctx context.Context, c *api.Client, cursor int64) (bool, 
 		})
 		if err != nil {
 			return changed, err
+		}
+		for i := range ch.Changes {
+			t.forgetFolderKey(ch.Changes[i].Type, ch.Changes[i].IDString())
+		}
+		for i := range ch.Tombstones {
+			t.forgetFolderKey(ch.Tombstones[i].Type, ch.Tombstones[i].IDString())
+		}
+		if due {
+			t.wrapsDue.Store(true)
 		}
 		changed = changed || len(ch.Changes)+len(ch.Tombstones) > 0
 		cursor = next
@@ -483,5 +507,28 @@ func (t *Tree) Store(ctx context.Context, n *api.Node) (*state.RemoteNode, error
 	if err := t.db.Tx(ctx, func(tx *sql.Tx) error { return state.UpsertNode(tx, "remote_node", s) }); err != nil {
 		return nil, err
 	}
+	t.forgetFolderKey(s.Kind, s.ID)
 	return s, nil
+}
+
+// storeAll is Store for a batch of nodes, in one transaction.
+func (t *Tree) storeAll(ctx context.Context, lists ...[]api.Node) error {
+	err := t.db.Tx(ctx, func(tx *sql.Tx) error {
+		for _, l := range lists {
+			for i := range l {
+				if err := state.UpsertNode(tx, "remote_node", toState(&l[i])); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		for _, l := range lists {
+			for i := range l {
+				t.forgetFolderKey(l[i].Type, l[i].IDString())
+			}
+		}
+	}
+	return err
 }

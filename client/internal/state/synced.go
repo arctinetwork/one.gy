@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 )
 
 // SyncedRow is the last agreed state of one item (plan 7.1 "synced"): the
@@ -77,6 +78,38 @@ func (s *DB) SyncedByPath(ctx context.Context, syncID, relPath string) (*SyncedR
 		return nil, err
 	}
 	return &r, nil
+}
+
+// SyncedByPaths returns the base rows at paths, keyed by path (no entry = none).
+func (s *DB) SyncedByPaths(ctx context.Context, syncID string, paths []string) (map[string]*SyncedRow, error) {
+	out := map[string]*SyncedRow{}
+	for len(paths) > 0 {
+		n := min(len(paths), 500)
+		args := []any{syncID}
+		for _, p := range paths[:n] {
+			args = append(args, p)
+		}
+		paths = paths[n:]
+		rows, err := s.QueryContext(ctx, `SELECT `+syncedCols+` FROM synced WHERE sync_id = ? AND rel_path IN (?`+strings.Repeat(", ?", n-1)+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var r SyncedRow
+			if err := rows.Scan(&r.SyncID, &r.RelPath, &r.Kind, &r.RemoteID, &r.LocalFID, &r.Size, &r.MtimeNs, &r.PlainSHA256,
+				&r.RemoteContentVersion, &r.RemoteChangeSeq, &r.Mode, &r.RemoteName, &r.E2EE); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[r.RelPath] = &r
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // PutSynced inserts or replaces a base row.

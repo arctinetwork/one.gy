@@ -260,7 +260,6 @@
     await Promise.all([
       decryptFileNames(files, epoch),
       decryptFolderNames(folders, epoch),
-      decryptFolderNames(tree, epoch),
       decryptFolderNames(crumbs, epoch)
     ])
     if (!hasRequestAuthority(epoch)) return
@@ -269,7 +268,6 @@
     S.rootId = d.root_folder_id
     S.files = files
     S.folders = folders
-    S.tree = tree
     S.crumbs = crumbs
     S.totalFiles = d.total_file_count || 0
     S.sel = Object.create(null)
@@ -289,6 +287,13 @@
       history.pushState({ bw: true, folderId: S.folderId },
         '', window.location.pathname + q + window.location.hash)
     }
+
+    // The tree holds every folder of the share, so its names are decrypted
+    // after the listing is on screen; the previous tree stays until then.
+    await decryptFolderNames(tree, epoch)
+    if (!hasRequestAuthority(epoch)) return
+    S.tree = tree
+    renderTree()
   }
 
   // ═══ RENDER ══════════════════════════════════════════════════════════════
@@ -784,7 +789,7 @@
         prog.set(pct * 0.6, 'Downloading ' + fmtBytes(l) + ' / ' + fmtBytes(t))
       })
       prog.set(60, 'Decrypting…')
-      var plain = await OneGyCrypto.decryptFileData(buf, key, function (p) { prog.set(60 + p * 0.4, 'Decrypting ' + p + '%') })
+      var plain = await OneGyCrypto.decryptFileData(buf, key, function (p) { prog.set(60 + p * 0.4, 'Decrypting ' + p + '%') }, { transfer: true })
       saveBlob(plain, f.name)
       prog.done()
     } catch (e) {
@@ -969,13 +974,14 @@
       if (!key) return null
       f._zipKey = key
       var buf = await xhrArrayBuffer('/f/' + encodeURIComponent(f.id) + '/encrypted')
-      return new Uint8Array(await OneGyCrypto.decryptFileData(buf, key))
+      return new Uint8Array(await OneGyCrypto.decryptFileData(buf, key, null, { transfer: true }))
     }
     return new Uint8Array(await xhrArrayBuffer(f.download_url || ('/f/' + TOKEN + '/file/' + f.id)))
   }
   // Members are fetched and decrypted ZIP_POOL at a time but added in list
   // order, so names and skips come out as they did one by one.
   var ZIP_POOL = 3
+  var LIST_POOL = 4
   async function clientZip (files, zipName, ticket, subfolderId, folderNames) {
     if (!files.length) { toast('NO DOWNLOADABLE FILES', 'error'); return }
     prog.open(zipName || 'download.zip')
@@ -1073,18 +1079,27 @@
     })
     var selectedFiles = S.files.filter(function (f) { return fileIds.indexOf(String(f.id)) >= 0 })
     var hasE2e = selectedFiles.some(function (f) { return f.is_e2e })
-    var listings = []
+    // Folders are listed LIST_POOL at a time; listings keep selection order.
+    var listings = new Array(folderIds.length)
     var listFailed = false
-    for (var i = 0; i < folderIds.length; i++) {
-      try {
-        var lr = await fetch('/f/' + encodeURIComponent(TOKEN) + '/folder/' + encodeURIComponent(folderIds[i]) + '/files', { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
-        if (!lr.ok) { listFailed = true; continue }
-        var ld = await lr.json()
-        ld._folderId = parseInt(folderIds[i], 10)
-        listings.push(ld)
-        if ((ld.files || []).some(function (f) { return f.is_e2e })) hasE2e = true
-      } catch (e) { listFailed = true }
+    var nextFolder = 0
+    async function listNext () {
+      while (nextFolder < folderIds.length) {
+        var i = nextFolder++
+        try {
+          var lr = await fetch('/f/' + encodeURIComponent(TOKEN) + '/folder/' + encodeURIComponent(folderIds[i]) + '/files', { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+          if (!lr.ok) { listFailed = true; continue }
+          var ld = await lr.json()
+          ld._folderId = parseInt(folderIds[i], 10)
+          listings[i] = ld
+          if ((ld.files || []).some(function (f) { return f.is_e2e })) hasE2e = true
+        } catch (e) { listFailed = true }
+      }
     }
+    var lists = []
+    for (var p = 0; p < LIST_POOL; p++) lists.push(listNext())
+    await Promise.all(lists)
+    listings = listings.filter(Boolean)
     if (!hasE2e) { postServerZip(fileIds, folderIds); return }
     // The client-side ZIP only contains what was listed: a folder that could not
     // be listed would be missing from an archive reported as complete.

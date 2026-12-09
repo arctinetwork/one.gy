@@ -154,7 +154,7 @@ def _folder_restore_file_ids_and_size(folder, counted_ids=None):
         total_size += _quota_bytes_for_file(file)
     return file_ids, total_size
 
-def permanently_delete_folder_recursive(folder_id, _paths_to_delete=None, retention_cutoff=None):
+def permanently_delete_folder_recursive(folder_id, _paths_to_delete=None, retention_cutoff=None, user_folders=None):
     """Delete a folder, its subfolders, and all files from DB. Collects disk
     paths into the provided list instead of deleting immediately -- callers
     must commit the DB changes first, then call _safe_remove_paths().
@@ -186,7 +186,8 @@ def permanently_delete_folder_recursive(folder_id, _paths_to_delete=None, retent
     # AUDIT FIX D4: the query used to load ALL of the user's folders, so any
     # LIVE folder whose parent_id pointed into the trashed subtree was hard
     # deleted along with it -- including by the unattended auto-purge.
-    all_folders = Folder.query.filter_by(user_id=root_folder.user_id, is_trashed=True).all()
+    # user_folders: see _user_folders_in_trash_state.
+    all_folders = _user_folders_in_trash_state(root_folder.user_id, True, user_folders)
     children_map = {}
     folder_map = {}
     for fld in all_folders:
@@ -290,15 +291,16 @@ def permanently_delete_folder_recursive(folder_id, _paths_to_delete=None, retent
 
     return _paths_to_delete
 
-def restore_folder_recursive(folder_id):
+def restore_folder_recursive(folder_id, user_folders=None):
     """Recursively restore a folder, its subfolders, and their files from trash.
-    Uses bulk-load + BFS instead of per-subfolder recursive queries."""
+    Uses bulk-load + BFS instead of per-subfolder recursive queries.
+    user_folders: see _user_folders_in_trash_state."""
     root_folder = db.session.get(Folder, folder_id)
     if not root_folder:
         return
 
     # Bulk-load all trashed folders for this user and BFS to find descendants
-    all_trashed = Folder.query.filter_by(user_id=root_folder.user_id, is_trashed=True).all()
+    all_trashed = _user_folders_in_trash_state(root_folder.user_id, True, user_folders)
     children_map = {}
     folder_map = {}
     for fld in all_trashed:
@@ -507,9 +509,10 @@ def restore_all_files():
 
         # AUDIT FIX D10: restore ancestors before descendants so a child never
         # re-parents itself to the root just because its parent is still trashed.
+        user_trashed_folders = Folder.query.filter_by(user_id=user.id, is_trashed=True).all()
         for folder in _order_folders_ancestors_first(trashed_folders):
             _restore_folder_to_original_parent(folder, user)
-            restore_folder_recursive(folder.id)
+            restore_folder_recursive(folder.id, user_folders=user_trashed_folders)
             touch_folder(folder.parent_id)
             restored_folders += 1
 
@@ -594,9 +597,10 @@ def empty_trash():
             parent_id=None
         ).all()
 
+        user_trashed_folders = Folder.query.filter_by(user_id=user.id, is_trashed=True).all() if trashed_folders else []
         deleted_folders = 0
         for folder in trashed_folders:
-            permanently_delete_folder_recursive(folder.id, paths_to_delete)
+            permanently_delete_folder_recursive(folder.id, paths_to_delete, user_folders=user_trashed_folders)
             deleted_folders += 1
 
         # Also clean up any orphaned trashed subfolders.
@@ -611,7 +615,7 @@ def empty_trash():
         remaining_trashed = Folder.query.filter_by(user_id=user.id, is_trashed=True).all()
         stranded_folder_ids = [fld.id for fld in remaining_trashed]
         for folder in remaining_trashed:
-            permanently_delete_folder_recursive(folder.id, paths_to_delete)
+            permanently_delete_folder_recursive(folder.id, paths_to_delete, user_folders=remaining_trashed)
         if stranded_folder_ids:
             for ref_file in File.query.filter(
                 db.or_(
@@ -804,11 +808,12 @@ def bulk_restore():
         # AUDIT FIX D10: ancestors BEFORE descendants -- never the raw
         # client-supplied order, which could restore a child while its parent was
         # still trashed and permanently lose the parent association.
+        user_trashed_folders = Folder.query.filter_by(user_id=user.id, is_trashed=True).all() if folders_map else []
         for folder in _order_folders_ancestors_first(
             [folders_map[fid] for fid in folder_ids_int if fid in folders_map]
         ):
             _restore_folder_to_original_parent(folder, user)
-            restore_folder_recursive(folder.id)
+            restore_folder_recursive(folder.id, user_folders=user_trashed_folders)
             touch_folder(folder.parent_id)
             restored += 1
 
@@ -879,8 +884,9 @@ def bulk_permanent_delete():
                 Folder.user_id == user.id,
                 Folder.is_trashed == True,
             ).all()
+            user_trashed_folders = Folder.query.filter_by(user_id=user.id, is_trashed=True).all()
             for folder in folders_to_purge:
-                permanently_delete_folder_recursive(folder.id, paths_to_delete)
+                permanently_delete_folder_recursive(folder.id, paths_to_delete, user_folders=user_trashed_folders)
                 deleted += 1
 
         if file_ids:

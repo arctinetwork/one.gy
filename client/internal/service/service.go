@@ -116,7 +116,9 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	s.mgr = syncer.NewManager(s.senv)
 	s.poller.OnApplied = func() {
 		s.mgr.Wake("")
-		go s.maintainKeys(s.root())
+		if s.tree.WrapsDue() {
+			go s.maintainKeys(s.root())
+		}
 	}
 	s.applySettings(s.cfg, Settings{RequirePasswordOnStart: s.cfg.RequirePasswordOnStart})
 	s.rpc.OnSubscribe = func() (string, any) { return "status", s.status(context.Background()) }
@@ -239,23 +241,32 @@ func (s *Service) pushScope(ctx context.Context) {
 
 // maintainKeys, while the master key is in memory (app unlocked): completes
 // the key tree for the sync roots, refreshes the folder keys a locked app
-// keeps, and tops up the key pool. Skipped while another run is going.
+// keeps, and tops up the key pool. Skipped while another run is going; that
+// run goes again when changes needing wraps arrived meanwhile.
 func (s *Service) maintainKeys(ctx context.Context) {
-	if !s.keysMu.TryLock() {
-		return
+	for s.keysMu.TryLock() {
+		done := s.maintainKeysOnce(ctx)
+		s.keysMu.Unlock()
+		if !done || !s.tree.WrapsDue() || ctx.Err() != nil {
+			return
+		}
 	}
-	defer s.keysMu.Unlock()
+}
+
+// maintainKeysOnce reports whether the backfill ran and succeeded.
+func (s *Service) maintainKeysOnce(ctx context.Context) bool {
 	if _, err := s.acct.MasterKey(); err != nil || !s.acct.AppUnlocked() {
-		return
+		return false
 	}
 	roots, err := s.syncRoots(ctx)
 	if err != nil {
-		return
+		return false
 	}
 	if err := s.tree.EnsureSynced(ctx); err != nil {
-		return
+		return false
 	}
-	if n, err := s.tree.Backfill(ctx, roots); err != nil {
+	n, err := s.tree.Backfill(ctx, roots)
+	if err != nil {
 		slog.Warn("key tree backfill incomplete", "err", err)
 	} else if n > 0 {
 		slog.Info("key tree backfilled", "wraps", n)
@@ -264,6 +275,7 @@ func (s *Service) maintainKeys(ctx context.Context) {
 	if err := s.acct.FillPool(ctx); err != nil {
 		slog.Warn("key pool not filled", "err", err)
 	}
+	return err == nil
 }
 
 // lockKeys stores the sync roots' folder keys for the locked app (no network).
@@ -302,15 +314,15 @@ func (s *Service) root() context.Context {
 }
 
 // capabilities caches GET /sync/capabilities per sign-in. Versioning also
-// needs the account's own "keep previous versions" (GET /me, refreshed by
-// account.Status at most once a minute): only then is a replace undoable.
+// needs the account's own "keep previous versions" (GET /me, cached and
+// refreshed at most once a minute): only then is a replace undoable.
 func (s *Service) capabilities(ctx context.Context) (*api.Capabilities, error) {
 	c, err := s.serverCaps(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := *c
-	out.Versioning = c.Versioning && s.acct.Status(ctx).Versioning
+	out.Versioning = c.Versioning && s.acct.Versioning(ctx)
 	return &out, nil
 }
 
@@ -358,7 +370,7 @@ func (s *Service) device() (string, string) {
 }
 
 func (s *Service) syncChanged(id string) {
-	if r, err := s.db.GetSync(context.Background(), id); err == nil && r != nil {
+	if r, err := s.db.Read().GetSync(context.Background(), id); err == nil && r != nil {
 		s.rpc.Broadcast("sync", s.toSync(context.Background(), r))
 		s.filesChanged(id)
 	}
@@ -411,13 +423,13 @@ func (s *Service) overall(ctx context.Context) string {
 	if !s.poller.Online() {
 		return "offline"
 	}
-	syncs, err := s.db.ListSyncs(ctx)
+	syncs, err := s.db.Read().ListSyncs(ctx)
 	if err != nil {
 		return "up_to_date"
 	}
 	paused := len(syncs) > 0
 	for _, r := range syncs {
-		if n, _ := s.db.OpenIssueCount(ctx, r.ID); n > 0 {
+		if n, _ := s.db.Read().OpenIssueCount(ctx, r.ID); n > 0 {
 			return "issues"
 		}
 		paused = paused && r.Paused

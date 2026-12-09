@@ -49,6 +49,18 @@ class _StorageManagerReads:
             return backend.exists_verified(category, disk_id)
         return backend.exists(category, disk_id)
 
+    def _remote_stat(self, backend, category, disk_id, want_checksum=False):
+        """Existence + size (+ the S3 checksum when want_checksum) from ONE
+        metadata request, as {'exists', 'size', 'checksum'}; raises when the node
+        cannot answer. An SSH probe runs on the calling thread's own connection,
+        so a read never queues behind the shared connection's lock."""
+        if isinstance(backend, _S3Backend):
+            return backend.stat(category, disk_id, want_checksum=want_checksum)
+        if isinstance(backend, _SSHBackend):
+            return backend.stat(category, disk_id, use_thread_conn=True)
+        exists = self._remote_exists_verified(backend, category, disk_id)
+        return {'exists': exists, 'size': backend.size(category, disk_id) if exists else None, 'checksum': None}
+
     def _remote_checksum_hex(self, backend, category, disk_id):
         if not hasattr(backend, 'checksum'):
             return None
@@ -62,7 +74,8 @@ class _StorageManagerReads:
                                        expected_size, expected_checksum, context,
                                        update_replica=False):
         try:
-            if not self._remote_exists_verified(backend, category, disk_id):
+            remote_info = self._remote_stat(backend, category, disk_id, want_checksum=bool(expected_checksum))
+            if not remote_info['exists']:
                 self._mark_replica_verification_error(
                     replica,
                     f'VERIFICATION FAILED DURING {context}: {category}/{disk_id} MISSING ON NODE {replica.node_id}'
@@ -74,12 +87,8 @@ class _StorageManagerReads:
 
         remote_size = None
         if expected_size is not None:
-            try:
-                remote_size = backend.size(category, disk_id)
-            except Exception as e:
-                print(f'[STORAGE] Skipping {context} for {category}/{disk_id}: remote size check failed on node {replica.node_id}: {e}')
-                return False
-            # size() returns None on any backend error: unknown, not a mismatch.
+            remote_size = remote_info['size']
+            # An unknown size is not a mismatch.
             if remote_size is None:
                 print(f'[STORAGE] Skipping {context} for {category}/{disk_id}: remote size unavailable on node {replica.node_id}')
                 return False
@@ -93,7 +102,10 @@ class _StorageManagerReads:
         if not expected_checksum:
             print(f'[STORAGE] Skipping {context} for {category}/{disk_id}: expected checksum unavailable')
             return False
-        remote_checksum = self._remote_checksum_hex(backend, category, disk_id)
+        if isinstance(backend, _S3Backend):
+            remote_checksum = remote_info['checksum']  # same HEAD as the size
+        else:
+            remote_checksum = self._remote_checksum_hex(backend, category, disk_id)
         if not remote_checksum:
             print(f'[STORAGE] Skipping {context} for {category}/{disk_id}: remote checksum unavailable on node {replica.node_id}')
             return False
@@ -192,7 +204,7 @@ class _StorageManagerReads:
             pass
 
     def _stage_remote_into_cache(self, backend, category, disk_id, cache_path,
-                                 expected_size, expected_checksum, label):
+                                 expected_size, expected_checksum, label, known_size=None):
         """AUDIT FIX F6: fetch a remote object into a UNIQUE temp file, validate it,
         then atomically publish it to the shared .cache_<id> path. Returns True on
         success (cache_path holds a verified copy) or False on validation failure.
@@ -202,7 +214,11 @@ class _StorageManagerReads:
         '.s3_tmp' (also fixed), so two concurrent cold reads of the same object
         could clobber each other's staging file and corrupt the cache. The unique
         '.remote_*' temp (recognized as an internal artifact) makes each reader's
-        staging private; os.replace publishes atomically."""
+        staging private; os.replace publishes atomically.
+
+        known_size is the remote size the caller's stat() just read, so the
+        backend skips its own probe; SSH downloads use the calling thread's own
+        connection instead of queueing behind the shared one."""
         import tempfile as _tempfile
         cache_dir = os.path.dirname(cache_path) or '.'
         # AUDIT FIX (S3): single-flight across workers -- concurrent cold reads of one
@@ -223,7 +239,12 @@ class _StorageManagerReads:
             tmp_fd, tmp_path = _tempfile.mkstemp(prefix='.remote_', dir=cache_dir)
             os.close(tmp_fd)
             try:
-                backend.get(category, disk_id, tmp_path)
+                if isinstance(backend, _SSHBackend):
+                    backend.get(category, disk_id, tmp_path, use_thread_conn=True, known_size=known_size)
+                elif isinstance(backend, _S3Backend):
+                    backend.get(category, disk_id, tmp_path, known_size=known_size)
+                else:
+                    backend.get(category, disk_id, tmp_path)
                 if not self._cache_payload_valid(tmp_path, expected_size, expected_checksum, label):
                     self._discard_cache_payload(tmp_path)
                     return False
@@ -471,10 +492,10 @@ class _StorageManagerReads:
             print(f'[STORAGE] Could not look for a corroborating replica for {file_id}: {e}')
         return False
 
-    def _verify_local_file_integrity(self, file_obj, local_path, context):
+    def _verify_local_file_integrity(self, file_obj, local_path, context, verify_hash=True):
         """Verify the local file matches the DB checksum. Returns True if OK.
         If checksum mismatch, logs and returns False so caller can fall back to
-        remote.
+        remote. verify_hash=False checks the size only (see get_file_path).
 
         AUDIT FIX (upload/download integrity): when File.payload_checksum was
         empty this used to write whatever the local bytes hashed to and COMMIT
@@ -508,6 +529,11 @@ class _StorageManagerReads:
             self._forget_local_integrity(local_path)
             print(f'[STORAGE] Local file size mismatch for {file_obj.id}: expected {expected_size}, got {local_size} ({context})')
             return False
+        if not verify_hash:
+            with self._local_integrity_cache_lock:
+                suspect = local_path in self._local_integrity_suspect
+            if not suspect:
+                return True
         cache_entry = (self._local_integrity_signature(local_stat), file_obj.payload_checksum)
         if file_obj.payload_checksum:
             with self._local_integrity_cache_lock:
@@ -555,6 +581,7 @@ class _StorageManagerReads:
                 while len(cache) >= self.LOCAL_INTEGRITY_CACHE_MAX_ENTRIES:
                     cache.pop(next(iter(cache)))
                 cache[local_path] = cache_entry
+                self._local_integrity_suspect.pop(local_path, None)
         return True
 
     @staticmethod
@@ -564,12 +591,21 @@ class _StorageManagerReads:
     def _forget_local_integrity(self, local_path):
         with self._local_integrity_cache_lock:
             self._local_integrity_cache.pop(local_path, None)
+            suspect = self._local_integrity_suspect
+            suspect.pop(local_path, None)
+            while len(suspect) >= self.LOCAL_INTEGRITY_CACHE_MAX_ENTRIES:
+                suspect.pop(next(iter(suspect)))
+            suspect[local_path] = None
 
-    def get_file_path(self, filename):
+    def get_file_path(self, filename, verify_hash=True):
         """Get local path for a file. Stages from remote if needed.
         Returns None if the file cannot be found on any backend. Raises OSError
         when the local payload is present but unreadable and no other node
-        served it: that is 'unavailable' (500), not 'not found' (404)."""
+        served it: that is 'unavailable' (500), not 'not found' (404).
+
+        verify_hash=False: a local copy is checked by size only, skipping the
+        full SHA-256; the caller promises to verify the hash while streaming.
+        A remote copy is still hashed before it is staged."""
         _validate_storage_file_id(filename)
         try:
             self._ensure_local_backend_ready()
@@ -588,7 +624,8 @@ class _StorageManagerReads:
                 file_id = filename.replace('.enc', '') if filename.endswith('.enc') else filename
                 file_obj = db.session.get(File, file_id)
                 if file_obj:
-                    if not self._verify_local_file_integrity(file_obj, local_path, 'GET_FILE_PATH'):
+                    if not self._verify_local_file_integrity(file_obj, local_path, 'GET_FILE_PATH',
+                                                             verify_hash=verify_hash):
                         # Local copy is corrupt; fall through to remote sources
                         _local_corrupt = True
                     else:
@@ -668,13 +705,14 @@ class _StorageManagerReads:
                 continue
             _replica_unverified = not replica.checksum
             try:
-                if not self._remote_exists_verified(backend, 'files', filename):
+                remote_info = self._remote_stat(backend, 'files', filename)
+                if not remote_info['exists']:
                     self._mark_replica_verification_error(
                         replica,
                         f'VERIFICATION FAILED DURING REMOTE READ: files/{filename} MISSING ON NODE {replica.node_id}'
                     )
                     continue
-                remote_size = backend.size('files', filename)
+                remote_size = remote_info['size']
                 if expected_size is not None and remote_size is None:
                     print(f'[STORAGE] Skipping remote read of files/{filename} from node {replica.node_id}: remote size unavailable')
                     continue
@@ -692,7 +730,8 @@ class _StorageManagerReads:
                 # AUDIT FIX: hence no remote sha256sum first -- it ran under the
                 # shared SSH connection lock for up to 2x300s per read.
                 if self._stage_remote_into_cache(backend, 'files', filename, cache_path,
-                                                 expected_size, expected_checksum, f'files/{filename}'):
+                                                 expected_size, expected_checksum, f'files/{filename}',
+                                                 known_size=remote_size):
                     if _replica_unverified:
                         print(f'[STORAGE] [WARNING] Served files/{filename} via failover from '
                               f'{self._node_name(replica.node_id)} whose replica row carried NO recorded '
@@ -719,7 +758,8 @@ class _StorageManagerReads:
                     local_path = local_backend.get_path('files', filename)
                     # A copy that appeared after the top-of-function check has
                     # not been verified yet; hold it to the same bar.
-                    if file_obj is None or self._verify_local_file_integrity(file_obj, local_path, 'GET_FILE_PATH'):
+                    if file_obj is None or self._verify_local_file_integrity(file_obj, local_path, 'GET_FILE_PATH',
+                                                                             verify_hash=verify_hash):
                         return local_path
             except OSError as e:
                 _local_io_error = e

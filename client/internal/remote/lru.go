@@ -47,6 +47,15 @@ func (c *lru) put(k string, v []byte) {
 	}
 }
 
+func (c *lru) del(k string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.items[k]; ok {
+		c.order.Remove(e)
+		delete(c.items, k)
+	}
+}
+
 func (c *lru) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

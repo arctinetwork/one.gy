@@ -156,6 +156,8 @@ type Runner struct {
 	future     map[string]time.Time // uploads whose mtime is in the future: when that version was first seen
 	pending    map[string]bool      // paths the current plan touches, and their parent folders ("" = the root)
 	failHold   time.Time            // after an internal error: no pass before (syncNow and retry skip it)
+
+	remote *remoteCache // the last fully decrypted remote input (pass goroutine only)
 }
 
 type environment struct{ battery, metered bool }
@@ -652,11 +654,19 @@ func (r *Runner) execute(ctx context.Context, x *exec.Executor, ops []reconcile.
 	}
 	breakSwap(structural, root, caseSensitive)
 	// These run one after the other with no transfer to watch: say how far they are.
-	for i, o := range structural {
+	for i := 0; i < len(structural); {
+		if j := createRun(structural, i); j > i+1 {
+			if err := r.createDirs(ctx, x, structural[i:j], i, len(structural)); err != nil {
+				return err
+			}
+			i = j
+			continue
+		}
 		r.setBusy(fmt.Sprintf("Creating and moving folders and files (%d of %d)", i+1, len(structural)))
-		if err := r.one(ctx, x, o); err != nil {
+		if err := r.one(ctx, x, structural[i]); err != nil {
 			return err
 		}
+		i++
 	}
 	r.setDetail("")
 	if err := r.parallel(ctx, x, content); err != nil {
@@ -749,6 +759,50 @@ func breakSwap(ops []reconcile.Op, root string, caseSensitive bool) {
 			}
 		}
 	}
+}
+
+// createRun returns the end of the stretch of one.gy folder creations that
+// starts at ops[i].
+func createRun(ops []reconcile.Op, i int) int {
+	j := i
+	for j < len(ops) && ops[j].Kind == reconcile.CreateRemoteDir {
+		j++
+	}
+	return j
+}
+
+// createDirs runs a stretch of one.gy folder creations a level at a time,
+// each level on the workers: a folder waits only for its parent (planned
+// earlier in the stretch), not for every folder before it. done counts the
+// structural ops before the stretch, of total.
+func (r *Runner) createDirs(ctx context.Context, x *exec.Executor, ops []reconcile.Op, done, total int) error {
+	waiting := map[string]bool{}
+	for _, o := range ops {
+		waiting[o.Path] = true
+	}
+	for len(ops) > 0 {
+		var level, rest []reconcile.Op
+		for _, o := range ops {
+			if waiting[o.ParentPath] {
+				rest = append(rest, o)
+			} else {
+				level = append(level, o)
+			}
+		}
+		if len(level) == 0 { // not expected (parents come first): keep the plan's order
+			level, rest = ops[:1], ops[1:]
+		}
+		done += len(level)
+		r.setBusy(fmt.Sprintf("Creating and moving folders and files (%d of %d)", done, total))
+		if err := r.parallel(ctx, x, level); err != nil {
+			return err
+		}
+		for _, o := range level {
+			delete(waiting, o.Path)
+		}
+		ops = rest
+	}
+	return nil
 }
 
 func (r *Runner) parallel(ctx context.Context, x *exec.Executor, ops []reconcile.Op) error {
@@ -959,7 +1013,7 @@ func (r *Runner) input(ctx context.Context, row *state.SyncRow, cfg Config) (*re
 	if err != nil {
 		return nil, err
 	}
-	rem, err := RemoteInput(ctx, r.env.Exec, r.deviceID(), row.RemoteRootID)
+	rem, err := r.remoteInput(ctx, row.RemoteRootID)
 	if err != nil {
 		return nil, err
 	}

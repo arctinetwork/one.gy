@@ -43,7 +43,7 @@ def _sync_json_body():
     return data if isinstance(data, dict) else None
 
 
-def _sync_folder_node(folder):
+def _sync_folder_node(folder, link_tokens=None):
     is_e2e = folder.is_e2e is True and bool(folder.encrypted_name)
     return {
         'type': 'folder',
@@ -60,7 +60,8 @@ def _sync_folder_node(folder):
         'is_backup': bool(folder.is_backup),
         'backup_device_id': folder.backup_device_id,
         'updated_at': _sync_iso(folder.updated_at or folder.created_at),
-        'folder_link_share_token': _sync_folder_link_token(folder.id),
+        'folder_link_share_token': (link_tokens.get(folder.id) if link_tokens is not None
+                                    else _sync_folder_link_token(folder.id)),
         'tree_key_wrap': folder.tree_key_wrap,
         'tree_key_nonce': folder.tree_key_nonce,
         'tree_key_parent_id': folder.tree_key_parent_id,
@@ -69,9 +70,10 @@ def _sync_folder_node(folder):
     }
 
 
-def _sync_file_node(file):
+def _sync_file_node(file, link_tokens=None):
     is_e2e = bool(file.is_e2e_encrypted)
-    link_token = _sync_folder_link_token(file.folder_id)
+    link_token = (link_tokens.get(file.folder_id) if link_tokens is not None
+                  else _sync_folder_link_token(file.folder_id))
     return {
         'type': 'file',
         'id': file.id,
@@ -115,6 +117,43 @@ def _sync_folder_link_token(folder_id):
         return None
     info = get_shared_ancestor_info(folder_id)
     return info['share_token'] if info else None
+
+
+def _sync_link_tokens(folder_ids):
+    """{folder_id: _sync_folder_link_token(folder_id)} for a page of nodes. Ancestors
+    are loaded one tree level per query instead of one folder per query."""
+    rows, queried = {}, set()
+    frontier = {fid for fid in folder_ids if fid is not None}
+    while frontier:
+        queried |= frontier
+        found = db.session.query(Folder.id, Folder.parent_id, Folder.is_trashed, Folder.is_link_shared,
+                                 Folder.is_browsable, Folder.share_token).filter(Folder.id.in_(list(frontier))).all()
+        frontier = set()
+        for row in found:
+            rows[row.id] = row
+            if row.parent_id is not None and not row.is_trashed:
+                frontier.add(row.parent_id)
+        frontier -= queried
+    tokens = {}
+    for folder_id in folder_ids:
+        if folder_id is None or folder_id in tokens:
+            continue
+        # Same rule as get_shared_ancestor_info: the nearest browsable link-shared
+        # ancestor, else the nearest link-shared one; a trashed or missing folder ends the walk.
+        current_id, visited, nearest = folder_id, set(), None
+        while current_id is not None and current_id not in visited:
+            visited.add(current_id)
+            row = rows.get(current_id)
+            if row is None or row.is_trashed:
+                break
+            if row.is_link_shared:
+                if nearest is None or row.is_browsable:
+                    nearest = row
+                if row.is_browsable:
+                    break
+            current_id = row.parent_id
+        tokens[folder_id] = nearest.share_token if nearest is not None else None
+    return tokens
 
 
 def _sync_folder_link_wrap(data):
@@ -572,12 +611,13 @@ def apiv1_sync_changes():
         if not items:
             # A single change (e.g. a large folder trash) exceeds limit: send it whole.
             items = fetch(lambda col: col == boundary, False)
+    link_tokens = _sync_link_tokens([obj.id if kind == 0 else obj.folder_id for _, kind, obj in items if kind < 2])
     changes, tombstones = [], []
     for seq, kind, obj in items:
         if kind == 0:
-            changes.append(_sync_folder_node(obj))
+            changes.append(_sync_folder_node(obj, link_tokens))
         elif kind == 1:
-            changes.append(_sync_file_node(obj))
+            changes.append(_sync_file_node(obj, link_tokens))
         else:
             try:
                 object_id = int(obj.object_id) if obj.object_type == 'folder' else obj.object_id
@@ -671,11 +711,12 @@ def apiv1_sync_tree():
                 next_token = ('f', files[-1].id)
             else:
                 files = rows
+    link_tokens = _sync_link_tokens(([root.id] if root else []) + [f.id for f in folders] + [f.folder_id for f in files])
     return jsonify({
         'as_of_seq': as_of,
-        'root': _sync_folder_node(root) if root else None,
-        'folders': [_sync_folder_node(f) for f in folders],
-        'files': [_sync_file_node(f) for f in files],
+        'root': _sync_folder_node(root, link_tokens) if root else None,
+        'folders': [_sync_folder_node(f, link_tokens) for f in folders],
+        'files': [_sync_file_node(f, link_tokens) for f in files],
         'next_page_token': _sync_encode_tree_token(as_of, next_token[0], next_token[1], root_id) if next_token else None,
     })
 

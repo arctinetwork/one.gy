@@ -591,8 +591,9 @@ def apiv1_sync_tree_keys():
         file.tree_file_key_wrap, file.tree_file_key_nonce, file.tree_key_folder_id = item['tree_file_key_wrap'], item['tree_file_key_nonce'], parent
         out_files.append(file)
     db.session.commit()
-    return jsonify({'folders': [_sync_folder_node(f) for f in out_folders],
-                    'files': [_sync_file_node(f) for f in out_files], 'conflicts': conflicts})
+    link_tokens = _sync_link_tokens([f.id for f in out_folders] + [f.folder_id for f in out_files])
+    return jsonify({'folders': [_sync_folder_node(f, link_tokens) for f in out_folders],
+                    'files': [_sync_file_node(f, link_tokens) for f in out_files], 'conflicts': conflicts})
 
 
 @app.route('/desktop/whoami', methods=['GET'])

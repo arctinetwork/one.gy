@@ -229,9 +229,11 @@ def _sync_record_oneshot_replace(spec, file):
 # ─── Commit (create or replace) ──────────────────────────────────────────────
 
 def _sync_commit_upload(spec, staged_path, work_dir, thumbnail_part=None, thumbnail_nonce=None,
-                        payload_sha256=None, record_replace=None):
+                        payload_sha256=None, record_replace=None, plain_sums=None):
     """Validate and commit a staged upload. staged_path is the container (E2EE)
-    or the plaintext (standard) and is consumed. The caller holds the upload-key
+    or the plaintext (standard) and is consumed. A standard upload the caller
+    already encrypted into work_dir/payload.enc passes plain_sums=(size,
+    plaintext sha256, payload checksum) instead. The caller holds the upload-key
     locks and found no existing upload for spec['upload_id']. record_replace(file)
     records a replace inside its commit (see _sync_replace_file).
     Returns (response, committed file id or None)."""
@@ -246,8 +248,11 @@ def _sync_commit_upload(spec, staged_path, work_dir, thumbnail_part=None, thumbn
         content_hash = payload_checksum = payload_sha256 or _sha256_file(staged_path)
     else:
         payload_path = os.path.join(work_dir, 'payload.enc')
-        size = os.path.getsize(staged_path)
-        content_hash, payload_checksum = encrypt_file_chunked(staged_path, payload_path)
+        if plain_sums:
+            size, content_hash, payload_checksum = plain_sums
+        else:
+            size = os.path.getsize(staged_path)
+            content_hash, payload_checksum = encrypt_file_chunked(staged_path, payload_path)
         disk_size = os.path.getsize(payload_path)
     sums = (size, disk_size, content_hash, payload_checksum)
     if spec['replace_file_id']:
@@ -776,6 +781,45 @@ def apiv1_sync_upload_part(session_id, index):
             os.remove(tmp_path)
 
 
+class _SyncPartsReader:
+    """A standard-mode session's parts read in order as one stream for
+    encrypt_file_chunked: read(n) returns n bytes until the end, so the payload's
+    chunking is the same as from one assembled file. Each part is checked against
+    its recorded size, like _sync_assemble; size counts the bytes read."""
+
+    def __init__(self, session, parts):
+        part_dir = _sync_session_dir(session.id)
+        self._session_id = session.id
+        self._paths = [os.path.join(part_dir, str(index)) for index in range(session.chunk_count)]
+        self._sizes = [parts[index][1] for index in range(session.chunk_count)]
+        self._index = 0
+        self._part = None
+        self.size = 0
+
+    def read(self, n):
+        out = []
+        while n > 0 and self._index < len(self._paths):
+            if self._part is None:
+                self._part = open(self._paths[self._index], 'rb')
+                if os.fstat(self._part.fileno()).st_size != self._sizes[self._index]:
+                    raise ValueError(f'part {self._index} of session {self._session_id} changed size on disk')
+            data = self._part.read(n)
+            if not data:
+                self.close()
+                self._index += 1
+                continue
+            out.append(data)
+            n -= len(data)
+        data = b''.join(out)
+        self.size += len(data)
+        return data
+
+    def close(self):
+        if self._part is not None:
+            self._part.close()
+            self._part = None
+
+
 def _sync_assemble(session, parts, out_path):
     """Header (E2EE) + parts in order into out_path, streamed. Returns (sha256, size)."""
     part_dir = _sync_session_dir(session.id)
@@ -798,8 +842,10 @@ def _sync_assemble(session, parts, out_path):
                     out.write(chunk)
                     hasher.update(chunk)
                     size += len(chunk)
-        out.flush()
-        os.fsync(out.fileno())
+        if session.mode == 'e2ee':
+            # The container is the payload that gets stored.
+            out.flush()
+            os.fsync(out.fileno())
     return hasher.hexdigest(), size
 
 
@@ -854,9 +900,23 @@ def apiv1_sync_upload_complete(session_id):
             return _sync_error(400, 'bad_request', 'Parts are missing', missing=missing[:1000])
         part_dir = _sync_session_dir(session.id)
         assembled = os.path.join(part_dir, 'assembled')
+        plain_sums = None
         try:
             try:
-                digest, size = _sync_assemble(session, parts, assembled)
+                if session.mode == 'e2ee':
+                    digest, size = _sync_assemble(session, parts, assembled)
+                else:
+                    # Encrypt straight from the parts (no assembled plaintext
+                    # copy); the plaintext sha256 and size checked below come
+                    # out of the same pass.
+                    reader = _SyncPartsReader(session, parts)
+                    try:
+                        digest, payload_checksum = encrypt_file_chunked(
+                            reader, os.path.join(part_dir, 'payload.enc'), input_size=int(session.cipher_size))
+                    finally:
+                        reader.close()
+                    size = reader.size
+                    plain_sums = (size, digest, payload_checksum)
             except (FileNotFoundError, ValueError) as e:
                 # A stored part is gone or damaged: no retry of this session can
                 # succeed, so close it and let the client start over.
@@ -878,7 +938,8 @@ def apiv1_sync_upload_complete(session_id):
             resp, file_id = _sync_commit_upload(
                 _sync_session_spec(session), assembled, part_dir, thumb_part, thumb_nonce,
                 payload_sha256=digest if session.mode == 'e2ee' else None,
-                record_replace=lambda file: _sync_mark_session(session, 'committed', file.id, commit=False))
+                record_replace=lambda file: _sync_mark_session(session, 'committed', file.id, commit=False),
+                plain_sums=plain_sums)
             if file_id:
                 session = _sync_load_session(sid)
                 if session is not None:

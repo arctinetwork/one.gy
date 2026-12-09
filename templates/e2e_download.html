@@ -169,15 +169,6 @@ function _updateProgress(status, pct, speed) {
   }
 }
 
-function _resetForDecrypt() {
-  _setArc('e2eRingDl', 100)
-  _ringArc = 'e2eRingDec'
-  _setText(_el('e2eRingPhase'), 'Decrypting')
-  _el('e2eProgressPercent').textContent = '0%'
-  _setText(_el('e2eProgressSpeed'), 'It saves to your downloads when done.')
-  _setText(_el('e2eProgressStatus'), 'Unwrapping file key…')
-}
-
 // Complete and error leave the progress text as it was: it is fading out.
 function _completeProgress() {
   _setArc('e2eRingDl', 100)
@@ -203,58 +194,69 @@ function _formatSpeed(bytesPerSec) {
   return Math.round(bytesPerSec / 1024) + ' KB/s'
 }
 
-// ─── Phase 1: Fetch encrypted file with XHR (progress bar 0-100%) ───
-function _xhrDownload(url, pw) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest()
-    xhr.open('GET', url, true)
-    if (pw) xhr.setRequestHeader('X-Share-Password', pw)
-    xhr.responseType = 'arraybuffer'
-    let lastTime = Date.now(), lastLoaded = 0, rate = 0
-    xhr.onprogress = (e) => {
-      if (e.lengthComputable) {
-        const pct = Math.round((e.loaded / e.total) * 100)
-        const now = Date.now()
-        const dt = (now - lastTime) / 1000
-        let speedText = _el('e2eProgressSpeed').textContent
-        if (dt > 0.5) {
-          const bytesPerSec = (e.loaded - lastLoaded) / dt
-          rate = rate ? rate * 0.7 + bytesPerSec * 0.3 : bytesPerSec
-          speedText = _formatSpeed(rate) + _formatLeft((e.total - e.loaded) / rate)
-          lastTime = now
-          lastLoaded = e.loaded
-        }
-        const mb = (e.loaded / 1048576).toFixed(1)
-        const totalMb = (e.total / 1048576).toFixed(1)
-        _updateProgress(mb + ' of ' + totalMb + ' MB', pct, speedText)
-      }
+// ─── Download and decrypt together (progress bar 0-100%) ────────────
+// decryptResponse opens each chunk as soon as its bytes arrive, so the
+// ciphertext is never held whole and decryption overlaps the download; both
+// arcs follow the bytes received. A network failure retries the whole
+// download; a decryption failure does not.
+function _streamProgress(total) {
+  let lastTime = Date.now(), lastLoaded = 0, rate = 0
+  return (pct) => {
+    _setArc('e2eRingDec', pct)
+    if (!total) {
+      _updateProgress('Downloading and decrypting', pct)
+      return
     }
-    xhr.onload = () => {
-      if (xhr.status === 200) {
-        resolve(xhr.response)
-      } else {
-        reject({ retryable: xhr.status === 0 || xhr.status >= 500, message: 'HTTP ' + xhr.status, isDownload: true })
-      }
+    const loaded = total * pct / 100
+    const now = Date.now()
+    const dt = (now - lastTime) / 1000
+    let speedText = _el('e2eProgressSpeed').textContent
+    if (dt > 0.5) {
+      const bytesPerSec = (loaded - lastLoaded) / dt
+      rate = rate ? rate * 0.7 + bytesPerSec * 0.3 : bytesPerSec
+      speedText = rate > 0 ? _formatSpeed(rate) + _formatLeft((total - loaded) / rate) : ''
+      lastTime = now
+      lastLoaded = loaded
     }
-    xhr.onerror = () => reject({ retryable: true, message: 'Network error', isDownload: true })
-    xhr.ontimeout = () => reject({ retryable: true, message: 'Timed out', isDownload: true })
-    xhr.onabort = () => reject({ retryable: true, message: 'Aborted', isDownload: true })
-    xhr.send()
-  })
+    const mb = (loaded / 1048576).toFixed(1)
+    const totalMb = (total / 1048576).toFixed(1)
+    _updateProgress(mb + ' of ' + totalMb + ' MB', pct, speedText)
+  }
 }
 
-async function fetchEncryptedWithProgress(pw) {
+// Resolves to the decrypted Blob. fileKey may be a promise: the download
+// starts while it is still being derived.
+async function downloadDecrypted(pw, fileKey) {
   const url = `/f/${fileId}/encrypted`
+  const headers = pw ? { 'X-Share-Password': pw } : {}
   const maxRetries = 3
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+  for (let attempt = 1; ; attempt++) {
+    const pending = fetch(url, { headers: headers })
+    pending.catch(function () {})
+    let key
     try {
-      const data = await _xhrDownload(url, pw)
-      _updateProgress('Download complete', 100, '')
-      return data
+      key = await fileKey
     } catch (err) {
-      if (err.retryable && attempt < maxRetries) {
+      pending.then(function (r) { if (r.body) r.body.cancel().catch(function () {}) }, function () {})
+      throw err
+    }
+    try {
+      let resp
+      try {
+        resp = await pending
+      } catch (e) {
+        throw { retryable: true, message: 'Network error' }
+      }
+      if (resp.status !== 200) throw { retryable: resp.status >= 500, message: 'HTTP ' + resp.status }
+      return await OneGyCrypto.decryptResponse(resp, key, _streamProgress(+resp.headers.get('Content-Length') || 0))
+    } catch (err) {
+      // fetch() reports a dropped connection mid-body as a TypeError.
+      const isDownload = err.retryable !== undefined || err instanceof TypeError
+      if (!isDownload) throw err
+      if ((err.retryable !== false) && attempt < maxRetries) {
         const delay = Math.pow(2, attempt) * 1000
         _updateProgress('Retry ' + attempt + ' of ' + (maxRetries - 1) + ' in ' + (delay / 1000) + 's…', 0, '')
+        _setArc('e2eRingDec', 0)
         await new Promise(r => setTimeout(r, delay))
         continue
       }
@@ -263,11 +265,6 @@ async function fetchEncryptedWithProgress(pw) {
       throw e
     }
   }
-}
-
-// ─── Phase 2: Decrypt progress callback (progress bar 0-100%) ───────
-function onDecryptProgress(pct) {
-  _updateProgress('Decrypting in your browser', pct)
 }
 
 // ─── Determine decryption method and auto-start ─────────────────────
@@ -412,14 +409,8 @@ async function decryptWithMasterKey(masterKey, keyInfo, pw) {
       await _tryDecryptOrigName(keyInfo, fk)
     } catch (e) { /* non-critical */ }
 
-    const encryptedData = await fetchEncryptedWithProgress(pw)
-
-    _resetForDecrypt()
-
-    const decrypted = await OneGyCrypto.decryptFileForDownload(
-      encryptedData, keyInfo.encrypted_file_key, keyInfo.file_key_nonce, masterKey,
-      onDecryptProgress
-    )
+    const decrypted = await downloadDecrypted(pw,
+      OneGyCrypto.unwrapFileKeyWithMasterKey(keyInfo.encrypted_file_key, keyInfo.file_key_nonce, masterKey))
 
     _updateProgress('Saving…', 99, '')
     downloadDecryptedFile(decrypted, origName)
@@ -464,14 +455,7 @@ async function decryptWithLinkKey(linkSecret, keyInfo, pw) {
       await _tryDecryptOrigName(keyInfo, fk)
     } catch (e) { /* non-critical */ }
 
-    const encryptedData = await fetchEncryptedWithProgress(pw)
-
-    _resetForDecrypt()
-
-    const decrypted = await OneGyCrypto.decryptFileFromLink(
-      encryptedData, linkKey, linkNonce, linkSecret,
-      onDecryptProgress
-    )
+    const decrypted = await downloadDecrypted(pw, OneGyCrypto.unwrapFileKeyFromLink(linkKey, linkNonce, linkSecret))
 
     _updateProgress('Saving…', 99, '')
     downloadDecryptedFile(decrypted, origName)
@@ -561,18 +545,11 @@ function setupPasswordUnlockFlow(keyInfo, pw) {
 
 // ─── Passphrase decrypt flow (guest upload, new system) ─────────────
 async function _doPassphraseDecrypt(passphrase, keyInfo, pw) {
-  // The download runs while the key is derived (PBKDF2), and that one key
+  // The download starts while the key is derived (PBKDF2), and that one key
   // decrypts both the filename and the data: no second derivation.
-  const download = fetchEncryptedWithProgress(pw)
-  download.catch(function () {})
-  const fk = await OneGyCrypto.unwrapFileKeyWithPassphrase(keyInfo.encrypted_file_key, keyInfo.file_key_nonce, keyInfo.file_key_salt, passphrase)
-  await _tryDecryptOrigName(keyInfo, fk)
-
-  const encryptedData = await download
-
-  _resetForDecrypt()
-
-  const decrypted = await OneGyCrypto.decryptFileData(encryptedData, fk, onDecryptProgress)
+  const fk = OneGyCrypto.unwrapFileKeyWithPassphrase(keyInfo.encrypted_file_key, keyInfo.file_key_nonce, keyInfo.file_key_salt, passphrase)
+    .then(async function (key) { await _tryDecryptOrigName(keyInfo, key); return key })
+  const decrypted = await downloadDecrypted(pw, fk)
 
   _updateProgress('Saving…', 99, '')
   downloadDecryptedFile(decrypted, origName)
@@ -582,8 +559,8 @@ async function _doPassphraseDecrypt(passphrase, keyInfo, pw) {
 }
 
 // ─── Download helper ────────────────────────────────────────────────
-function downloadDecryptedFile(decryptedArrayBuffer, filename) {
-  const blob = new Blob([decryptedArrayBuffer], { type: 'application/octet-stream' })
+function downloadDecryptedFile(decrypted, filename) {
+  const blob = new Blob([decrypted], { type: 'application/octet-stream' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url

@@ -96,7 +96,33 @@
     const encResp = await fetch(`/f/${track.id}/encrypted?preview=1`, { signal: signal })
     if (cancelled()) return null
     if (!encResp.ok) throw _e2eError('fetch failed')
-    return encResp.arrayBuffer()
+    return encResp
+  }
+
+  async function _fetchKeyInfo(track, cancelled) {
+    const keyResp = await fetch(`/f/${track.id}/key-info`)
+    if (cancelled()) return null
+    if (!keyResp.ok) throw _e2eError(`key fetch failed (HTTP ${keyResp.status})`)
+    const keyInfo = await keyResp.json()
+    if (cancelled()) return null
+    return keyInfo
+  }
+
+  // The key info and the content load together; the content is then
+  // decrypted chunk by chunk as it arrives (decryptResponse). null once
+  // cancelled() says nobody wants the track any more.
+  async function _fetchKeyAndContent(track, cancelled, signal) {
+    const encP = _fetchEncrypted(track, cancelled, signal)
+    encP.catch(function() {})
+    let keyInfo = null
+    try {
+      keyInfo = await _fetchKeyInfo(track, cancelled)
+    } finally {
+      if (!keyInfo) encP.then(function(r) { if (r && r.body) r.body.cancel().catch(function() {}) }, function() {})
+    }
+    const encResp = await encP
+    if (!encResp || cancelled()) return null
+    return { keyInfo: keyInfo, encResp: encResp }
   }
 
   async function _decryptE2EDashboard(track, cancelled, signal) {
@@ -104,30 +130,35 @@
     const masterKey = await OneGyCrypto.getMasterKeyFromSession()
     if (cancelled()) return null
     if (!masterKey) throw _e2eError('master key unavailable')
-    const keyResp = await fetch(`/f/${track.id}/key-info`)
-    if (cancelled()) return null
-    if (!keyResp.ok) throw _e2eError(`key fetch failed (HTTP ${keyResp.status})`)
-    const keyInfo = await keyResp.json()
-    if (cancelled()) return null
+    // The file listing carried the wrapped key: no /key-info round trip. A
+    // key that no longer opens the content falls back to /key-info below.
+    if (track.encryptedFileKey && track.fileKeyNonce) {
+      try {
+        const encResp = await _fetchEncrypted(track, cancelled, signal)
+        if (!encResp) return null
+        const listedKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(track.encryptedFileKey, track.fileKeyNonce, masterKey)
+        return await OneGyCrypto.decryptResponse(encResp, listedKey)
+      } catch (err) {
+        if (err.e2eLabel || cancelled() || (signal && signal.aborted)) throw err
+        console.warn('[MUSIC PLAYER] Listed file key failed, asking /key-info:', err)
+      }
+    }
+    const got = await _fetchKeyAndContent(track, cancelled, signal)
+    if (!got) return null
+    const keyInfo = got.keyInfo
     if (!keyInfo.encrypted_file_key) throw _e2eError('file key not found')
-    const encData = await _fetchEncrypted(track, cancelled, signal)
-    if (!encData || cancelled()) return null
-    return OneGyCrypto.decryptFileForDownload(
-      encData, keyInfo.encrypted_file_key, keyInfo.file_key_nonce, masterKey
-    )
+    const fileKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(keyInfo.encrypted_file_key, keyInfo.file_key_nonce, masterKey)
+    return OneGyCrypto.decryptResponse(got.encResp, fileKey)
   }
 
   // Temp upload page E2E: supports both passphrase and master-key wrapped files
   async function _decryptE2ETemp(track, cancelled, signal) {
     if (typeof OneGyCrypto === 'undefined') throw _e2eError('crypto unavailable')
-    var keyResp = await fetch('/f/' + track.id + '/key-info')
-    if (cancelled()) return null
-    if (!keyResp.ok) throw _e2eError('key fetch failed (HTTP ' + keyResp.status + ')')
-    var keyInfo = await keyResp.json()
-    if (cancelled()) return null
+    var got = await _fetchKeyAndContent(track, cancelled, signal)
+    if (!got) return null
+    var keyInfo = got.keyInfo
     if (!keyInfo.encrypted_file_key) throw _e2eError('file key not found')
-    var encData = await _fetchEncrypted(track, cancelled, signal)
-    if (!encData || cancelled()) return null
+    var fileKey
     if (keyInfo.file_key_salt) {
       // Passphrase-wrapped: try per-file keychain first, then global sessionStorage
       var passphrase = null
@@ -137,17 +168,17 @@
       }
       if (!passphrase) passphrase = _ssGet('e2e_passphrase')
       if (!passphrase) throw _e2eError('passphrase unavailable')
-      return OneGyCrypto.decryptFileForGuestDownload(
-        encData, keyInfo.encrypted_file_key, keyInfo.file_key_nonce, keyInfo.file_key_salt, passphrase
+      fileKey = await OneGyCrypto.unwrapFileKeyWithPassphrase(
+        keyInfo.encrypted_file_key, keyInfo.file_key_nonce, keyInfo.file_key_salt, passphrase
       )
+    } else {
+      if (!OneGyCrypto.hasSessionKeys()) throw _e2eError('keys unavailable')
+      // Master-key-wrapped
+      var masterKey = await OneGyCrypto.getMasterKeyFromSession()
+      if (cancelled()) return null
+      fileKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(keyInfo.encrypted_file_key, keyInfo.file_key_nonce, masterKey)
     }
-    if (!OneGyCrypto.hasSessionKeys()) throw _e2eError('keys unavailable')
-    // Master-key-wrapped
-    var masterKey = await OneGyCrypto.getMasterKeyFromSession()
-    if (cancelled()) return null
-    return OneGyCrypto.decryptFileForDownload(
-      encData, keyInfo.encrypted_file_key, keyInfo.file_key_nonce, masterKey
-    )
+    return OneGyCrypto.decryptResponse(got.encResp, fileKey)
   }
 
   // Browse page E2E uses link secret
@@ -155,17 +186,14 @@
     if (typeof OneGyCrypto === 'undefined') throw _e2eError('crypto unavailable')
     const linkSecret = window._mpLinkSecret || ''
     if (!linkSecret || linkSecret.length < 10) throw _e2eError('link key unavailable')
-    const keyResp = await fetch(`/f/${track.id}/key-info`)
-    if (cancelled()) return null
-    if (!keyResp.ok) throw _e2eError(`key fetch failed (HTTP ${keyResp.status})`)
-    const keyInfo = await keyResp.json()
-    if (cancelled()) return null
+    const got = await _fetchKeyAndContent(track, cancelled, signal)
+    if (!got) return null
+    const keyInfo = got.keyInfo
     const encKey = keyInfo.link_encrypted_file_key || keyInfo.encrypted_file_key
     const encNonce = keyInfo.link_file_key_nonce || keyInfo.file_key_nonce
     if (!encKey) throw _e2eError('file key not found')
-    const encData = await _fetchEncrypted(track, cancelled, signal)
-    if (!encData || cancelled()) return null
-    return OneGyCrypto.decryptFileFromLink(encData, encKey, encNonce, linkSecret)
+    const fileKey = await OneGyCrypto.unwrapFileKeyFromLink(encKey, encNonce, linkSecret)
+    return OneGyCrypto.decryptResponse(got.encResp, fileKey)
   }
 
   Object.assign(mp, {

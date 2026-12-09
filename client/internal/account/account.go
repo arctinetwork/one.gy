@@ -121,6 +121,7 @@ type Manager struct {
 	me          *api.Me
 	meAt        time.Time
 	meFailedAt  time.Time // last /me that got no answer: Status waits meRetry before the next
+	meBusy      bool      // a /me refresh is in flight; other callers keep the cached answer
 	sys         sysauth.Authenticator
 	sysToken    string // fingerprint unlock token (key store)
 	sysAvail    string // cached Kind() when Available
@@ -1225,7 +1226,7 @@ func (m *Manager) changed() {
 // That refresh is one bounded try: account.status answers while offline too.
 func (m *Manager) Status(ctx context.Context) Status {
 	m.mu.Lock()
-	a, client, open, me, meAt, meFailedAt := m.acct, m.client, m.keysOpen, m.me, m.meAt, m.meFailedAt
+	a, client, open := m.acct, m.client, m.keysOpen
 	m.mu.Unlock()
 	if a == nil || !a.SignedIn {
 		st := Status{AppLocked: true}
@@ -1234,21 +1235,9 @@ func (m *Manager) Status(ctx context.Context) Status {
 		}
 		return st
 	}
-	if open && time.Since(meAt) > time.Minute && time.Since(meFailedAt) > meRetry {
-		meCtx, cancel := context.WithTimeout(ctx, meTimeout)
-		fresh, err := client.Me(meCtx)
-		cancel()
-		m.mu.Lock()
-		if err == nil {
-			m.me, m.meAt, me = fresh, time.Now(), fresh
-			m.sec = fresh.Device.Security
-		} else {
-			m.meFailedAt = time.Now()
-		}
-		m.mu.Unlock()
-	}
+	m.refreshMe(ctx)
 	m.mu.Lock()
-	sec, hardware, full, ksErr := m.sec, m.popKey != nil && m.popKey.Hardware(), m.masterKey != nil, m.ksErr
+	me, sec, hardware, full, ksErr := m.me, m.sec, m.popKey != nil && m.popKey.Hardware(), m.masterKey != nil, m.ksErr
 	m.mu.Unlock()
 	avail := m.systemAvailable(ctx)
 	st := Status{SignedIn: true, Locked: !open, FullKeys: full, AppLocked: client.Grant() == "", Server: a.ServerURL, Username: a.Username,
@@ -1262,6 +1251,49 @@ func (m *Manager) Status(ctx context.Context) Status {
 		st.StorageUsed, st.StorageLimit, st.Versioning = me.StorageUsed, me.StorageLimit, me.Versioning
 	}
 	return st
+}
+
+// refreshMe asks /me when the cached answer is over a minute old (and the
+// last try not within meRetry). One request at a time: concurrent callers
+// keep the cached answer instead of each asking.
+func (m *Manager) refreshMe(ctx context.Context) {
+	m.mu.Lock()
+	client := m.client
+	due := m.keysOpen && client != nil && !m.meBusy && time.Since(m.meAt) > time.Minute && time.Since(m.meFailedAt) > meRetry
+	m.meBusy = m.meBusy || due
+	m.mu.Unlock()
+	if !due {
+		return
+	}
+	meCtx, cancel := context.WithTimeout(ctx, meTimeout)
+	fresh, err := client.Me(meCtx)
+	cancel()
+	m.mu.Lock()
+	m.meBusy = false
+	if err == nil {
+		m.me, m.meAt = fresh, time.Now()
+		m.sec = fresh.Device.Security
+	} else {
+		m.meFailedAt = time.Now()
+	}
+	m.mu.Unlock()
+}
+
+// Versioning is the account's "keep previous versions" from the cached /me
+// answer, for the sync path (every pass and upload asks): only the first
+// answer is waited for, a stale one is refreshed in the background.
+func (m *Manager) Versioning(ctx context.Context) bool {
+	m.mu.Lock()
+	have := m.me != nil
+	m.mu.Unlock()
+	if have {
+		go m.refreshMe(context.Background())
+	} else {
+		m.refreshMe(ctx)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.me != nil && m.me.Versioning
 }
 
 // Client returns the API client while the keys are open (scope or full).

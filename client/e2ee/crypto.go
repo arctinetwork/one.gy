@@ -212,7 +212,10 @@ func EncryptStream(r io.Reader, w io.Writer, fileKey []byte, totalSize int64) er
 		return fmt.Errorf("failed to write encrypted header: %w", err)
 	}
 
-	buf := make([]byte, ChunkSize)
+	// Sized to the file (small files are the common case); the tag room lets
+	// each chunk be sealed in place.
+	buf := make([]byte, min(int64(ChunkSize), totalSize)+TagSize)
+	lenBuf := make([]byte, 4)
 	var readTotal int64
 	for i := 0; i < chunkCount; i++ {
 		// Read EXACTLY as many bytes as the declared size still owes us for this
@@ -236,8 +239,7 @@ func EncryptStream(r io.Reader, w io.Writer, fileKey []byte, totalSize int64) er
 		}
 
 		// AUDIT FIX H3: bind chunk metadata into the tag via AAD.
-		encrypted := gcm.Seal(nil, deriveChunkNonce(baseNonce, uint32(i)), buf[:n], chunkAAD(FileFormatVersion, uint32(chunkCount), uint32(i)))
-		lenBuf := make([]byte, 4)
+		encrypted := gcm.Seal(buf[:0], deriveChunkNonce(baseNonce, uint32(i)), buf[:n], chunkAAD(FileFormatVersion, uint32(chunkCount), uint32(i)))
 		binary.BigEndian.PutUint32(lenBuf, uint32(len(encrypted)))
 		if _, err := w.Write(lenBuf); err != nil {
 			return fmt.Errorf("failed to write chunk %d length: %w", i, err)
@@ -452,6 +454,7 @@ func DecryptStream(r io.Reader, w io.Writer, fileKey []byte) (int64, error) {
 
 	var written int64
 	lenBuf := make([]byte, 4)
+	var buf []byte // grown to the largest chunk; each chunk is opened in place
 	for i := uint32(0); i < chunkCount; i++ {
 		if _, err := io.ReadFull(r, lenBuf); err != nil {
 			return written, fmt.Errorf("unexpected end of data at chunk %d length: %w", i, err)
@@ -460,12 +463,15 @@ func DecryptStream(r io.Reader, w io.Writer, fileKey []byte) (int64, error) {
 		if chunkLen < TagSize || chunkLen > ChunkSize+TagSize {
 			return written, fmt.Errorf("invalid encrypted chunk length at chunk %d: %d", i, chunkLen)
 		}
-		chunkData := make([]byte, int(chunkLen))
+		if cap(buf) < int(chunkLen) {
+			buf = make([]byte, int(chunkLen))
+		}
+		chunkData := buf[:int(chunkLen)]
 		if _, err := io.ReadFull(r, chunkData); err != nil {
 			return written, fmt.Errorf("unexpected end of data at chunk %d data: %w", i, err)
 		}
 		// AUDIT FIX H3: v2 binds chunk metadata into AAD; v1 (legacy) uses nil.
-		plaintext, err := gcm.Open(nil, deriveChunkNonce(baseNonce, i), chunkData, chunkAAD(version, chunkCount, i))
+		plaintext, err := gcm.Open(chunkData[:0], deriveChunkNonce(baseNonce, i), chunkData, chunkAAD(version, chunkCount, i))
 		if err != nil {
 			return written, fmt.Errorf("decryption failed at chunk %d: %w", i, err)
 		}

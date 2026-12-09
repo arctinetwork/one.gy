@@ -17,15 +17,10 @@ def browse_folder_download_file(share_token, file_id, filename=None):
             abort(403)
         folder_is_browsable = True
     
-    # Verify file belongs to this folder tree
-    allowed_files = collect_browsable_files(folder.id, is_owner, folder_is_browsable, bool(folder.is_link_shared))
-    allowed_ids = {f.id for f in allowed_files}
-    
-    if file_id not in allowed_ids:
-        abort(404)
-    
+    # Verify file belongs to this folder tree and passes the listing's filter
+    # (single-file check; no walk of the whole share).
     file = db.session.get(File, file_id)
-    if not file:
+    if not file or not _browse_file_accessible(file, folder, is_owner, folder_is_browsable):
         abort(404)
 
     # AUDIT FIX P1: check_download_allowed() inspects max_downloads and NOTHING
@@ -41,7 +36,9 @@ def browse_folder_download_file(share_token, file_id, filename=None):
             detail='EXPIRED FILES ARE AUTOMATICALLY DELETED FOR SECURITY'), 404
 
     try:
-        file_path = storage.get_file_path(file.filename)
+        # Every delivery path below re-verifies the payload checksum while it
+        # streams, so a checksummed local copy skips the separate full pre-hash.
+        file_path = storage.get_file_path(file.filename, verify_hash=not file.payload_checksum)
     except OSError as e:
         print(f'[ERROR] [BROWSE DOWNLOAD] Payload unreadable for {file.id}: {e}')
         return render_template('notfound.html',
@@ -114,9 +111,8 @@ def browse_folder_download_file(share_token, file_id, filename=None):
     else:
         mimetype = safe_served_mimetype(file.orig_name)
     
-    # For large files, decrypt to a temp file first then serve.
-    # Streaming decryption directly over SSL causes "bad record mac" errors
-    # for long-running transfers (especially with CLI clients like wget/curl).
+    # Large browser downloads decrypt to a temp file behind a progress page;
+    # every other client gets the verified decryption streamed directly.
     if request.method == 'HEAD':
         return _build_streaming_response(
             lambda: iter(()), mimetype, disposition='attachment',
@@ -161,39 +157,6 @@ def browse_folder_download_file(share_token, file_id, filename=None):
                                    filename=file.orig_name,
                                    prep_id=prep_id,
                                    download_url=url_for('download_prepared_file', prep_id=prep_id))
-        else:
-            # CLI client (wget/curl/etc): decrypt to temp file synchronously, then serve
-            print(f'[BROWSE DOWNLOAD] Large file ({orig_size} bytes) from CLI client, decrypting to temp file first')
-            tmp_path, _cleanup_tmp = _prepare_sync_download(file_path, file)
-            if tmp_path is None:
-                return 'SERVER BUSY - TOO MANY DOWNLOADS IN PROGRESS. PLEASE TRY AGAIN LATER.', 503
-
-            try:
-                print(f'[BROWSE DOWNLOAD] Streaming decrypted temp file to CLI: {_log_safe(file.orig_name)} ({file.size} bytes)')
-                success, error = check_and_increment_download(file)
-                if not success:
-                    _cleanup_tmp(False)
-                    if error == 'limit_reached':
-                        return 'Download limit reached', 410
-                    return render_template('notfound.html',
-                        title='DOWNLOAD UNAVAILABLE',
-                        subtitle='THIS FILE COULD NOT BE DOWNLOADED AT THIS TIME',
-                        detail='THE DOWNLOAD CHECK FAILED. THE FILE MAY HAVE BEEN REMOVED'), 404
-                return _build_streaming_response(
-                    lambda: _iter_file_chunks(tmp_path),
-                    mimetype,
-                    disposition='attachment',
-                    filename=file.orig_name,
-                    content_length=file.size,
-                    headers={
-                        'Cache-Control': 'no-cache, no-store, must-revalidate',
-                        'X-Accel-Buffering': 'no'
-                    },
-                    on_finalize=_finalize_download_with_temp_cleanup(file.id, _cleanup_tmp)
-                )
-            except Exception:
-                _cleanup_tmp(False)
-                raise
 
     # AUDIT FIX S3: reject a corrupt/truncated stored payload before emitting the
     # 200 + Content-Length, so a known-bad file returns a proper error instead of
@@ -201,7 +164,7 @@ def browse_folder_download_file(share_token, file_id, filename=None):
     if not _payload_disk_size_matches(file_path, file.disk_size):
         print(f'[ERROR] [BROWSE DOWNLOAD] Disk-size mismatch for {file.id} -- refusing to stream truncated download')
         abort(500)
-    # Small files: stream decryption directly (with integrity check)
+    # Stream decryption directly (with integrity check)
     success, error = check_and_increment_download(file)
     if not success:
         if error == 'limit_reached':
@@ -225,23 +188,6 @@ def browse_folder_download_file(share_token, file_id, filename=None):
         headers={'X-Accel-Buffering': 'no'},
         on_finalize=lambda completed: finalize_reserved_download(file.id, completed)
     )
-
-def _zip_member_payload_path(file, zip_path, pre_skipped):
-    """Local payload path for a ZIP member, or None after recording in the skip
-    manifest why it is missing or unreadable (get_file_path raises OSError when
-    the local copy exists but cannot be read and no other node served it)."""
-    try:
-        file_path = storage.get_file_path(file.filename)
-    except OSError as e:
-        print(f'[ZIP] Payload unreadable for file {file.id}: {e}')
-        pre_skipped.append(_zip_skip_entry(zip_path, 'PAYLOAD UNREADABLE'))
-        return None
-    if file_path and os.path.exists(file_path):
-        return file_path
-    print(f'[ZIP] Payload not available for file {file.id}')
-    pre_skipped.append(_zip_skip_entry(zip_path, 'PAYLOAD NOT AVAILABLE'))
-    return None
-
 
 @app.route('/f/<share_token>/folder/<int:subfolder_id>/<foldername>.zip')
 @app.route('/f/<share_token>/folder/<int:subfolder_id>')
@@ -336,9 +282,7 @@ def browse_folder_download_subfolder(share_token, subfolder_id, foldername=None)
                         continue
                     if _zip_skip_if_e2e(file, zip_path, pre_skipped):
                         continue
-                    file_path = _zip_member_payload_path(file, zip_path, pre_skipped)
-                    if file_path:
-                        files_to_zip.append((file_path, zip_path, file))
+                    files_to_zip.append((zip_path, file))
                 for sf in reversed(children_map.get(fld_obj.id, [])):
                     # AUDIT FIX P2: an expired sub-folder cuts off everything below it.
                     if not _folder_not_expired(sf) or _locked_folder_share(sf, folder):
@@ -368,98 +312,18 @@ def browse_folder_download_subfolder(share_token, subfolder_id, foldername=None)
     if not zip_reservation:
         return err_resp
 
-    try:
-        temp_zip_dir = create_work_dir('browse_subfolder_dl_')
-    except Exception:
-        _release_zip_slot(zip_reservation)
-        raise
-    temp_zip_path = os.path.join(temp_zip_dir, 'folder.zip')
-    slot_handed_off = False
+    safe_name = secure_filename(subfolder.name)
+    zip_filename = f'{safe_name}.zip'
+    # The slot now belongs to the response (released when the stream ends).
+    response = _zip_stream_response(files_to_zip, pre_skipped, zip_filename, '[BROWSE DOWNLOAD]', zip_reservation)
+    # AUDIT FIX H5: a ZIP with zero real files must not be returned as a clean 200.
+    if response is None:
+        print('[BROWSE DOWNLOAD] Error creating subfolder ZIP: NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
+        abort(500)
 
-    try:
-        files_added = 0
-        added_file_ids = []
-        added_reservations = []  # AUDIT FIX (finding 1): (id, reservation) for pre-response rollback
-        skipped_names = list(pre_skipped)  # AUDIT FIX H5/P5: every omission, whatever the reason
-        used_names = set()                 # AUDIT FIX P4: no member may shadow another
-        with zipfile.ZipFile(temp_zip_path, 'w', zipfile.ZIP_STORED) as zf:
-            for file_path, zip_path, file_obj in files_to_zip:
-                reserved = None
-                entry_name = zip_path
-                try:
-                    # AUDIT FIX D7: keep the work dir provably alive while a long
-                    # ZIP build is running.
-                    touch_work_dir(temp_zip_dir)
-                    reserved, skip_reason = _reserve_zip_download_slot(file_obj)
-                    if not reserved:
-                        skipped_names.append(_zip_skip_entry(zip_path, skip_reason))
-                        continue
-                    entry_name = _unique_zip_entry_name(zip_path, used_names)
-                    if file_obj.is_e2e_encrypted:
-                        zf.write(file_path, entry_name)
-                        files_added += 1
-                    else:
-                        temp_decrypted_path = os.path.join(temp_zip_dir, f'dec_{files_added}')
-                        with open(temp_decrypted_path, 'wb') as dec_f:
-                            for chunk in decrypt_file_chunked(
-                                file_path,
-                                expected_size=file_obj.size,
-                                expected_payload_checksum=file_obj.payload_checksum,
-                                expected_disk_size=file_obj.disk_size,
-                                file_id=file_obj.id,
-                            ):
-                                dec_f.write(chunk)
-                        zf.write(temp_decrypted_path, entry_name)
-                        files_added += 1
-                        os.remove(temp_decrypted_path)
-                    added_file_ids.append(file_obj.id)
-                    added_reservations.append((file_obj.id, reserved))
-                except Exception as e:
-                    if reserved:
-                        rollback_reserved_download(file_obj.id, reserved)
-                    skipped_names.append(_zip_skip_entry(entry_name, 'DECRYPTION OR INTEGRITY FAILURE'))
-                    print(f'[BROWSE DOWNLOAD] Error adding file {entry_name} to ZIP: {e}')
-                    continue
-            _write_zip_skip_manifest(zf, skipped_names, used_names)
-
-        # AUDIT FIX H5: a ZIP where every file failed to decrypt/verify must not
-        # be returned as a clean 200 -- surface a server error instead.
-        if files_added == 0:
-            raise RuntimeError('NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
-
-        print(f'[BROWSE DOWNLOAD] Subfolder ZIP created with {files_added} files ({len(skipped_names)} skipped)')
-        
-        # Track subfolder + its sub-folder download counts (cascading)
-        increment_folder_download_counts(subfolder.id)
-        
-        safe_name = secure_filename(subfolder.name)
-        zip_filename = f'{safe_name}.zip'
-
-        response = _build_zip_download_response(temp_zip_path, temp_zip_dir, zip_filename, added_file_ids,
-                                                '[BROWSE DOWNLOAD]', incomplete_count=len(skipped_names),
-                                                release_zip_reservation=zip_reservation)
-        # Slot ownership now belongs to the response finalizer (AUDIT FIX P11).
-        slot_handed_off = True
-        return response
-    except Exception as e:
-        # AUDIT FIX (finding 1): a pre-response failure must give back every
-        # member slot already reserved, or a max_downloads link burns slots
-        # without ever delivering a ZIP. Members that failed mid-build were
-        # already rolled back per-member and never enter added_reservations
-        # (no double rollback); once slot_handed_off the stream finalizer
-        # owns the slots and this block can no longer run.
-        if not slot_handed_off:
-            for _fid, _res in added_reservations:
-                rollback_reserved_download(_fid, _res)
-        try:
-            shutil.rmtree(temp_zip_dir)
-        except Exception:
-            pass
-        print(f'[BROWSE DOWNLOAD] Error creating subfolder ZIP: {e}')
-        raise
-    finally:
-        if not slot_handed_off:
-            _release_zip_slot(zip_reservation)
+    # Track subfolder + its sub-folder download counts (cascading)
+    increment_folder_download_counts(subfolder.id)
+    return response
 
 def _client_zip_file_fields(f, is_owner, share_token):
     """Key + name material the client ZIP builder needs to decrypt E2EE members."""
@@ -556,9 +420,7 @@ def browse_folder_download_all(share_token):
             continue
         if _zip_skip_if_e2e(file, zip_path, pre_skipped):
             continue
-        file_path = _zip_member_payload_path(file, zip_path, pre_skipped)
-        if file_path:
-            files_to_zip.append((file_path, zip_path, file))
+        files_to_zip.append((zip_path, file))
     print(f'[BROWSE DOWNLOAD] Download-all ZIP: {len(files_to_zip)} files in folder {_log_safe(folder.name)} '
           f'({len(pre_skipped)} pre-skipped)')
 
@@ -576,98 +438,18 @@ def browse_folder_download_all(share_token):
     if not zip_reservation:
         return err_resp
 
-    try:
-        temp_zip_dir = create_work_dir('browse_all_dl_')
-    except Exception:
-        _release_zip_slot(zip_reservation)
-        raise
-    temp_zip_path = os.path.join(temp_zip_dir, 'folder.zip')
-    slot_handed_off = False
-
-    try:
-        files_added = 0
-        added_file_ids = []
-        added_reservations = []  # AUDIT FIX (finding 1): (id, reservation) for pre-response rollback
-        skipped_names = list(pre_skipped)  # AUDIT FIX H5/P5: every omission, whatever the reason
-        used_names = set()                 # AUDIT FIX P4: no member may shadow another
-        # AUDIT FIX M2: ZIP_STORED instead of ZIP_DEFLATED — the data is
-        # already encrypted/random so compression yields ~0%; switching to
-        # STORED cuts CPU substantially under load.
-        with zipfile.ZipFile(temp_zip_path, 'w', zipfile.ZIP_STORED) as zf:
-            for file_path, zip_path, file_obj in files_to_zip:
-                reserved = None
-                entry_name = zip_path
-                try:
-                    # AUDIT FIX D7: keep the work dir provably alive while a long
-                    # ZIP build is running.
-                    touch_work_dir(temp_zip_dir)
-                    reserved, skip_reason = _reserve_zip_download_slot(file_obj)
-                    if not reserved:
-                        skipped_names.append(_zip_skip_entry(zip_path, skip_reason))
-                        continue
-                    entry_name = _unique_zip_entry_name(zip_path, used_names)
-                    if file_obj.is_e2e_encrypted:
-                        zf.write(file_path, entry_name)
-                        files_added += 1
-                    else:
-                        temp_decrypted_path = os.path.join(temp_zip_dir, f'dec_{files_added}')
-                        with open(temp_decrypted_path, 'wb') as dec_f:
-                            for chunk in decrypt_file_chunked(
-                                file_path,
-                                expected_size=file_obj.size,
-                                expected_payload_checksum=file_obj.payload_checksum,
-                                expected_disk_size=file_obj.disk_size,
-                                file_id=file_obj.id,
-                            ):
-                                dec_f.write(chunk)
-                        zf.write(temp_decrypted_path, entry_name)
-                        files_added += 1
-                        os.remove(temp_decrypted_path)
-                    added_file_ids.append(file_obj.id)
-                    added_reservations.append((file_obj.id, reserved))
-                except Exception as e:
-                    if reserved:
-                        rollback_reserved_download(file_obj.id, reserved)
-                    skipped_names.append(_zip_skip_entry(entry_name, 'DECRYPTION OR INTEGRITY FAILURE'))
-                    print(f'[BROWSE DOWNLOAD] Error adding file {entry_name} to ZIP: {e}')
-                    continue
-            _write_zip_skip_manifest(zf, skipped_names, used_names)
-
-        # AUDIT FIX H5: a ZIP where every file failed to decrypt/verify must not
-        # be returned as a clean 200 -- surface a server error instead.
-        if files_added == 0:
-            raise RuntimeError('NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
-
-        print(f'[BROWSE DOWNLOAD] Download-all ZIP created with {files_added} files ({len(skipped_names)} skipped)')
-        
-        # Track folder + sub-folder download counts (cascading)
-        increment_folder_download_counts(folder.id)
-        
-        safe_name = secure_filename(folder.name)
-        zip_filename = f'{safe_name}.zip'
-
-        response = _build_zip_download_response(temp_zip_path, temp_zip_dir, zip_filename, added_file_ids,
-                                                '[BROWSE DOWNLOAD]', incomplete_count=len(skipped_names),
-                                                release_zip_reservation=zip_reservation)
-        # Slot ownership now belongs to the response finalizer (AUDIT FIX P11).
-        slot_handed_off = True
-        return response
-    except Exception as e:
-        # AUDIT FIX (finding 1): release member slots reserved by this
-        # build -- see browse_folder_download_subfolder. Failed members were
-        # already rolled back per-member; hand-off hands slots to the finalizer.
-        if not slot_handed_off:
-            for _fid, _res in added_reservations:
-                rollback_reserved_download(_fid, _res)
-        try:
-            shutil.rmtree(temp_zip_dir)
-        except Exception:
-            pass
-        print(f'[BROWSE DOWNLOAD] Error creating download-all ZIP: {e}')
+    safe_name = secure_filename(folder.name)
+    zip_filename = f'{safe_name}.zip'
+    # The slot now belongs to the response (released when the stream ends).
+    response = _zip_stream_response(files_to_zip, pre_skipped, zip_filename, '[BROWSE DOWNLOAD]', zip_reservation)
+    # AUDIT FIX H5: a ZIP with zero real files must not be returned as a clean 200.
+    if response is None:
+        print('[BROWSE DOWNLOAD] Error creating download-all ZIP: NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
         abort(500)
-    finally:
-        if not slot_handed_off:
-            _release_zip_slot(zip_reservation)
+
+    # Track folder + sub-folder download counts (cascading)
+    increment_folder_download_counts(folder.id)
+    return response
 
 @app.route('/f/<share_token>/track-folder-download', methods=['POST'])
 @limiter.limit("30 per minute")
@@ -787,9 +569,7 @@ def browse_folder_download_selected(share_token):
                 continue
             if _zip_skip_if_e2e(file, entry, pre_skipped):
                 continue
-            file_path = _zip_member_payload_path(file, entry, pre_skipped)
-            if file_path:
-                files_to_download.append((file_path, entry, file))
+            files_to_download.append((entry, file))
     
     # Collect files from selected folders recursively.
     # Bulk-load the subtree + files up front, then walk in-memory in the same
@@ -844,9 +624,7 @@ def browse_folder_download_selected(share_token):
                         continue
                     if _zip_skip_if_e2e(f, zip_path, pre_skipped):
                         continue
-                    fp = _zip_member_payload_path(f, zip_path, pre_skipped)
-                    if fp:
-                        result.append((fp, zip_path, f))
+                    result.append((zip_path, f))
                 for sf in reversed(children_map.get(fld_obj.id, [])):
                     # AUDIT FIX P2: an expired sub-folder cuts off everything below it.
                     if not _folder_not_expired(sf) or _locked_folder_share(sf, folder):
@@ -874,8 +652,8 @@ def browse_folder_download_selected(share_token):
     # when it was selected twice or both directly and through its folder.
     _deduped, _seen_file_ids = [], set()
     for item in files_to_download:
-        if item[2].id not in _seen_file_ids:
-            _seen_file_ids.add(item[2].id)
+        if item[1].id not in _seen_file_ids:
+            _seen_file_ids.add(item[1].id)
             _deduped.append(item)
     files_to_download = _deduped
     
@@ -895,110 +673,38 @@ def browse_folder_download_selected(share_token):
     if not zip_reservation:
         return err_resp
 
-    try:
-        temp_zip_dir = create_work_dir('browse_zip_')
-    except Exception:
-        _release_zip_slot(zip_reservation)
-        raise
-    temp_zip_path = os.path.join(temp_zip_dir, 'selected.zip')
-    slot_handed_off = False
-    
-    try:
-        files_added = 0
-        added_file_ids = []
-        added_reservations = []  # AUDIT FIX (finding 1): (id, reservation) for pre-response rollback
-        skipped_names = list(pre_skipped)  # AUDIT FIX H5/P5: every omission, whatever the reason
-        used_names = set()                 # AUDIT FIX P4: no member may shadow another
-        with zipfile.ZipFile(temp_zip_path, 'w', zipfile.ZIP_STORED) as zf:
-            for file_path, orig_name, file_obj in files_to_download:
-                reserved = None
-                entry_name = orig_name
-                try:
-                    # AUDIT FIX D7: keep the work dir provably alive while a long
-                    # ZIP build is running.
-                    touch_work_dir(temp_zip_dir)
-                    reserved, skip_reason = _reserve_zip_download_slot(file_obj)
-                    if not reserved:
-                        skipped_names.append(_zip_skip_entry(orig_name, skip_reason))
-                        continue
-                    entry_name = _unique_zip_entry_name(orig_name, used_names)
-                    if file_obj.is_e2e_encrypted:
-                        zf.write(file_path, entry_name)
-                    else:
-                        temp_dec = os.path.join(temp_zip_dir, f'dec_{files_added}')
-                        with open(temp_dec, 'wb') as f:
-                            for chunk in decrypt_file_chunked(
-                                file_path,
-                                expected_size=file_obj.size,
-                                expected_payload_checksum=file_obj.payload_checksum,
-                                expected_disk_size=file_obj.disk_size,
-                                file_id=file_obj.id,
-                            ):
-                                f.write(chunk)
-                        zf.write(temp_dec, entry_name)
-                        os.remove(temp_dec)
-                    files_added += 1
-                    added_file_ids.append(file_obj.id)
-                    added_reservations.append((file_obj.id, reserved))
-                except Exception as e:
-                    if reserved:
-                        rollback_reserved_download(file_obj.id, reserved)
-                    skipped_names.append(_zip_skip_entry(entry_name, 'DECRYPTION OR INTEGRITY FAILURE'))
-                    print(f'[BROWSE DOWNLOAD] Error adding {entry_name}: {e}')
-                    continue
-            _write_zip_skip_manifest(zf, skipped_names, used_names)
-
-        # AUDIT FIX H5: do not return a ZIP with zero real files as a clean 200.
-        if files_added == 0:
-            raise RuntimeError('NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
-        
-        # Track download counts: increment root folder + cascade each selected sub-folder
-        try:
-            # AUDIT FIX D8: atomic SQL increment (was a Python read-modify-write
-            # that lost concurrent updates).
-            Folder.query.filter(Folder.id == folder.id).update(
-                {Folder.download_count: db.func.coalesce(Folder.download_count, 0) + 1},
-                synchronize_session=False
-            )
-            db.session.commit()
-            print(f'[BROWSE DOWNLOAD] Incremented download count for root folder {folder.id} to {folder.download_count}')
-        except Exception as e:
-            db.session.rollback()
-            print(f'[BROWSE DOWNLOAD] Warning: Failed to increment root folder download count: {e}')
-        counted_folder_ids = set()
-        for fid in folder_ids:
-            try:
-                fid_int = int(fid)
-            except (ValueError, TypeError):
-                continue
-            if fid_int in counted_folder_ids:
-                continue
-            counted_folder_ids.add(fid_int)
-            # AUDIT FIX P2: only count folders that were actually downloadable.
-            if _shared_subfolder_available(fid_int, folder):
-                increment_folder_download_counts(fid_int)
-        
-        safe_name = secure_filename(folder.name)
-        response = _build_zip_download_response(temp_zip_path, temp_zip_dir, f'{safe_name}_selected.zip',
-                                                added_file_ids, '[BROWSE DOWNLOAD]',
-                                                incomplete_count=len(skipped_names),
-                                                release_zip_reservation=zip_reservation)
-        # Slot ownership now belongs to the response finalizer (AUDIT FIX P11).
-        slot_handed_off = True
-        return response
-    except Exception as e:
-        # AUDIT FIX (finding 1): release member slots reserved by this
-        # build -- see browse_folder_download_subfolder. Failed members were
-        # already rolled back per-member; hand-off hands slots to the finalizer.
-        if not slot_handed_off:
-            for _fid, _res in added_reservations:
-                rollback_reserved_download(_fid, _res)
-        try:
-            shutil.rmtree(temp_zip_dir)
-        except Exception:
-            pass
-        print(f'[BROWSE DOWNLOAD] ZIP error: {e}')
+    safe_name = secure_filename(folder.name)
+    # The slot now belongs to the response (released when the stream ends).
+    response = _zip_stream_response(files_to_download, pre_skipped, f'{safe_name}_selected.zip',
+                                    '[BROWSE DOWNLOAD]', zip_reservation)
+    # AUDIT FIX H5: do not return a ZIP with zero real files as a clean 200.
+    if response is None:
+        print('[BROWSE DOWNLOAD] ZIP error: NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
         abort(500)
-    finally:
-        if not slot_handed_off:
-            _release_zip_slot(zip_reservation)
+
+    # Track download counts: increment root folder + cascade each selected sub-folder
+    try:
+        # AUDIT FIX D8: atomic SQL increment (was a Python read-modify-write
+        # that lost concurrent updates).
+        Folder.query.filter(Folder.id == folder.id).update(
+            {Folder.download_count: db.func.coalesce(Folder.download_count, 0) + 1},
+            synchronize_session=False
+        )
+        db.session.commit()
+        print(f'[BROWSE DOWNLOAD] Incremented download count for root folder {folder.id} to {folder.download_count}')
+    except Exception as e:
+        db.session.rollback()
+        print(f'[BROWSE DOWNLOAD] Warning: Failed to increment root folder download count: {e}')
+    counted_folder_ids = set()
+    for fid in folder_ids:
+        try:
+            fid_int = int(fid)
+        except (ValueError, TypeError):
+            continue
+        if fid_int in counted_folder_ids:
+            continue
+        counted_folder_ids.add(fid_int)
+        # AUDIT FIX P2: only count folders that were actually downloadable.
+        if _shared_subfolder_available(fid_int, folder):
+            increment_folder_download_counts(fid_int)
+    return response

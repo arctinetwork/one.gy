@@ -73,6 +73,61 @@ func RemoteInput(ctx context.Context, env *exec.Env, deviceID string, rootID *in
 	return out, nil
 }
 
+// remoteCache is a RemoteInput and what it was built from.
+type remoteCache struct {
+	key remoteKey
+	rem *reconcile.Remote
+}
+
+type remoteKey struct {
+	gen     int64 // state.NodeGen: cached nodes and verified hashes
+	root    int64
+	hasRoot bool
+	device  string
+	keys    int // which keys decrypt names: master key, key tree, none
+}
+
+// remoteInput is RemoteInput, reused by passes while nothing it was built
+// from changed (a local change, or a round with no remote change, then skips
+// decrypting every name and meta again). Only inputs with every name
+// decrypted are kept, so one that failed is tried again on the next pass.
+func (r *Runner) remoteInput(ctx context.Context, rootID *int64) (*reconcile.Remote, error) {
+	key := remoteKey{gen: state.NodeGen(), device: r.deviceID()}
+	if rootID != nil {
+		key.root, key.hasRoot = *rootID, true
+	}
+	if mk, err := r.env.Exec.Acct.MasterKey(); err == nil {
+		clear(mk)
+	} else if errors.Is(err, account.ErrNeedsUnlock) {
+		key.keys = 1
+	} else {
+		key.keys = 2
+	}
+	if c := r.remote; c != nil && c.key == key {
+		return cloneRemote(c.rem), nil
+	}
+	rem, err := RemoteInput(ctx, r.env.Exec, key.device, rootID)
+	if err != nil {
+		return nil, err
+	}
+	r.remote = nil
+	for i := range rem.Nodes {
+		if !rem.Nodes[i].NameOK {
+			return rem, nil
+		}
+	}
+	r.remote = &remoteCache{key, cloneRemote(rem)}
+	return rem, nil
+}
+
+// cloneRemote copies what a pass may change (trashedBase fills Trashed).
+func cloneRemote(rem *reconcile.Remote) *reconcile.Remote {
+	c := *rem
+	c.Nodes = append([]reconcile.RemoteNode(nil), rem.Nodes...)
+	c.Trashed = nil
+	return &c
+}
+
 // trashedBase fills rem.Trashed: the synced items whose node is not in the
 // subtree but in the one.gy trash (the reconciler restores those).
 func trashedBase(ctx context.Context, db *state.DB, rem *reconcile.Remote, base []*state.SyncedRow) error {

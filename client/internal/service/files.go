@@ -34,19 +34,37 @@ func (s *Service) filesStatus(ctx context.Context, params json.RawMessage) (any,
 	if len(in.Paths) > maxStatusPaths {
 		return nil, validationFailed([]problem{{Code: "invalid", Field: "paths", Message: "at most 1000 paths"}})
 	}
-	syncs, err := s.db.ListSyncs(ctx)
+	syncs, err := s.db.Read().ListSyncs(ctx)
 	if err != nil {
 		return nil, err
 	}
+	type item struct {
+		row *state.SyncRow
+		rel string
+	}
+	found := make([]*item, len(in.Paths))
+	rels := map[string][]string{} // sync id -> paths to look up, in one query per sync
+	for i, p := range in.Paths {
+		if row, rel, ok := syncOf(syncs, p); ok {
+			found[i] = &item{row, rel}
+			rels[row.ID] = append(rels[row.ID], rel)
+		}
+	}
+	bases := map[string]map[string]*state.SyncedRow{}
+	for id, l := range rels {
+		if bases[id], err = s.db.Read().SyncedByPaths(ctx, id, l); err != nil {
+			return nil, err
+		}
+	}
 	issues := map[string]map[string]bool{} // sync id -> issue paths and their folders, loaded once
 	items := make([]map[string]string, 0, len(in.Paths))
-	for _, p := range in.Paths {
+	for i, p := range in.Paths {
 		st := "none"
-		if row, rel, ok := syncOf(syncs, p); ok {
-			if issues[row.ID] == nil {
-				issues[row.ID] = s.issuePaths(ctx, row.ID)
+		if it := found[i]; it != nil {
+			if issues[it.row.ID] == nil {
+				issues[it.row.ID] = s.issuePaths(ctx, it.row.ID)
 			}
-			st = s.itemState(ctx, row, rel, issues[row.ID])
+			st = s.itemState(it.row, it.rel, issues[it.row.ID], bases[it.row.ID][it.rel])
 		}
 		items = append(items, map[string]string{"path": p, "state": st})
 	}
@@ -87,7 +105,7 @@ func relIn(root, abs string, caseSensitive bool) (string, bool) {
 // issuePaths: the paths of a sync's open issues and every folder above them.
 func (s *Service) issuePaths(ctx context.Context, syncID string) map[string]bool {
 	out := map[string]bool{}
-	rows, err := s.db.OpenIssues(ctx, syncID)
+	rows, err := s.db.Read().OpenIssues(ctx, syncID)
 	if err != nil {
 		return out
 	}
@@ -100,7 +118,8 @@ func (s *Service) issuePaths(ctx context.Context, syncID string) map[string]bool
 	return out
 }
 
-func (s *Service) itemState(ctx context.Context, row *state.SyncRow, rel string, issues map[string]bool) string {
+// itemState: base is the item's synced row (nil = none).
+func (s *Service) itemState(row *state.SyncRow, rel string, issues map[string]bool, base *state.SyncedRow) string {
 	if rel == ".onegy" || strings.HasPrefix(rel, ".onegy/") {
 		return "none"
 	}
@@ -127,8 +146,7 @@ func (s *Service) itemState(ctx context.Context, row *state.SyncRow, rel string,
 		}
 		return "synced"
 	}
-	base, err := s.db.SyncedByPath(ctx, row.ID, rel)
-	if err != nil || base == nil {
+	if base == nil {
 		if busy || row.Paused {
 			return waiting // new and not planned yet, or waiting for the resume
 		}
@@ -240,7 +258,7 @@ func (s *Service) filesChanged(syncID string) {
 }
 
 func (s *Service) sendFiles(syncID string) {
-	if row, err := s.db.GetSync(context.Background(), syncID); err == nil && row != nil {
+	if row, err := s.db.Read().GetSync(context.Background(), syncID); err == nil && row != nil {
 		s.rpc.Broadcast("files", map[string]string{"sync_id": syncID, "root": row.LocalRoot})
 	}
 }

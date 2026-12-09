@@ -26,6 +26,7 @@ MONITOR_STATE_LOCK_TIMEOUT = 20.0
 _MONITOR_KINDS = ('file', 'note', 'thumbnail')
 _monitor_cache = {'at': 0.0, 'state': None}
 _monitor_cache_lock = threading.Lock()
+_monitor_schema_cache = {}
 
 
 def _epoch(dt):
@@ -107,6 +108,19 @@ def _backup_run_dict(run):
             'error': run.error}
 
 
+def _monitor_schema_state():
+    """Missing unique indexes and unwidened columns, reflected once per process:
+    the schema only changes in db-upgrade, which runs before gunicorn binds."""
+    cached = _monitor_schema_cache.get('state')
+    if cached is None:
+        cached = {
+            'missing_unique_indexes': _missing_unique_indexes(),
+            'unwidened_columns': [f'{table.name}.{column.name}' for table, column in _unwidened_longtext_columns()],
+        }
+        _monitor_schema_cache['state'] = cached
+    return cached
+
+
 def _build_monitor_state():
     now = datetime.now(timezone.utc)
     state = {'at': int(now.timestamp())}
@@ -176,8 +190,9 @@ def _build_monitor_state():
         'cleanup': {'last': int(_load_job_timestamp('last_cleanup_at')), 'interval': 300},
     }
     state['backups'] = _collect_backup_state()
-    state['missing_unique_indexes'] = _missing_unique_indexes()
-    state['unwidened_columns'] = [f'{table.name}.{column.name}' for table, column in _unwidened_longtext_columns()]
+    schema = _monitor_schema_state()
+    state['missing_unique_indexes'] = list(schema['missing_unique_indexes'])
+    state['unwidened_columns'] = list(schema['unwidened_columns'])
     try:
         disk = shutil.disk_usage(app.config['UPLOAD_FOLDER'])
         state['disk'] = {'total': int(disk.total), 'free': int(disk.free)}
@@ -192,10 +207,18 @@ def _build_monitor_state():
 
 
 def _monitor_state(max_age=MONITOR_STATE_TTL_SECONDS):
-    """Cached state; one rebuild at a time per worker (others wait briefly)."""
-    # AUDIT FIX E9: a rebuild wedged in the DB must not pin every caller;
-    # past the timeout serve the cached state, or raise into the caller's 503.
-    if not _monitor_cache_lock.acquire(timeout=MONITOR_STATE_LOCK_TIMEOUT):
+    """Cached state; one rebuild at a time per worker. While it runs, other
+    callers get the previous state at once; only a caller with nothing cached,
+    or one that asks for a fresh state (max_age=0), waits."""
+    cached = _monitor_cache['state']
+    if cached is not None and time.monotonic() - _monitor_cache['at'] < max_age:
+        return cached
+    if cached is not None and max_age > 0:
+        if not _monitor_cache_lock.acquire(blocking=False):
+            return cached
+    elif not _monitor_cache_lock.acquire(timeout=MONITOR_STATE_LOCK_TIMEOUT):
+        # AUDIT FIX E9: a rebuild wedged in the DB must not pin every caller;
+        # past the timeout serve the cached state, or raise into the caller's 503.
         if _monitor_cache['state'] is None:
             raise RuntimeError('MONITORING STATE REBUILD TIMED OUT')
         print('[METRICS] Monitoring state rebuild lock timed out; serving the cached state')

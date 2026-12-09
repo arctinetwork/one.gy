@@ -63,6 +63,11 @@ class _StorageManagerInit:
         # {local_path: (stat signature, expected checksum)} of local payloads
         # whose full SHA-256 already matched; see _verify_local_file_integrity.
         self._local_integrity_cache = {}
+        # {local_path: None} of payloads whose verdict was dropped (a stream
+        # caught a mismatch, a scrub or replication re-check, ...): the next
+        # get_file_path(verify_hash=False) hashes them in full, so a bad local
+        # copy fails over to a healthy replica instead of being served again.
+        self._local_integrity_suspect = {}
         self._local_integrity_cache_lock = threading.Lock()
 
     def _backend_state_snapshot(self):
@@ -90,6 +95,8 @@ class _StorageManagerInit:
                 backend._close()
             except Exception:
                 pass
+            # Per-thread connections in use close when their operation ends.
+            backend.close_all_threads()
 
     def _inflight_remote_disk_id(self, category, item_id):
         """Canonical remote object name for the in-flight guard key. Files store

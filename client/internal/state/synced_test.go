@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -86,5 +87,33 @@ func TestSubtreeNodesSkipsTrashed(t *testing.T) {
 	}
 	if ns, _ = db.SubtreeNodes(ctx, nil); len(ns) != 2 {
 		t.Fatalf("drive subtree %d", len(ns))
+	}
+}
+
+func TestSyncedByPathsBatches(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "engine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.PutSync(ctx, &SyncRow{ID: "s", Name: "S", LocalRoot: "/x", Type: "two_way", Encryption: "e2ee", Config: "{}", State: "scanning", CreatedAt: "t"})
+	var paths []string
+	db.Tx(ctx, func(tx *sql.Tx) error {
+		for i := 0; i < 1200; i++ {
+			p := "d/" + strconv.Itoa(i)
+			paths = append(paths, p, p+"-missing")
+			if err := PutSynced(tx, &SyncedRow{SyncID: "s", RelPath: p, Kind: "file", Size: int64(i)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	got, err := db.SyncedByPaths(ctx, "s", paths)
+	if err != nil || len(got) != 1200 {
+		t.Fatalf("rows %d %v", len(got), err)
+	}
+	if r := got["d/1199"]; r == nil || r.Size != 1199 || got["d/1199-missing"] != nil {
+		t.Fatalf("row %+v", r)
 	}
 }

@@ -509,6 +509,48 @@ func TestPool(t *testing.T) {
 	}
 }
 
+// Preparing takes no transfer slot (as many prepare at once as there are
+// slots); a prepared transfer queues again for one, and Release hands a slot
+// on while the transfer finishes locally.
+func TestPoolPrepareAndRelease(t *testing.T) {
+	p := NewPool()
+	p.SetLimits(1, 1, 0, 0)
+	ctx := context.Background()
+	a, _ := p.Begin(ctx, "", Up, "a", 10, false, nil)
+	b, _ := p.Begin(ctx, "", Up, "b", 10, false, nil)
+	c, _ := p.Begin(ctx, "", Up, "c", 10, false, nil)
+	if err := a.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if b.Prepare(short) == nil {
+		t.Fatal("two prepare at once with one slot")
+	}
+	if err := c.Start(ctx); err != nil {
+		t.Fatal("preparing held the transfer slot")
+	}
+	started := make(chan struct{})
+	go func() { a.Start(ctx); close(started) }()
+	time.Sleep(50 * time.Millisecond)
+	if v := p.List(TQueued); len(v) != 2 || v[0].Phase != "" {
+		t.Fatalf("prepared transfer not queued again: %+v", v)
+	}
+	c.Release()
+	<-started
+	if v := p.List(TActive); len(v) != 2 {
+		t.Fatalf("released transfer left the active list: %+v", v)
+	}
+	c.Finish(nil)
+	a.Finish(nil)
+	b.Finish(context.Canceled)
+	d, _ := p.Begin(ctx, "", Up, "d", 10, false, nil)
+	e, _ := p.Begin(ctx, "", Up, "e", 10, false, nil)
+	if d.Prepare(ctx) != nil || e.Start(ctx) != nil {
+		t.Fatal("slots or preparing places leaked")
+	}
+}
+
 // A transfer says what it is doing: its phase, why it waits, and that it
 // stopped moving; a sync's moved bytes count while it is under way.
 func TestTransferStatus(t *testing.T) {

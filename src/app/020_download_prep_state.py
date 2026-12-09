@@ -815,13 +815,13 @@ _ZIP_DOWNLOAD_MAX_BYTES = int(os.environ.get('ZIP_DOWNLOAD_MAX_BYTES', str(20 * 
 _ZIP_DOWNLOAD_MAX_CONCURRENT = int(os.environ.get('ZIP_DOWNLOAD_MAX_CONCURRENT', '4'))
 _ZIP_DOWNLOAD_MAX_CONCURRENT_PER_IP = 1
 _ZIP_DOWNLOAD_MAX_CONCURRENT_PER_USER = 2
-# AUDIT FIX P11: a ZIP build materialises the FULL archive plus one decrypted
-# member on disk before a single byte is streamed, and the concurrency slot used
+# AUDIT FIX P11: a ZIP build used to materialise the FULL archive plus one decrypted
+# member on disk before a single byte was streamed, and the concurrency slot used
 # to be released in the view's `finally` -- i.e. when the view RETURNED the
 # streaming response, before transmission. Completed-but-unstreamed archives
 # therefore piled up on disk while fresh builds were admitted. Two changes:
 # (1) the slot is now held until the response has actually been streamed and its
-# temp tree removed (see _build_zip_download_response), and (2) every build
+# temp tree removed (see _zip_stream_response), and (2) every build
 # reserves its estimated disk footprint so concurrent builds cannot each
 # independently conclude there is enough free space.
 _ZIP_DOWNLOAD_FREE_SPACE_RESERVE = int(os.environ.get('ZIP_DOWNLOAD_FREE_SPACE_RESERVE', str(5 * 1024 * 1024 * 1024)))
@@ -950,11 +950,10 @@ def _active_zip_reservations_locked(reservations):
 def _zip_entry_sizes(files_to_zip):
     """Yield the logical size of each ZIP member.
 
-    `files_to_zip` is a list of tuples whose third element is the File ORM
-    object (the existing layout used by all callers)."""
+    `files_to_zip` is a list of (zip_path, File) pairs."""
     for entry in files_to_zip:
         try:
-            file_obj = entry[2]
+            file_obj = entry[1]
         except (IndexError, TypeError):
             continue
         try:
@@ -985,17 +984,10 @@ def _enforce_zip_limits(files_to_zip):
 
 
 def _zip_build_estimate_bytes(files_to_zip):
-    """AUDIT FIX P11: estimated PEAK on-disk footprint of a ZIP build -- the
-    stored archive (ZIP_STORED, so roughly the sum of member sizes) plus the
-    single largest member, which is decrypted into its own temp file before
-    being added."""
-    total = 0
-    largest = 0
-    for size in _zip_entry_sizes(files_to_zip):
-        total += size
-        if size > largest:
-            largest = size
-    return total + largest
+    """AUDIT FIX P11: estimated PEAK on-disk footprint of a ZIP build. The
+    archive streams and members decrypt straight into it, so what can land on
+    disk is one remote member staged into the local cache: the largest one."""
+    return max(_zip_entry_sizes(files_to_zip), default=0)
 
 
 def _free_disk_bytes():

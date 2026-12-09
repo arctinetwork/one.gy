@@ -75,6 +75,7 @@ func (s *DB) SignOutAccount(ctx context.Context) error {
 		if _, err := tx.Exec(`DELETE FROM key_pool`); err != nil {
 			return err
 		}
+		nodeGen.Add(1)
 		_, err := tx.Exec(`DELETE FROM remote_node`)
 		return err
 	})

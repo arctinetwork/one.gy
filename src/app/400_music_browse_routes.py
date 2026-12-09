@@ -360,7 +360,7 @@ def _music_build_artists(conn):
 
 
 def _music_build_search_songs(conn):
-    """Every available song as (row, artist names, artist dicts), for search."""
+    """Every available song as (row, artist dicts, _music_search_text), for search."""
     all_songs = conn.execute(f'''
         SELECT s.id, s.title, s.duration_ms, s.track_number, s.album_id,
                a.name as album_name, a.cover_path
@@ -381,7 +381,8 @@ def _music_build_search_songs(conn):
         song_artist_objs.setdefault(sid, []).append({
             'id': row['artist_id'], 'name': row['artist_name'], 'role': row['role']
         })
-    return [(s, ' '.join(song_artist_names.get(s['id'], [])), song_artist_objs.get(s['id'], []))
+    return [(s, song_artist_objs.get(s['id'], []),
+             _music_search_text(s['title'] or '', ' '.join(song_artist_names.get(s['id'], [])), s['album_name'] or ''))
             for s in all_songs]
 
 
@@ -708,8 +709,8 @@ def music_api_search():
         return jsonify({'songs': [], 'albums': [], 'artists': []})
     # Scored against cached library snapshots; covers (a stat per song) only for the kept 30.
     scored_songs = []
-    for s, artist_str, song_artists in _music_catalog('search_songs', _music_build_search_songs)[1]:
-        score = _music_search_score(tokens, s['title'] or '', artist_str, s['album_name'] or '')
+    for s, song_artists, text in _music_catalog('search_songs', _music_build_search_songs)[1]:
+        score = _music_search_score(tokens, text)
         if score > 0:
             scored_songs.append((score, s, song_artists))
     scored_songs.sort(key=lambda x: x[0], reverse=True)
@@ -726,8 +727,9 @@ def music_api_search():
         })
     # Albums and artists in id order, as the per-request queries returned them.
     matched_albums = sorted(
-        (a for a in _music_catalog('albums', _music_build_albums)[1]
-         if all(t in f"{a['name']} {' '.join(x['name'] for x in a['artists'])}".lower() for t in tokens)),
+        (a for a, text in _music_catalog_search(
+            'albums', _music_build_albums, lambda a: f"{a['name']} {' '.join(x['name'] for x in a['artists'])}")
+         if all(t in text for t in tokens)),
         key=lambda a: a['id'])
     album_results = [{
         'id': a['id'], 'name': a['name'], 'year': a['year'],
@@ -737,7 +739,8 @@ def music_api_search():
         'artists': [{'name': x['name']} for x in a['artists']],
     } for a in matched_albums[:10]]
     matched_artists = sorted(
-        (ar for ar in _music_catalog('artists', _music_build_artists)[1] if _music_fuzzy_match(tokens, ar['name'])),
+        (ar for ar, text in _music_catalog_search('artists', _music_build_artists, lambda ar: ar['name'])
+         if all(t in text for t in tokens)),
         key=lambda ar: ar['id'])
     return jsonify({
         'songs': song_results,

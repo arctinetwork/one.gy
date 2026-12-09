@@ -323,6 +323,7 @@ def bulk_delete():
                     Folder.is_trashed == False,
                 ).all()
                 selected_folder_ids = {folder.id for folder in folders_to_trash}
+                user_live_folders = Folder.query.filter_by(user_id=user.id, is_trashed=False).all() if folders_to_trash else []
                 for folder in folders_to_trash:
                     # Already trashed with, or about to be trashed by, a selected ancestor.
                     if folder.is_trashed:
@@ -332,7 +333,7 @@ def bulk_delete():
                         continue
                     if folder.parent_id:
                         affected_folder_ids.add(folder.parent_id)
-                    trash_folder_recursive(folder.id)
+                    trash_folder_recursive(folder.id, user_folders=user_live_folders)
                     # Detach top-level folder from parent so it doesn't show in file browser
                     folder.parent_id = None
                     deleted_folders += 1
@@ -430,12 +431,21 @@ def bulk_move():
 
         # Move folders
         from types import SimpleNamespace
+        folder_ids_int = []
         for fid in folder_ids:
             try:
-                fid = int(fid)
+                folder_ids_int.append(int(fid))
             except (TypeError, ValueError):
                 continue
-            folder = Folder.query.filter_by(id=fid, user_id=user.id, is_trashed=False).first()
+        folders_by_id = {}
+        if folder_ids_int:
+            folders_by_id = {f.id: f for f in Folder.query.filter(
+                Folder.id.in_(folder_ids_int),
+                Folder.user_id == user.id,
+                Folder.is_trashed == False,
+            ).all()}
+        for fid in folder_ids_int:
+            folder = folders_by_id.get(fid)
             if not folder:
                 skipped.append({'type': 'folder', 'id': fid, 'reason': 'not_found'})
                 continue
@@ -480,8 +490,15 @@ def bulk_move():
             if target_folder_id is not None:
                 target_ancestor_ids.add(fid)
         # Move files
+        files_by_id = {}
+        if file_ids:
+            files_by_id = {f.id: f for f in File.query.filter(
+                File.id.in_(file_ids),
+                File.registered_user_id == user.id,
+                File.is_trashed == False,
+            ).all()}
         for file_id in file_ids:
-            file = File.query.filter_by(id=file_id, registered_user_id=user.id, is_trashed=False).first()
+            file = files_by_id.get(str(file_id))
             if file:
                 if file.folder_id:
                     affected_folder_ids.add(file.folder_id)

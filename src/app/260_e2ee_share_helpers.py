@@ -24,8 +24,13 @@ def guest_files():
 
     return render_template('guest_files.html', files=user_files)
 
-def encrypt_file_chunked(input_path, output_path, file_id=None):
+def encrypt_file_chunked(input_path, output_path, file_id=None, input_size=None):
     """Encrypt a large file in chunks to avoid memory issues.
+
+    input_path may also be an open binary reader of input_size bytes whose
+    read(n) returns n bytes until the end (the chunk boundaries are part of the
+    payload format), e.g. upload parts read in sequence without first joining
+    them into one plaintext copy.
     
     Uses 8MB chunks for optimal CPU cache performance (~2x faster than 64MB).
     If file_id is provided, reports progress via the upload progress tracker
@@ -39,7 +44,9 @@ def encrypt_file_chunked(input_path, output_path, file_id=None):
     The digests are byte-identical to hashing the files separately.
     """
     chunk_size = 8 * 1024 * 1024  # 8MB chunks - better CPU cache utilization than 64MB
-    file_size = os.path.getsize(input_path)
+    from contextlib import nullcontext
+    is_reader = hasattr(input_path, 'read')
+    file_size = int(input_size or 0) if is_reader else os.path.getsize(input_path)
     total_chunks = max(1, (file_size + chunk_size - 1) // chunk_size)
     chunk_num = 0
     bytes_processed = 0
@@ -47,7 +54,8 @@ def encrypt_file_chunked(input_path, output_path, file_id=None):
     last_progress_update = 0
     plain_hasher = hashlib.sha256()
     payload_hasher = hashlib.sha256()
-    with open(input_path, 'rb') as infile, open(output_path, 'wb') as outfile:
+    with (nullcontext(input_path) if is_reader else open(input_path, 'rb')) as infile, \
+            open(output_path, 'wb') as outfile:
         while True:
             chunk = infile.read(chunk_size)
             if not chunk:

@@ -587,3 +587,71 @@ func TestModel(t *testing.T) {
 		}
 	}
 }
+
+// A pass reuses the decrypted remote input until a cached node or hash
+// changes; a change pulled from one.gy shows up in the next one.
+func TestRemoteInputReusedUntilNodesChange(t *testing.T) {
+	ctx := context.Background()
+	srv := fakeserver.New(t, "u", "pw")
+	root := srv.AddFolder(nil, "Sync")
+	srv.AddFile(&root, "a.txt", []byte("a"))
+	d := newDevice(t, srv, "A", root, nil)
+	if err := d.pass(); err != nil {
+		t.Fatal(err)
+	}
+	first, err := d.run.remoteInput(ctx, &root)
+	if err != nil || d.run.remote == nil || len(first.Nodes) != 1 {
+		t.Fatalf("input %+v %v", first, err)
+	}
+	cached := d.run.remote
+	first.Nodes[0].Name = "changed by the pass"
+	again, _ := d.run.remoteInput(ctx, &root)
+	if d.run.remote != cached || again.Nodes[0].Name != "a.txt" {
+		t.Fatal("unchanged nodes were decrypted again, or a pass's edit leaked into the cache")
+	}
+	srv.AddFile(&root, "b.txt", []byte("b"))
+	if _, err := d.run.env.Exec.Tree.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if next, _ := d.run.remoteInput(ctx, &root); len(next.Nodes) != 2 {
+		t.Fatalf("new node missing: %+v", next.Nodes)
+	}
+}
+
+// New local folders go up a level at a time on several workers: every
+// folder lands under its parent, once, with its key tree wrap.
+func TestCreateRemoteDirsByLevel(t *testing.T) {
+	srv := fakeserver.New(t, "u", "pw")
+	root := srv.AddFolder(nil, "Sync")
+	d := newDevice(t, srv, "A", root, nil)
+	d.run.Workers = 4
+	want := map[string]bool{}
+	for _, a := range []string{"a", "b", "c", "d", "e"} {
+		for _, b := range []string{"", "/x", "/y", "/x/1", "/x/2"} {
+			os.MkdirAll(filepath.Join(d.root, a+b), 0o755)
+			want[a+b] = true
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if err := d.pass(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := map[string]int{}
+	for _, e := range srv.Snapshot(&root) {
+		if e.Kind == "folder" && !e.Trashed {
+			got[e.Path]++
+		}
+	}
+	for p := range want {
+		if got[p] != 1 {
+			t.Fatalf("%s on one.gy %d times (all: %v)", p, got[p], got)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("extra folders: %v", got)
+	}
+	if issues, _ := d.db.OpenIssues(context.Background(), d.syncID); len(issues) != 0 {
+		t.Fatalf("issues: %+v", issues[0])
+	}
+}

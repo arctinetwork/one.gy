@@ -1,3 +1,12 @@
+_STAGE_DELETE_IN_CHUNK = 500
+
+
+def _in_chunks(values, size=_STAGE_DELETE_IN_CHUNK):
+    """Slices of values short enough for one IN (...) list."""
+    values = list(values)
+    return [values[i:i + size] for i in range(0, len(values), size)]
+
+
 class _StorageManagerFiles:
 
     def _require_local_backend(self):
@@ -510,8 +519,12 @@ class _StorageManagerFiles:
         transaction-unsafe: a raised query error leaves the session in an aborted
         state while the loop kept issuing further deletes on it. Failures now
         propagate so the caller's transaction rolls back and the delete is
-        retried, exactly like the other three delete paths."""
+        retried, exactly like the other three delete paths.
+
+        The tombstones and replica-row deletes for all keys are staged together
+        (_stage_remote_deletes), not one _queue_remote_delete per key."""
         local_targets = []
+        staged_keys = []
         for key in delete_keys or []:
             if key is None:
                 continue
@@ -530,31 +543,95 @@ class _StorageManagerFiles:
             except ValueError as _ve:
                 print(f'[STORAGE] Refusing to stage delete for {category}/{object_id!r}: {_ve}')
                 continue
-            try:
-                # Queue remote tombstone + delete replica tracking rows WITHOUT
-                # committing -- the caller's commit makes it atomic with the
-                # metadata-row deletion.
-                self._queue_remote_delete(category, object_id)
-                if category == 'files':
-                    fid = object_id[:-4] if object_id.endswith('.enc') else object_id
-                    FileReplica.query.filter_by(file_id=fid).delete()
-                    ThumbnailReplica.query.filter_by(file_id=fid).delete()
-                elif category == 'thumbnails':
-                    base = object_id.rsplit('.', 1)[0] if '.' in object_id else object_id
-                    ttype = 'e2e' if object_id.endswith('.e2e') else 'jpg'
-                    ThumbnailReplica.query.filter_by(file_id=base, thumb_type=ttype).delete()
-                elif category == 'notes':
-                    NoteReplica.query.filter_by(note_id=object_id).delete()
-                local_targets.append((category, object_id))
-            except Exception as e:
-                # AUDIT FIX (swallowed staging failures): PROPAGATE. The delete
-                # intent was not durably staged, so the caller MUST roll back
-                # rather than commit a metadata deletion whose payload can never
-                # be reclaimed.
-                print(f'[ERROR] Failed to stage payload delete for {category}/{object_id}; '
-                      f'aborting so the caller rolls back instead of orphaning the remote payload: {e}')
-                raise
+            staged_keys.append((category, object_id))
+            local_targets.append((category, object_id))
+        if not staged_keys:
+            return local_targets
+        try:
+            # Queue remote tombstones + delete replica tracking rows WITHOUT
+            # committing -- the caller's commit makes it atomic with the
+            # metadata-row deletion.
+            self._stage_remote_deletes(list(dict.fromkeys(staged_keys)))
+        except Exception as e:
+            # AUDIT FIX (swallowed staging failures): PROPAGATE. The delete
+            # intent was not durably staged, so the caller MUST roll back
+            # rather than commit a metadata deletion whose payload can never
+            # be reclaimed.
+            print(f'[ERROR] Failed to stage payload deletes for {len(staged_keys)} keys '
+                  f'(first {staged_keys[0][0]}/{staged_keys[0][1]}); '
+                  f'aborting so the caller rolls back instead of orphaning the remote payload: {e}')
+            raise
         return local_targets
+
+    def _stage_remote_deletes(self, keys):
+        """_queue_remote_delete plus the replica-row deletes for many validated
+        (category, object_id) keys at once: one node lookup, one generation
+        SELECT per model and chunked IN-list statements instead of ~5 round trips
+        per key. Same semantics, including that every failure propagates."""
+        target_node_ids = self._remote_delete_target_node_ids()
+        if target_node_ids:
+            generations = self._capture_delete_generations(keys)
+            now = datetime.now(timezone.utc)
+            target_json = json.dumps(target_node_ids)
+            db.session.execute(db.insert(PendingRemoteDelete), [{
+                'category': category,
+                'file_id': object_id,
+                'target_node_ids': target_json,
+                'deleted_node_ids': json.dumps([]),
+                'created_at': now,
+                'generation': generations.get((category, object_id)),
+            } for category, object_id in keys])
+        file_ids, thumb_ids, note_ids = [], {'jpg': [], 'e2e': []}, []
+        for category, object_id in keys:
+            if category == 'files':
+                file_ids.append(object_id[:-4] if object_id.endswith('.enc') else object_id)
+            elif category == 'thumbnails':
+                base = object_id.rsplit('.', 1)[0] if '.' in object_id else object_id
+                thumb_ids['e2e' if object_id.endswith('.e2e') else 'jpg'].append(base)
+            elif category == 'notes':
+                note_ids.append(object_id)
+        for chunk in _in_chunks(file_ids):
+            FileReplica.query.filter(FileReplica.file_id.in_(chunk)).delete()
+            ThumbnailReplica.query.filter(ThumbnailReplica.file_id.in_(chunk)).delete()
+        for ttype, bases in thumb_ids.items():
+            for chunk in _in_chunks(bases):
+                ThumbnailReplica.query.filter(
+                    ThumbnailReplica.file_id.in_(chunk), ThumbnailReplica.thumb_type == ttype).delete()
+        for chunk in _in_chunks(note_ids):
+            NoteReplica.query.filter(NoteReplica.note_id.in_(chunk)).delete()
+
+    def _capture_delete_generations(self, keys):
+        """_capture_delete_generation for many keys: {(category, object_id): marker}.
+        One IN-list SELECT per model puts the live rows in the identity map, so
+        _current_delete_generation answers each key without a query; a key
+        whose row did not load has no live row (marker None), which is what a
+        single lookup would answer. Errors propagate."""
+        file_ids, note_ids = set(), set()
+        for category, object_id in keys:
+            if category == 'files':
+                file_ids.add(object_id[:-4] if object_id.endswith('.enc') else object_id)
+            elif category == 'thumbnails':
+                file_ids.add(object_id.rsplit('.', 1)[0] if '.' in object_id else object_id)
+            elif category == 'notes':
+                note_ids.add(object_id)
+        live_files, live_notes = set(), set()
+        with db.session.no_autoflush:
+            for chunk in _in_chunks(sorted(file_ids)):
+                live_files.update(row.id for row in File.query.filter(File.id.in_(chunk)).options(
+                    db.defer(File.thumbnail_data), db.defer(File.encrypted_thumbnail_data)).all())
+            for chunk in _in_chunks(sorted(note_ids)):
+                live_notes.update(row.id for row in Note.query.filter(Note.id.in_(chunk)).all())
+            generations = {}
+            for category, object_id in keys:
+                if category == 'notes':
+                    live = object_id in live_notes
+                elif category == 'files':
+                    live = (object_id[:-4] if object_id.endswith('.enc') else object_id) in live_files
+                else:
+                    live = (object_id.rsplit('.', 1)[0] if '.' in object_id else object_id) in live_files
+                generations[(category, object_id)] = (
+                    self._current_delete_generation(category, object_id) if live else None)
+            return generations
 
     def purge_staged_locals(self, local_targets):
         """Remove local disk payloads for keys staged by stage_payload_deletes(),

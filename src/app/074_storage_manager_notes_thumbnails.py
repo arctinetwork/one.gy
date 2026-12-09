@@ -350,14 +350,15 @@ class _StorageManagerNotesThumbnails:
             if local_node_id is not None and replica.node_id == local_node_id:
                 continue
             try:
-                if not self._remote_exists_verified(backend, 'notes', note_id):
+                remote_info = self._remote_stat(backend, 'notes', note_id)
+                if not remote_info['exists']:
                     self._mark_replica_verification_error(
                         replica,
                         f'VERIFICATION FAILED DURING REMOTE READ: notes/{note_id} MISSING ON NODE {replica.node_id}'
                     )
                     continue
+                remote_size = remote_info['size']
                 if expected_size is not None:
-                    remote_size = backend.size('notes', note_id)
                     if remote_size is None:
                         print(f'[STORAGE] Skipping remote read of notes/{note_id} from node {replica.node_id}: remote size unavailable')
                         continue
@@ -371,7 +372,8 @@ class _StorageManagerNotesThumbnails:
                     return backend.get_path('notes', note_id)
                 # No remote sha256sum: the stage re-hashes the fetched bytes (see get_file_path).
                 if self._stage_remote_into_cache(backend, 'notes', note_id, cache_path,
-                                                 expected_size, note_checksum, f'notes/{note_id}'):
+                                                 expected_size, note_checksum, f'notes/{note_id}',
+                                                 known_size=remote_size):
                     return cache_path
                 self._mark_replica_verification_error(
                     replica,
@@ -742,7 +744,7 @@ class _StorageManagerNotesThumbnails:
             if local_exists:
                 local_thumb_path = local_backend.get_path('thumbnails', thumb_id)
                 if not expected_checksum or self._cache_payload_valid(
-                    local_thumb_path, None, expected_checksum, f'thumbnails/{thumb_id}'
+                    local_thumb_path, None, expected_checksum, f'thumbnails/{thumb_id}', remember=True
                 ):
                     return local_backend.get_data('thumbnails', thumb_id)
                 print(f'[STORAGE] Local thumbnail {thumb_id} failed checksum validation; attempting remote failover')
@@ -771,27 +773,35 @@ class _StorageManagerNotesThumbnails:
                 if self._cache_expectations_known(expected_size, expected_checksum):
                     self._discard_cache_payload(cache_path)
 
-            # 3. Fetch from a remote backend into cache
-            for nid, backend in backends.items():
-                if nid == local_node_id:
+            # 3. Fetch into cache from a remote node holding a synced replica
+            synced_replicas = ThumbnailReplica.query.filter(
+                ThumbnailReplica.file_id == file_id,
+                ThumbnailReplica.thumb_type == thumb_type,
+                ThumbnailReplica.status == 'synced',
+            ).order_by(ThumbnailReplica.verified_at.desc(), ThumbnailReplica.id.desc()).all()
+            for replica in self._order_read_replicas(synced_replicas):
+                nid = replica.node_id
+                backend = backends.get(nid)
+                if backend is None or nid == local_node_id:
                     continue
                 try:
-                    if not backend.exists('thumbnails', thumb_id):
+                    remote_info = self._remote_stat(backend, 'thumbnails', thumb_id)
+                    if not remote_info['exists']:
                         continue
-                    remote_size = backend.size('thumbnails', thumb_id)
+                    remote_size = remote_info['size']
                     if expected_size is not None and remote_size is not None:
                         if int(remote_size) != int(expected_size):
                             print(f'[STORAGE] Thumbnail size mismatch on node {nid} for {thumb_id}')
                             continue
                     # No remote sha256sum: the stage re-hashes the fetched bytes (see get_file_path).
                     if self._stage_remote_into_cache(backend, 'thumbnails', thumb_id, cache_path,
-                                                     expected_size, expected_checksum, f'thumbnails/{thumb_id}'):
+                                                     expected_size, expected_checksum, f'thumbnails/{thumb_id}',
+                                                     known_size=remote_size):
                         with open(cache_path, 'rb') as f:
                             return f.read()
                     if expected_checksum:
                         self._mark_replica_verification_error(
-                            ThumbnailReplica.query.filter_by(file_id=file_id, thumb_type=thumb_type, node_id=nid).first(),
-                            f'THUMBNAIL DOWNLOADED CHECKSUM MISMATCH ON NODE {nid}'
+                            replica, f'THUMBNAIL DOWNLOADED CHECKSUM MISMATCH ON NODE {nid}'
                         )
                 except Exception as e:
                     print(f'[STORAGE] Failed to fetch thumbnail {thumb_id} from node {nid}: {e}')

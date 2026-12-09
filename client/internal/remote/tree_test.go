@@ -209,3 +209,31 @@ func TestSnapshotPageTokenCycle(t *testing.T) {
 		t.Fatal("snapshot pages forever")
 	}
 }
+
+// Only changes the key tree does not cover yet call for a Backfill; the
+// echo of the Backfill's own writes does not.
+func TestWrapsDue(t *testing.T) {
+	ctx := context.Background()
+	tree, srv, _ := setup(t)
+	work := srv.AddFolder(nil, "Work")
+	srv.AddFile(&work, "a.txt", []byte("a"))
+	if _, err := tree.Sync(ctx); err != nil || !tree.WrapsDue() {
+		t.Fatalf("snapshot: due %v %v", tree.WrapsDue(), err)
+	}
+	if n, err := tree.Backfill(ctx, []*int64{nil}); err != nil || n == 0 || tree.WrapsDue() {
+		t.Fatalf("backfill %d %v due %v", n, err, tree.WrapsDue())
+	}
+	if _, err := tree.Sync(ctx); err != nil || tree.WrapsDue() {
+		t.Fatalf("the backfill's own writes made it due again: %v", err)
+	}
+	srv.AddFile(&work, "b.txt", []byte("b")) // website upload: no tree wrap
+	if _, err := tree.Sync(ctx); err != nil || !tree.WrapsDue() {
+		t.Fatalf("website file: due %v %v", tree.WrapsDue(), err)
+	}
+	if n, err := tree.Backfill(ctx, []*int64{nil}); err != nil || n != 1 {
+		t.Fatalf("second backfill %d %v", n, err)
+	}
+	if _, err := tree.FolderKey(ctx, work); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -213,7 +213,8 @@ def upload():
         else:
             temp_dir = tempfile.mkdtemp(prefix=f'upload_{file_id}_', dir=app.config['UPLOAD_FOLDER'])
         
-        saved_file_paths, individual_file_sizes, total_files, total_size = _save_upload_parts(files, temp_dir, is_e2e)
+        saved_file_paths, individual_file_sizes, total_files, total_size, e2e_sha256 = _save_upload_parts(
+            files, temp_dir, is_e2e)
 
         # AUDIT FIX (upload/download integrity): Werkzeug stops parsing when the
         # stream ends and only appends a FileStorage once its CLOSING boundary
@@ -251,14 +252,6 @@ def upload():
                     'error': f'File too large. Maximum temp upload size is {temp_limit_gb:.1f}GB.'
                 }), 413
 
-        # Check storage limit for registered users
-        if registered_user:
-            if not registered_user.has_storage_available(total_size):
-                clear_upload_progress(progress_id)
-                return jsonify({
-                    'error': f'Storage limit exceeded. You have {registered_user.get_storage_remaining_gb():.2f}GB remaining.'
-                }), 413
-
         temp_encrypted_path = os.path.join(temp_dir, encrypted_filename)
 
         upload_content_hash = None  # SHA-256 integrity hash computed during upload
@@ -283,8 +276,9 @@ def upload():
             elif os.path.getsize(temp_encrypted_path) < _E2EE_GCM_TAG_SIZE:
                 return jsonify({'error': 'LEGACY E2EE PAYLOAD IS TOO SHORT'}), 400
             total_zip_size = os.path.getsize(temp_encrypted_path)
-            # Hash encrypted blob for at-rest integrity (server cannot access plaintext)
-            upload_content_hash = _sha256_file(temp_encrypted_path)
+            # Hash of the encrypted blob for at-rest integrity (server cannot access
+            # plaintext), taken while the single part was saved
+            upload_content_hash = e2e_sha256
             upload_payload_checksum = upload_content_hash
             
             print(f'[UPLOAD] E2E: total_zip_size = {total_zip_size}')
@@ -729,7 +723,9 @@ def _upload_e2e_fields():
 
 
 def _save_upload_parts(files, temp_dir, is_e2e):
-    """Save every multipart file to temp_dir. Returns (saved_file_paths, individual_file_sizes, total_files, total_size)."""
+    """Save every multipart file to temp_dir. Returns (saved_file_paths, individual_file_sizes, total_files,
+    total_size, e2e_sha256); e2e_sha256 is the SHA-256 of the last saved part for E2EE uploads (which have
+    exactly one), else None."""
     total_files = 0
     individual_file_sizes = []
     total_size = 0
@@ -738,6 +734,7 @@ def _save_upload_parts(files, temp_dir, is_e2e):
     # Uses Werkzeug's file.save() which efficiently handles the already-spooled
     # temp files without redundant read-write cycles
     saved_file_paths = []
+    e2e_sha256 = None
 
     for file in files:
         if file and file.filename:
@@ -752,9 +749,21 @@ def _save_upload_parts(files, temp_dir, is_e2e):
                 safe_name = f'file_{total_files + 1}'
                 print(f'[UPLOAD] Filename sanitized away to empty; using generated name {safe_name}')
             temp_file_path = os.path.join(temp_dir, f'raw_{total_files}_{safe_name}')
-            # Use Werkzeug's save() which efficiently moves/copies the already-spooled
-            # temp file to our target path, avoiding a redundant full read-write cycle
-            file.save(temp_file_path)
+            if is_e2e:
+                # Same copy as file.save(), hashed on the way so the payload is not read again.
+                hasher = hashlib.sha256()
+                with open(temp_file_path, 'wb') as out:
+                    while True:
+                        chunk = file.stream.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        hasher.update(chunk)
+                e2e_sha256 = hasher.hexdigest()
+            else:
+                # Use Werkzeug's save() which efficiently moves/copies the already-spooled
+                # temp file to our target path, avoiding a redundant full read-write cycle
+                file.save(temp_file_path)
 
             size = os.path.getsize(temp_file_path)
             individual_file_sizes.append((safe_name, size))
@@ -764,7 +773,7 @@ def _save_upload_parts(files, temp_dir, is_e2e):
             # Zero-knowledge: log generic name for E2EE uploads, never the plaintext filename
             log_filename = 'encrypted.bin' if is_e2e else file.filename
             print(f'[UPLOAD] File: {_log_safe(log_filename)}, Size: {size} bytes (saved to disk)')
-    return saved_file_paths, individual_file_sizes, total_files, total_size
+    return saved_file_paths, individual_file_sizes, total_files, total_size, e2e_sha256
 
 
 def _upload_zip_and_encrypt(saved_file_paths, total_files, temp_dir, temp_encrypted_path, progress_id):

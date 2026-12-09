@@ -941,8 +941,7 @@ const OneGyCrypto = (function() {
         return result.encrypted
       }
 
-      // Clone data into a transferable ArrayBuffer for the worker
-      const dataCopy = data.slice ? data.slice(0) : new Uint8Array(data).buffer
+      const dataCopy = _workerBuffer(data, false)
       const result = await _workerCall('encryptFileData', {
         data: dataCopy, fileKeyRaw: fileKeyRaw
       }, [dataCopy], onProgress)
@@ -1068,16 +1067,18 @@ const OneGyCrypto = (function() {
    * @param {function} onProgress - optional callback (0-100)
    * @returns {ArrayBuffer} decrypted plaintext
    */
-  async function decryptFileData(encryptedData, fileKey, onProgress) {
+  async function decryptFileData(encryptedData, fileKey, onProgress, opts) {
     // AUDIT FIX F1: record the container version up-front (v1 => legacy warning
     // + wasLastContainerLegacy() true) before any worker/main-thread work.
     _noteContainerVersion(encryptedData)
+    // opts.transfer: the caller never reads encryptedData again, so the worker
+    // takes the buffer itself (it is detached afterwards) instead of a copy.
+    const transfer = !!(opts && opts.transfer) && encryptedData instanceof ArrayBuffer
     // Try worker first — export fileKey to raw bytes for transfer
     try {
       const rawKey = await crypto.subtle.exportKey('raw', fileKey)
       const fileKeyRaw = toBase64(rawKey)
-      // Clone data into a transferable ArrayBuffer for the worker
-      const dataCopy = encryptedData.slice ? encryptedData.slice(0) : new Uint8Array(encryptedData).buffer
+      const dataCopy = _workerBuffer(encryptedData, transfer)
       const result = await _workerCall('decryptFileData', {
         data: dataCopy, fileKeyRaw: fileKeyRaw
       }, [dataCopy], onProgress)
@@ -1086,8 +1087,128 @@ const OneGyCrypto = (function() {
     } catch (err) {
       // AUDIT FIX: as in encryptFileData, only a missing worker falls back.
       if (err && err.workerOpFailed) throw err
+      // A worker that died after taking the buffer left nothing to fall back on.
+      if (transfer && !encryptedData.byteLength) throw err
     }
     return _decryptFileDataMainThread(encryptedData, fileKey, onProgress)
+  }
+
+  // The ArrayBuffer posted to the worker: the caller's own when it may be
+  // transferred, else a copy. A typed array is copied to a plain ArrayBuffer
+  // (a view in the transfer list fails postMessage, which used to drop the
+  // operation onto the main thread).
+  function _workerBuffer(data, transfer) {
+    if (data instanceof ArrayBuffer) return transfer ? data : data.slice(0)
+    if (!ArrayBuffer.isView(data)) return new Uint8Array(data).buffer
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer
+  }
+
+  /**
+   * Decrypt a container while it downloads: each chunk is opened (in the
+   * worker when there is one) as soon as all its bytes have arrived, so
+   * decryption overlaps the network and the ciphertext is never held whole.
+   * Same checks as decryptFileData: header, chunk length bounds, the GCM tag
+   * with the v2 AAD (chunk count, index, final-chunk flag), and a stream that
+   * ends early or carries trailing bytes fails. Without a readable body it
+   * falls back to reading the whole response first.
+   *
+   * @param {Response} response - fetch() response of the encrypted container
+   * @param {CryptoKey} fileKey - AES-256-GCM file key
+   * @param {function} onProgress - optional callback (0-100), by bytes received
+   * @returns {Blob} decrypted plaintext
+   */
+  async function decryptResponse(response, fileKey, onProgress) {
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      return new Blob([await decryptFileData(await response.arrayBuffer(), fileKey, onProgress, { transfer: true })])
+    }
+    const total = +response.headers.get('Content-Length') || 0
+    const reader = response.body.getReader()
+    let pending = new Uint8Array(0)
+    let received = 0
+    // Fills out from the stream; returns the bytes it got (fewer at its end).
+    async function fill(out) {
+      let got = 0
+      while (got < out.length) {
+        if (!pending.length) {
+          const step = await reader.read()
+          if (step.done) break
+          pending = step.value
+          received += pending.length
+          if (onProgress && total) onProgress(Math.min(99, Math.floor(received / total * 100)))
+        }
+        const n = Math.min(out.length - got, pending.length)
+        out.set(pending.subarray(0, n), got)
+        pending = pending.subarray(n)
+        got += n
+      }
+      return got
+    }
+    try {
+      const header = new Uint8Array(HEADER_SIZE)
+      if (await fill(header) < HEADER_SIZE) throw new Error('unexpected end of data (reading header)')
+      const version = header[0]
+      if (SUPPORTED_FILE_FORMAT_VERSIONS.indexOf(version) === -1) {
+        throw new Error(`Unsupported encrypted file format version: ${version}`)
+      }
+      _noteContainerVersion(header)
+      const chunkCount = new DataView(header.buffer).getUint32(1, false)
+      if (chunkCount < 1) {
+        throw new Error('invalid encrypted container: header declares 0 chunks')
+      }
+      const base = {
+        fileKeyRaw: toBase64(await crypto.subtle.exportKey('raw', fileKey)),
+        version: version, chunkCount: chunkCount, baseNonce: header.slice(5, 5 + NONCE_SIZE)
+      }
+      const parts = []
+      const lenBuf = new Uint8Array(4)
+      // One chunk decrypts while the next one downloads: at most two chunks of
+      // ciphertext are held. Nothing is allocated from chunkCount itself.
+      let opening = Promise.resolve()
+      for (let i = 0; i < chunkCount; i++) {
+        if (await fill(lenBuf) < 4) {
+          throw new Error('unexpected end of data at chunk ' + i + ' (reading length)')
+        }
+        const chunkLen = new DataView(lenBuf.buffer).getUint32(0, false)
+        if (chunkLen < TAG_SIZE || chunkLen > CHUNK_SIZE + TAG_SIZE) {
+          throw new Error('invalid encrypted chunk length at chunk ' + i + ': ' + chunkLen)
+        }
+        const chunk = new Uint8Array(chunkLen)
+        if (await fill(chunk) < chunkLen) throw new Error('unexpected end of data at chunk ' + i)
+        await opening
+        opening = _openChunk(Object.assign({ index: i, data: chunk }, base), fileKey)
+          .then(function(plain) { parts.push(plain) })
+        // Awaited on the next turn or after the loop; this only keeps a failure
+        // from being reported as unhandled while the next chunk downloads.
+        opening.catch(function() {})
+      }
+      await opening
+      if (await fill(new Uint8Array(1))) throw new Error('encrypted container has trailing byte(s)')
+      if (onProgress) onProgress(100)
+      return new Blob(parts)
+    } catch (err) {
+      reader.cancel().catch(function() {})
+      throw err
+    }
+  }
+
+  // One chunk of a streamed container: in the worker when there is one (the
+  // chunk's buffer is transferred, not copied), else on this thread.
+  async function _openChunk(d, fileKey) {
+    try {
+      return (await _workerCall('decryptChunk', d, [d.data.buffer])).decrypted
+    } catch (err) {
+      if (err && err.workerOpFailed) throw err
+      if (!d.data.byteLength) throw err
+    }
+    return _decryptChunkMainThread(d, fileKey)
+  }
+
+  function _decryptChunkMainThread(d, fileKey) {
+    const params = { name: 'AES-GCM', iv: deriveChunkNonce(d.baseNonce, d.index), tagLength: 128 }
+    // AUDIT FIX H3: v2 binds chunk metadata into AAD; v1 (legacy) uses none.
+    const aad = chunkAAD(d.version, d.chunkCount, d.index)
+    if (aad) params.additionalData = aad
+    return crypto.subtle.decrypt(params, fileKey, d.data)
   }
 
   async function _decryptFileDataMainThread(encryptedData, fileKey, onProgress) {
@@ -1206,6 +1327,10 @@ const OneGyCrypto = (function() {
     },
     async decryptFileData(d, onProgress) {
       return { decrypted: await _decryptFileDataMainThread(d.data, await _importFileKey(d.fileKeyRaw, 'decrypt'), onProgress) }
+    },
+    // One chunk of a streamed container (decryptResponse).
+    async decryptChunk(d) {
+      return { decrypted: await _decryptChunkMainThread(d, await _importFileKey(d.fileKeyRaw, 'decrypt')) }
     }
   }
 
@@ -2063,6 +2188,7 @@ const OneGyCrypto = (function() {
     // File encryption/decryption
     encryptFileData,
     decryptFileData,
+    decryptResponse,
 
     // The worker's operations (raw base64 keys in and out); tests/crypto_helper.js
     workerOps,

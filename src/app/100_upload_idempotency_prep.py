@@ -584,8 +584,29 @@ def _reserve_zip_download_slot(file_obj):
     return None, 'FILE UNAVAILABLE'
 
 def _finalize_zip_download_slots(file_ids, completed):
-    for fid in file_ids:
-        finalize_reserved_download(fid, completed)
+    """finalize_reserved_download() for every streamed member, batched: limited
+    members go one by one (burn check); unlimited ones need nothing after a
+    complete stream and one decrement UPDATE per batch after an incomplete one."""
+    for start in range(0, len(file_ids), _ZIP_RESERVE_BATCH):
+        batch = file_ids[start:start + _ZIP_RESERVE_BATCH]
+        try:
+            one_by_one = {fid for (fid,) in db.session.query(File.id).filter(
+                File.id.in_(batch), File.max_downloads > 0).all()}
+            unlimited = [fid for fid in batch if fid not in one_by_one]
+            if not completed and unlimited and db.session.query(File).filter(
+                    File.id.in_(unlimited),
+                    db.func.coalesce(File.download_count, 0) > 0,
+            ).update({"download_count": db.func.coalesce(File.download_count, 0) - 1},
+                     synchronize_session=False):
+                db.session.commit()
+                print(f'[DOWNLOAD] Rolled back incomplete download count for {len(unlimited)} ZIP member(s)')
+        except Exception as e:
+            db.session.rollback()
+            print(f'[DOWNLOAD] Batched ZIP member finalize failed, finalizing one by one: {e}')
+            one_by_one = set(batch)
+        for fid in batch:
+            if fid in one_by_one:
+                finalize_reserved_download(fid, completed)
 
 def _zip_skip_entry(name, reason):
     """Format one line of the in-archive skip manifest."""
@@ -627,9 +648,9 @@ def _zip_stream_deadline_seconds(zip_size):
     return max(_ZIP_STREAM_MIN_SECONDS, int(zip_size or 0) / _ZIP_STREAM_MIN_BYTES_PER_SECOND)
 
 
-def _iter_zip_chunks_with_deadline(temp_zip_path, zip_size, log_prefix):
+def _iter_zip_chunks_with_deadline(chunks, zip_size, log_prefix):
     deadline = time.monotonic() + _zip_stream_deadline_seconds(zip_size)
-    for chunk in _iter_file_chunks(temp_zip_path):
+    for chunk in chunks:
         if time.monotonic() > deadline:
             print(f'{log_prefix} ZIP stream too slow (below {_ZIP_STREAM_MIN_BYTES_PER_SECOND} B/s); '
                   'aborting to free its slot')
@@ -637,49 +658,225 @@ def _iter_zip_chunks_with_deadline(temp_zip_path, zip_size, log_prefix):
         yield chunk
 
 
-def _build_zip_download_response(temp_zip_path, temp_zip_dir, zip_filename, file_ids, log_prefix,
-                                 incomplete_count=0, release_zip_reservation=None):
-    zip_size = os.path.getsize(temp_zip_path)
-    client_sock = request.environ.get('gunicorn.socket') if has_request_context() else None
-    if client_sock is not None:
+# Members WITHOUT a max_downloads limit are reserved in batches of this many ids.
+_ZIP_RESERVE_BATCH = 500
+
+
+def _reserve_unlimited_zip_members(file_ids):
+    """One transaction per batch for members without a download limit: lock the
+    rows still unlimited, increment them, read back the positions taken.
+    Returns {file_id: reservation}; ids missing from it (a limit appeared, the
+    row vanished, the batch failed) go through the per-row reservation."""
+    reservations = {}
+    for start in range(0, len(file_ids), _ZIP_RESERVE_BATCH):
+        batch = file_ids[start:start + _ZIP_RESERVE_BATCH]
         try:
-            # gthread resets this with setblocking() before the next keep-alive request.
-            client_sock.settimeout(_ZIP_STREAM_STALL_SECONDS)
+            locked = [fid for (fid,) in db.session.query(File.id).filter(
+                File.id.in_(batch), File.max_downloads.is_(None)).with_for_update().all()]
+            counts = {}
+            if locked:
+                db.session.query(File).filter(File.id.in_(locked)).update(
+                    {"download_count": db.func.coalesce(File.download_count, 0) + 1},
+                    synchronize_session=False)
+                counts = dict(db.session.query(File.id, File.download_count).filter(File.id.in_(locked)).all())
+            db.session.commit()
         except Exception as e:
-            print(f'{log_prefix} Warning: could not set ZIP stream stall timeout: {e}')
+            db.session.rollback()
+            print(f'[ZIP DOWNLOAD] Batched download reservation failed, reserving one by one: {type(e).__name__}: {e}')
+            continue
+        for fid in locked:
+            reservations[fid] = {'file_id': fid, 'count': int(counts.get(fid) or 0)}
+    return reservations
 
-    def _finalize(completed):
-        # AUDIT FIX P11: the ZIP concurrency slot (and its disk reservation) is
-        # released HERE -- after the archive has actually been streamed and its
-        # temp tree removed -- not when the view returned the response. Wrapped
-        # so a cleanup failure can never leak the slot.
-        try:
-            _finalize_zip_download_slots(file_ids, completed)
+
+def _reserve_zip_members(files_to_zip, skipped_names):
+    """Reserve a download slot for every ZIP member before the stream starts.
+    Returns [(zip_path, member, reservation)] with member a plain snapshot of the
+    File fields the stream needs (the reservation commits expire the ORM rows,
+    and the stream runs after the request's session is gone). Members that could
+    not be reserved are recorded in skipped_names (AUDIT FIX P5)."""
+    snapshots = [(zip_path, {
+        'id': f.id, 'filename': f.filename, 'size': f.size, 'disk_size': f.disk_size,
+        'payload_checksum': f.payload_checksum, 'max_downloads': f.max_downloads,
+    }, f) for zip_path, f in files_to_zip]
+    batched = _reserve_unlimited_zip_members(
+        [snap['id'] for _p, snap, _f in snapshots if not snap['max_downloads']])
+    reserved = []
+    for zip_path, snap, file_obj in snapshots:
+        reservation = batched.get(snap['id'])
+        if reservation is None:
+            # Limited members (and any the batch missed) keep the atomic per-row
+            # reservation against the DB-authoritative limit.
+            reservation, skip_reason = _reserve_zip_download_slot(file_obj)
+            if not reservation:
+                skipped_names.append(_zip_skip_entry(zip_path, skip_reason))
+                continue
+        reserved.append((zip_path, snap, reservation))
+    return reserved
+
+
+class _ZipStreamSink:
+    """Write-only target for zipfile. Having no tell()/seek(), it makes ZipFile
+    write each member with a data descriptor, so the archive is produced front to
+    back and handed out piece by piece."""
+
+    def __init__(self):
+        self._parts = []
+
+    def write(self, data):
+        self._parts.append(data)
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def take(self):
+        data = b''.join(self._parts)
+        self._parts = []
+        return data
+
+
+def _zip_stream_chunks(members, skipped_names, state, log_prefix):
+    """Generate a ZIP_STORED archive of server-encrypted members, decrypting each
+    straight into its entry. state['pending'] holds reservations not yet started
+    and state['delivered'] the ids whose bytes have begun to stream.
+
+    A member that fails BEFORE its first byte (payload missing or unreadable, or
+    an integrity failure the decrypt generator detects before its first chunk,
+    which covers every single-chunk member) has its reservation rolled back and
+    is listed in the skip manifest (AUDIT FIX H5). A failure after its first byte
+    aborts the whole stream: the archive never gets its central directory, so a
+    damaged member can never pass as a complete download."""
+    sink = _ZipStreamSink()
+    used_names = set()
+    with zipfile.ZipFile(sink, 'w', zipfile.ZIP_STORED) as zf:
+        for zip_path, member, reservation in members:
+            fid = member['id']
+            state['pending'].pop(fid, None)
             try:
-                shutil.rmtree(temp_zip_dir)
-                print(f'{log_prefix} Cleaned up ZIP temp dir: {temp_zip_dir}')
+                with app.app_context():
+                    # decrypt_file_chunked re-verifies the payload checksum, so a
+                    # checksummed local copy skips the separate full pre-hash.
+                    file_path = storage.get_file_path(member['filename'],
+                                                      verify_hash=not member['payload_checksum'])
+                if not file_path or not os.path.exists(file_path):
+                    print(f'[ZIP] Payload not available for file {fid}')
+                    skip_reason = 'PAYLOAD NOT AVAILABLE'
+                else:
+                    chunks = decrypt_file_chunked(
+                        file_path,
+                        expected_size=member['size'],
+                        expected_payload_checksum=member['payload_checksum'],
+                        expected_disk_size=member['disk_size'],
+                        file_id=fid,
+                    )
+                    first_chunk = next(chunks, None)
+                    skip_reason = None
+            except OSError as e:
+                print(f'[ZIP] Payload unreadable for file {fid}: {e}')
+                skip_reason = 'PAYLOAD UNREADABLE'
             except Exception as e:
-                print(f'{log_prefix} Warning: Failed to cleanup temp dir: {e}')
-        finally:
-            if release_zip_reservation is not None:
-                _release_zip_slot(release_zip_reservation)
+                print(f'{log_prefix} Error adding file {zip_path}: {type(e).__name__}: {e}')
+                skip_reason = 'DECRYPTION OR INTEGRITY FAILURE'
+            if skip_reason:
+                with app.app_context():
+                    rollback_reserved_download(fid, reservation)
+                skipped_names.append(_zip_skip_entry(zip_path, skip_reason))
+                continue
 
-    # AUDIT FIX H5: surface partial archives to the client via a response header
-    # (in addition to the in-archive _DOWNLOAD_ERRORS.txt manifest) so callers
-    # can detect that some requested files were omitted.
-    extra_headers = None
-    if incomplete_count and incomplete_count > 0:
-        extra_headers = {'X-Incomplete-Archive': str(incomplete_count)}
+            entry_name = _unique_zip_entry_name(zip_path, used_names)
+            zinfo = zipfile.ZipInfo(entry_name, date_time=time.localtime(time.time())[:6])
+            zinfo.compress_type = zipfile.ZIP_STORED
+            zinfo.external_attr = 0o644 << 16
+            zinfo.file_size = int(member['size'] or 0)
+            state['delivered'].append(fid)
+            try:
+                with zf.open(zinfo, 'w') as dest:
+                    if first_chunk is not None:
+                        dest.write(first_chunk)
+                    for chunk in chunks:
+                        data = sink.take()
+                        if data:
+                            yield data
+                        dest.write(chunk)
+            except Exception as e:
+                print(f'[ERROR] {log_prefix} Aborting ZIP stream: {entry_name} failed after its first byte: '
+                      f'{type(e).__name__}: {e}')
+                raise
+            data = sink.take()
+            if data:
+                yield data
 
-    return _build_streaming_response(
-        lambda: _iter_zip_chunks_with_deadline(temp_zip_path, zip_size, log_prefix),
-        'application/zip',
-        disposition='attachment',
-        filename=zip_filename,
-        content_length=zip_size,
-        headers=extra_headers,
-        on_finalize=_finalize
-    )
+        # AUDIT FIX H5: an archive with zero real files must not end as a clean download.
+        if not state['delivered']:
+            raise RuntimeError('NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
+        print(f'{log_prefix} ZIP streamed {len(state["delivered"])} files ({len(skipped_names)} skipped)')
+        _write_zip_skip_manifest(zf, skipped_names, used_names)
+    data = sink.take()
+    if data:
+        yield data
+
+
+def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zip_reservation):
+    """Reserve the members of [(zip_path, File)] and stream them as a ZIP.
+
+    Takes ownership of zip_reservation: it is held until the stream ends (AUDIT
+    FIX P11) and released here when no response is returned. Returns None when
+    no member could be reserved. Members are resolved and decrypted only while
+    streaming, so admission (_enforce_zip_limits, _acquire_zip_slot) costs no
+    payload reads and nothing is built on disk first."""
+    skipped_names = list(pre_skipped)  # AUDIT FIX H5/P5: every omission, whatever the reason
+    state = {'pending': {}, 'delivered': []}
+    handed_off = False
+    try:
+        members = _reserve_zip_members(files_to_zip, skipped_names)
+        state['pending'] = {member['id']: reservation for _p, member, reservation in members}
+        if not members:
+            return None
+        zip_size = sum(int(member['size'] or 0) for _p, member, _r in members)
+        client_sock = request.environ.get('gunicorn.socket') if has_request_context() else None
+        if client_sock is not None:
+            try:
+                # gthread resets this with setblocking() before the next keep-alive request.
+                client_sock.settimeout(_ZIP_STREAM_STALL_SECONDS)
+            except Exception as e:
+                print(f'{log_prefix} Warning: could not set ZIP stream stall timeout: {e}')
+
+        def _finalize(completed):
+            # AUDIT FIX P11: the ZIP slot is released only once the stream has
+            # ended, and even when the slot bookkeeping fails.
+            try:
+                # Reserved but never started: nothing of them was sent (AUDIT FIX H3).
+                for fid, reservation in list(state['pending'].items()):
+                    rollback_reserved_download(fid, reservation)
+                file_ids = state['delivered']
+                _finalize_zip_download_slots(file_ids, completed)
+            finally:
+                _release_zip_slot(zip_reservation)
+
+        # AUDIT FIX H5: surface partial archives to the client via a response header
+        # (in addition to the in-archive _DOWNLOAD_ERRORS.txt manifest). The header
+        # counts omissions known before the stream starts; the manifest lists all.
+        extra_headers = {'X-Accel-Buffering': 'no'}
+        if skipped_names:
+            extra_headers['X-Incomplete-Archive'] = str(len(skipped_names))
+
+        response = _build_streaming_response(
+            lambda: _iter_zip_chunks_with_deadline(
+                _zip_stream_chunks(members, skipped_names, state, log_prefix), zip_size, log_prefix),
+            'application/zip',
+            disposition='attachment',
+            filename=zip_filename,
+            headers=extra_headers,
+            on_finalize=_finalize
+        )
+        handed_off = True
+        return response
+    finally:
+        if not handed_off:
+            for fid, reservation in state['pending'].items():
+                rollback_reserved_download(fid, reservation)
+            _release_zip_slot(zip_reservation)
 
 def _finalize_download_with_temp_cleanup(file_id, cleanup_fn):
     """Build an on_finalize callback that ALWAYS removes the decrypted temp file.

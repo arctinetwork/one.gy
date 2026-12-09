@@ -264,6 +264,16 @@ def _music_catalog_json(name, build):
         return Response(cached[1], mimetype=app.json.mimetype)
     return _music_etag_response(f'mu-{name}-{key}-{_MUSIC_CATALOG_BOOT}', body)
 
+def _music_catalog_search(name, build, text):
+    """[(item, lowercase text(item))] of a cached catalog, for search: lowered
+    once per library snapshot, not on every request."""
+    key, items = _music_catalog(name, build)
+    cached = _MUSIC_CATALOG_CACHE.get('search:' + name)
+    if cached is None or cached[0] != key:
+        cached = (key, [(item, text(item).lower()) for item in items])
+        _MUSIC_CATALOG_CACHE['search:' + name] = cached
+    return cached[1]
+
 # MusicDevice.device_id / MusicSyncState.active_device_id / .transfer_to are all
 # String(36); MusicDevice.device_name is String(100).
 _MUSIC_DEVICE_ID_MAX = 36
@@ -655,27 +665,23 @@ def _music_search_tokenize(query):
     tokens = re.split(r'[\s\-,]+', q)
     return [t for t in tokens if t]
 
-def _music_fuzzy_match(tokens, text):
-    """Check if all tokens match somewhere in the text (substring match).
-    This gives very loose but accurate matching: 'fw' matches 'FWU', 'don' matches 'Don Toliver'."""
-    text_lower = text.lower()
-    for token in tokens:
-        if token not in text_lower:
-            return False
-    return True
+def _music_search_text(song_title, artist_names, album_name):
+    """Lowercase (combined, title, artists, album) of a song, as _music_search_score
+    reads them; built once per library snapshot with the search catalog."""
+    return (f'{song_title} {artist_names} {album_name}'.lower(), song_title.lower(),
+            artist_names.lower(), album_name.lower())
 
-def _music_search_score(tokens, song_title, artist_names, album_name):
-    """Score a search match. Higher = better match. Returns 0 if no match.
-    Supports 'artist - title' format and loose substring matching across all fields."""
-    combined = f'{song_title} {artist_names} {album_name}'.lower()
+def _music_search_score(tokens, text):
+    """Score a search match on _music_search_text. Higher = better match.
+    Returns 0 if no match. Supports 'artist - title' format and loose substring
+    matching across all fields."""
+    combined, title_lower, artist_lower, album_lower = text
     # All tokens must appear somewhere in the combined text
     for token in tokens:
         if token not in combined:
             return 0
     # Scoring: prioritize title matches, then artist, then album
     score = 0
-    title_lower = song_title.lower()
-    artist_lower = artist_names.lower()
     for token in tokens:
         if token in title_lower:
             score += 10
@@ -685,10 +691,10 @@ def _music_search_score(tokens, song_title, artist_names, album_name):
             score += 7
             if artist_lower.startswith(token):
                 score += 3
-        if token in album_name.lower():
+        if token in album_lower:
             score += 2
     # Bonus for exact title match
-    if song_title.lower() == ' '.join(tokens):
+    if title_lower == ' '.join(tokens):
         score += 50
     return score
 

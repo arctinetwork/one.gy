@@ -84,9 +84,80 @@ def rename_file(file_id):
     print(f'[FILE] Renamed file: {old_name} -> {log_name} by user: {user.username}')
     return jsonify({'success': True, 'new_name': file.orig_name if file.is_e2e_encrypted else new_name})
 
-# Audio Range previews decrypt the whole file to a temp copy per request.
+# Audio Range previews decrypt the whole file (verified) to a temp copy.
 _AUDIO_PREVIEW_MAX_CONCURRENT = 2
 _AUDIO_PREVIEW_SLOTS = threading.BoundedSemaphore(_AUDIO_PREVIEW_MAX_CONCURRENT)
+# A player sends many Range requests per song (start, seeks), so the verified
+# plaintext is kept per file version for a short idle window instead of being
+# re-decrypted for every request.
+_AUDIO_PREVIEW_CACHE_IDLE_SECONDS = 120
+_AUDIO_PREVIEW_CACHE_MAX_ENTRIES = 4
+_audio_preview_cache = {}
+_audio_preview_cache_lock = threading.Lock()
+
+
+def _audio_preview_cache_prune_locked(now):
+    """Pop idle entries and the least recently used beyond the cap; returns them.
+    Caller holds _audio_preview_cache_lock and removes the returned dirs."""
+    dropped = [key for key, entry in _audio_preview_cache.items()
+               if now - entry['used'] > _AUDIO_PREVIEW_CACHE_IDLE_SECONDS]
+    by_age = sorted((k for k in _audio_preview_cache if k not in dropped),
+                    key=lambda k: _audio_preview_cache[k]['used'])
+    dropped.extend(by_age[:max(0, len(by_age) - _AUDIO_PREVIEW_CACHE_MAX_ENTRIES)])
+    return [_audio_preview_cache.pop(key) for key in dropped]
+
+
+def _audio_preview_remove(entries):
+    for entry in entries:
+        shutil.rmtree(entry['dir'], ignore_errors=True)
+
+
+def _audio_preview_plaintext(file, encrypted_path):
+    """Path of the verified plaintext of `file` for Range serving, or None when
+    no slot or disk space is free. Keyed by the payload checksum and sizes, so a
+    changed file never reuses an old copy; only fully verified copies are kept."""
+    key = (file.id, file.payload_checksum, file.disk_size, file.size)
+    with _audio_preview_cache_lock:
+        stale = _audio_preview_cache_prune_locked(time.monotonic())
+        entry = _audio_preview_cache.get(key)
+        if entry:
+            entry['used'] = time.monotonic()
+    _audio_preview_remove(stale)
+    if entry and os.path.isfile(entry['path']):
+        touch_work_dir(entry['dir'])
+        return entry['path']
+
+    if not _thumbnail_disk_space_ok(_ensure_onegy_temp_root(), file.size or 0):
+        return None
+    if not _AUDIO_PREVIEW_SLOTS.acquire(blocking=False):
+        return None
+    try:
+        temp_dir = create_work_dir('audio_preview_')
+    except Exception:
+        _AUDIO_PREVIEW_SLOTS.release()
+        raise
+    temp_path = os.path.join(temp_dir, 'preview')
+    try:
+        with open(temp_path, 'wb') as tf:
+            for chunk in decrypt_file_chunked(
+                encrypted_path,
+                expected_size=file.size,
+                expected_payload_checksum=file.payload_checksum,
+                expected_disk_size=file.disk_size,
+                file_id=file.id,
+            ):
+                tf.write(chunk)
+    except Exception:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+    finally:
+        _AUDIO_PREVIEW_SLOTS.release()
+    with _audio_preview_cache_lock:
+        replaced = _audio_preview_cache.pop(key, None)
+        _audio_preview_cache[key] = {'path': temp_path, 'dir': temp_dir, 'used': time.monotonic()}
+        stale = _audio_preview_cache_prune_locked(time.monotonic())
+    _audio_preview_remove(([replaced] if replaced else []) + stale)
+    return temp_path
 
 
 def _audio_preview_busy():
@@ -132,7 +203,9 @@ def file_preview(file_id):
     if file.is_e2e_encrypted:
         abort(403)
     
-    encrypted_path = storage.get_file_path(file.filename)
+    # Both paths below verify the payload checksum while decrypting, so a
+    # checksummed local copy skips the separate full pre-hash.
+    encrypted_path = storage.get_file_path(file.filename, verify_hash=not file.payload_checksum)
     if not encrypted_path or not os.path.exists(encrypted_path):
         abort(404)
 
@@ -164,58 +237,26 @@ def file_preview(file_id):
         # For audio files, support Range requests (needed for seeking in the music player).
         # We must serve from a concrete file path so that Flask/Werkzeug can correctly
         # emit 206 Partial Content with the right byte offsets — send_file(BytesIO, ...)
-        # does not support partial-content responses.  We decrypt to a temp file once,
-        # serve it, then delete it via call_on_close.
+        # does not support partial-content responses.  The verified plaintext is
+        # decrypted to a temp file once and reused briefly (_audio_preview_plaintext).
         # A 50 MB size guard prevents unbounded disk use from very large uploads that
         # happen to have an audio MIME type; those stream in full without seeking.
         audio_mimes = ['audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/mp4', 'audio/aac', 'audio/flac']
         MAX_AUDIO_PREVIEW_BYTES = 50 * 1024 * 1024  # 50 MB
         audio_ranges = mimetype in audio_mimes and (file.size or 0) <= MAX_AUDIO_PREVIEW_BYTES
         if audio_ranges and request.headers.get('Range'):
-            if not _thumbnail_disk_space_ok(_ensure_onegy_temp_root(), file.size or 0):
-                return _audio_preview_busy()
-            if not _AUDIO_PREVIEW_SLOTS.acquire(blocking=False):
+            temp_path = _audio_preview_plaintext(file, encrypted_path)
+            if temp_path is None:
                 return _audio_preview_busy()
             try:
-                temp_dir = create_work_dir('audio_preview_')
-            except Exception:
-                _AUDIO_PREVIEW_SLOTS.release()
-                raise
-            temp_path = os.path.join(temp_dir, 'preview')
-            try:
-                try:
-                    with open(temp_path, 'wb') as tf:
-                        for chunk in decrypt_file_chunked(
-                            encrypted_path,
-                            expected_size=file.size,
-                            expected_payload_checksum=file.payload_checksum,
-                            expected_disk_size=file.disk_size,
-                            file_id=file.id,
-                        ):
-                            tf.write(chunk)
-                finally:
-                    _AUDIO_PREVIEW_SLOTS.release()
+                # send_file opens the path now, so a later eviction cannot cut the body short.
                 response = send_file(temp_path, mimetype=mimetype, conditional=True)
-                response.direct_passthrough = False
-                response.headers['Content-Disposition'] = safe_content_disposition(_preview_disposition, file.orig_name)
-                response.headers['Accept-Ranges'] = 'bytes'
-
-                @response.call_on_close
-                def cleanup_temp():
-                    try:
-                        os.remove(temp_path)
-                        os.rmdir(temp_dir)
-                    except OSError:
-                        pass
-
-                return response
-            except Exception:
-                try:
-                    os.remove(temp_path)
-                    os.rmdir(temp_dir)
-                except OSError:
-                    pass
-                raise
+            except FileNotFoundError:
+                return _audio_preview_busy()
+            response.direct_passthrough = False
+            response.headers['Content-Disposition'] = safe_content_disposition(_preview_disposition, file.orig_name)
+            response.headers['Accept-Ranges'] = 'bytes'
+            return response
 
         # Stream all files using chunked decryption to avoid memory issues.
         # Pass the integrity args (size, checksum, disk_size) so a corrupted/

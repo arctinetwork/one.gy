@@ -94,6 +94,8 @@ type Transfer struct {
 	err       string
 	paused    bool
 	cancelReq bool
+	prep      bool // active in Prepare: holds a preparing place, not a transfer slot
+	slot      bool // holds a transfer slot (Start until Release or Finish)
 	started   time.Time
 	finished  time.Time
 	lastEmit  time.Time
@@ -104,15 +106,16 @@ type Transfer struct {
 
 // Pool is safe for concurrent use.
 type Pool struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	limit   map[string]int
-	active  map[string]int
-	paused  map[string]bool // direction -> paused
-	global  map[string]*Bucket
-	all     map[string]*Transfer
-	nextID  int
-	waiting []*Transfer
+	mu       sync.Mutex
+	cond     *sync.Cond
+	limit    map[string]int
+	active   map[string]int
+	prepping map[string]int  // transfers in Prepare, per direction
+	paused   map[string]bool // direction -> paused
+	global   map[string]*Bucket
+	all      map[string]*Transfer
+	nextID   int
+	waiting  []*Transfer
 	// settled: bytes of finished transfers a sync has not counted off what it
 	// has left yet (Flow keeps counting them, so that number never jumps back).
 	settled map[string]int64
@@ -125,7 +128,7 @@ type Pool struct {
 
 // NewPool creates a pool with 2 + 2 slots and no bandwidth limit.
 func NewPool() *Pool {
-	p := &Pool{limit: map[string]int{Up: 2, Down: 2}, active: map[string]int{}, paused: map[string]bool{},
+	p := &Pool{limit: map[string]int{Up: 2, Down: 2}, active: map[string]int{}, prepping: map[string]int{}, paused: map[string]bool{},
 		global: map[string]*Bucket{Up: NewBucket(0), Down: NewBucket(0)}, all: map[string]*Transfer{}, settled: map[string]int64{}}
 	p.cond = sync.NewCond(&p.mu)
 	return p
@@ -155,13 +158,56 @@ func (p *Pool) Begin(ctx context.Context, syncID, dir, path string, size int64, 
 	return t, ctx
 }
 
+// Prepare shows the transfer active while its local file is read and
+// encrypted, without a transfer slot: the slots keep carrying bytes on the
+// wire meanwhile. As many transfers prepare at once as a direction has slots
+// (paused ones wait). Start then gives up the place and waits for a slot.
+// A transfer that already prepares or holds a slot keeps it.
+func (t *Transfer) Prepare(ctx context.Context) error {
+	p := t.pool
+	stop := context.AfterFunc(ctx, func() { p.mu.Lock(); p.cond.Broadcast(); p.mu.Unlock() })
+	defer stop()
+	p.mu.Lock()
+	for !t.prep && !t.slot {
+		if ctx.Err() != nil {
+			p.mu.Unlock()
+			return ctx.Err()
+		}
+		if p.prepping[t.dir] < p.limit[t.dir] && !t.paused && !p.paused[t.dir] {
+			p.prepping[t.dir]++
+			t.prep = true
+			t.state, t.started, t.alive = TActive, time.Now(), time.Now()
+			p.mu.Unlock()
+			p.emit(t, true)
+			return nil
+		}
+		p.cond.Wait()
+	}
+	p.mu.Unlock()
+	return nil
+}
+
 // Start waits for a free slot in the transfer's direction (smallest first)
-// while neither it nor its direction is paused.
+// while neither it nor its direction is paused. A transfer that holds one
+// already keeps it.
 func (t *Transfer) Start(ctx context.Context) error {
 	p := t.pool
 	stop := context.AfterFunc(ctx, func() { p.mu.Lock(); p.cond.Broadcast(); p.mu.Unlock() })
 	defer stop()
 	p.mu.Lock()
+	if t.slot {
+		p.mu.Unlock()
+		return nil
+	}
+	if t.prep { // prepared: queued again until a slot is free
+		p.prepping[t.dir]--
+		t.prep = false
+		t.state, t.phase, t.note, t.stalled, t.done, t.bps = TQueued, "", "", false, 0, 0
+		p.mu.Unlock()
+		p.cond.Broadcast()
+		p.emit(t, true)
+		p.mu.Lock()
+	}
 	p.waiting = append(p.waiting, t)
 	for {
 		if ctx.Err() != nil {
@@ -176,7 +222,11 @@ func (t *Transfer) Start(ctx context.Context) error {
 	}
 	p.dropWaiting(t)
 	p.active[t.dir]++
-	t.state, t.started, t.rateAt, t.alive = TActive, time.Now(), time.Now(), time.Now()
+	t.slot = true
+	if t.started.IsZero() {
+		t.started = time.Now()
+	}
+	t.state, t.rateAt, t.alive = TActive, time.Now(), time.Now()
 	p.mu.Unlock()
 	p.cond.Broadcast()
 	p.emit(t, true)
@@ -427,12 +477,30 @@ func (t *Transfer) SetDone(n int64) {
 	t.pool.mu.Unlock()
 }
 
+// Release gives the transfer slot back while the transfer finishes with
+// local work only (a download is checked and decrypted); it stays active.
+func (t *Transfer) Release() {
+	p := t.pool
+	p.mu.Lock()
+	if t.slot {
+		p.active[t.dir]--
+		t.slot = false
+	}
+	p.mu.Unlock()
+	p.cond.Broadcast()
+}
+
 // Finish releases the slot and records the outcome (err nil = done).
 func (t *Transfer) Finish(err error) {
 	p := t.pool
 	p.mu.Lock()
-	if t.state == TActive || t.state == TPaused {
+	if t.slot {
 		p.active[t.dir]--
+		t.slot = false
+	}
+	if t.prep {
+		p.prepping[t.dir]--
+		t.prep = false
 	}
 	p.dropWaiting(t)
 	switch {

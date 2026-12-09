@@ -228,13 +228,17 @@ type TransferRecord struct {
 	FinishedAt string
 }
 
+// AddTransferHistory records a finished transfer and keeps the newest 5000,
+// in one commit (one fsync per small file instead of two).
 func (s *DB) AddTransferHistory(ctx context.Context, t *TransferRecord) error {
-	_, err := s.ExecContext(ctx, `INSERT INTO transfer_history (sync_id, direction, rel_path, size, state, error, manual, started_at, finished_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, t.SyncID, t.Direction, t.RelPath, t.Size, t.State, t.Error, t.Manual, t.StartedAt, t.FinishedAt)
-	if err == nil {
-		_, err = s.ExecContext(ctx, `DELETE FROM transfer_history WHERE id <= (SELECT MAX(id) FROM transfer_history) - 5000`)
-	}
-	return err
+	return s.Tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO transfer_history (sync_id, direction, rel_path, size, state, error, manual, started_at, finished_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, t.SyncID, t.Direction, t.RelPath, t.Size, t.State, t.Error, t.Manual, t.StartedAt, t.FinishedAt)
+		if err == nil {
+			_, err = tx.Exec(`DELETE FROM transfer_history WHERE id <= (SELECT MAX(id) FROM transfer_history) - 5000`)
+		}
+		return err
+	})
 }
 
 // AddDebris records an item moved to the sync's debris folder.
@@ -322,6 +326,7 @@ func (s *DB) RemoteHashes(ctx context.Context) (map[[2]string]string, error) {
 }
 
 func PutRemoteHash(tx *sql.Tx, fileID, payloadChecksum, plainSHA256 string) error {
+	nodeGen.Add(1)
 	_, err := tx.Exec(`INSERT OR REPLACE INTO remote_hash (file_id, payload_checksum, plain_sha256) VALUES (?, ?, ?)`, fileID, payloadChecksum, plainSHA256)
 	return err
 }

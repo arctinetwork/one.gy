@@ -3,10 +3,15 @@
 # publish. A song is published only after every gate passes. User requests
 # (bucket 0) publish with the Deezer cover and get the other extras after.
 
+from concurrent.futures import ThreadPoolExecutor
+
 ALBUM_MATCH_MIN = 0.85
 ALBUM_MATCH_LEAD = 0.10
 ALBUM_MATCH_RETRY = timedelta(days=7)
 ATV, OMV = 'MUSIC_VIDEO_TYPE_ATV', 'MUSIC_VIDEO_TYPE_OMV'
+# A user request (bucket 0) matches its album on YouTube Music while the
+# preview is fetched and fingerprinted: other sources, other limiters.
+ALIGN_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix='align')
 
 
 def build_card(payload):
@@ -90,11 +95,12 @@ def album_alignment(album):
     return mapping, best_score
 
 
-def find_candidate(card, album, deny):
+def find_candidate(card, album, deny, alignment=None):
     """(video_id, confidence, strict) for the card's audio, else AcquireError.
-    strict: a music-video stream, which must match the duration within 1 s."""
+    strict: a music-video stream, which must match the duration within 1 s.
+    alignment: album_alignment(album) when the caller already has it."""
     duration = card['duration']
-    mapping, album_score = album_alignment(album)
+    mapping, album_score = alignment if alignment is not None else album_alignment(album)
     positions = [t.get('id') for t in (album.get('tracks') or {}).get('data') or []]
     if mapping and card['id'] in positions:
         pos = positions.index(card['id'])
@@ -301,6 +307,8 @@ def acquire(job):
         if payload.get('version') in ORIGINAL_VERSIONS and card['version'] not in ORIGINAL_VERSIONS:
             job_finish(job['id'], 'skipped', code='version_mismatch', detail=f'card says {card["version"]}')
             return
+        request = job['bucket'] == 0
+        alignment = ALIGN_POOL.submit(album_alignment, album) if request else None
         preview_fp = preview_fingerprint(card.get('preview'))
         state, song_id = resolve(card, preview_fp)
         if state != 'new':
@@ -309,10 +317,9 @@ def acquire(job):
         # Leases are renewed before each long step; a lost one (reaped) ends the job here.
         if not job_renew(job['id']):
             return
-        video_id, confidence, strict = find_candidate(card, album, deny)
+        video_id, confidence, strict = find_candidate(card, album, deny, alignment.result() if alignment else None)
         if not job_renew(job['id']):
             return
-        request = job['bucket'] == 0
         audio = download_and_verify(card, video_id, preview_fp, confidence, strict, request)
         if not job_renew(job['id']):
             return

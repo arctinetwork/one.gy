@@ -27,6 +27,7 @@ class _S3Backend(_StorageBackend):
             raise ValueError(_scheme_error)
         self._config = node_config
         self._client = None
+        self._transfer_client = None
         # Track whether this S3 provider supports ChecksumSHA256.
         # None = not yet tested, True = supported, False = not supported (fallback to size-only).
         self._checksum_supported = None
@@ -108,9 +109,18 @@ class _S3Backend(_StorageBackend):
         if not ok:
             raise ValueError(f'S3 ENDPOINT {endpoint_url} REJECTED: {reason}')
 
-    def _get_client(self):
-        if self._client is not None:
-            return self._client
+    # One client is shared by every thread: replication workers (at most 10),
+    # request reads and the scrub. botocore's default of 10 pooled connections
+    # made them open and discard a connection per request once exceeded.
+    _MAX_POOL_CONNECTIONS = 20
+
+    def _get_client(self, transfer=False):
+        """The cached boto3 client. transfer=True returns a second cached client
+        for multipart uploads, whose read timeout is sized for 64 MB parts."""
+        attr = '_transfer_client' if transfer else '_client'
+        client = getattr(self, attr)
+        if client is not None:
+            return client
         import boto3
         from botocore.config import Config as BotoConfig
         self._check_endpoint_host()
@@ -118,15 +128,18 @@ class _S3Backend(_StorageBackend):
         access_key = self._config['access_key']
         secret_key = self._config['secret_key']
         region = self._config.get('region', 'us-east-1')
-        self._client = boto3.client(
+        client = boto3.client(
             's3',
             endpoint_url=endpoint_url,
             aws_access_key_id=access_key,
             aws_secret_access_key=secret_key,
             region_name=region,
-            config=BotoConfig(signature_version='s3v4', retries={'max_attempts': 3}, connect_timeout=10, read_timeout=60),
+            config=BotoConfig(signature_version='s3v4', retries={'max_attempts': 3}, connect_timeout=10,
+                              read_timeout=300 if transfer else 60,
+                              max_pool_connections=self._MAX_POOL_CONNECTIONS),
         )
-        return self._client
+        setattr(self, attr, client)
+        return client
 
     def _key(self, category, file_id):
         # AUDIT FIX M1: strict validation of category and file_id to prevent
@@ -370,32 +383,20 @@ class _S3Backend(_StorageBackend):
         _use_checksum = bool(verify_checksum and local_hash and self._checksum_mode_allowed())
         if local_size > 100 * 1024 * 1024:
             # Large file: multipart upload
-            import boto3
             from boto3.s3.transfer import TransferConfig
-            from botocore.config import Config as BotoConfig
             self._check_endpoint_host()
-            # AUDIT FIX (S3 multipart timeouts): previously this resource was
-            # created with NO timeout config, unlike the cached client (which has
-            # connect_timeout/read_timeout/retries). A hung endpoint mid-upload
-            # could block the replication worker thread indefinitely. Use a
+            # AUDIT FIX (S3 multipart timeouts): the multipart client has a
             # bounded connect timeout + a generous read timeout sized for 64 MB
-            # parts, with botocore's automatic retries.
-            s3_resource = boto3.resource(
-                's3',
-                endpoint_url=self._config.get('endpoint_url'),
-                aws_access_key_id=self._config['access_key'],
-                aws_secret_access_key=self._config['secret_key'],
-                region_name=self._config.get('region', 'us-east-1'),
-                config=BotoConfig(signature_version='s3v4', retries={'max_attempts': 3},
-                                  connect_timeout=10, read_timeout=300),
-            )
+            # parts, with botocore's automatic retries, so a hung endpoint
+            # mid-upload cannot block the replication worker indefinitely.
+            transfer_client = self._get_client(transfer=True)
             config = TransferConfig(multipart_threshold=100 * 1024 * 1024, multipart_chunksize=64 * 1024 * 1024)
             extra_args = {}
             if _use_checksum:
                 extra_args['ChecksumAlgorithm'] = 'SHA256'
             try:
-                s3_resource.Bucket(self._bucket).upload_file(
-                    local_path, key, Config=config,
+                transfer_client.upload_file(
+                    local_path, self._bucket, key, Config=config,
                     ExtraArgs=extra_args if extra_args else None,
                 )
                 if _use_checksum and self._checksum_supported is None:
@@ -407,7 +408,7 @@ class _S3Backend(_StorageBackend):
                         self._mark_checksum_unsupported('multipart upload rejected ChecksumAlgorithm')
                         _use_checksum = False
                         # Retry without checksum
-                        s3_resource.Bucket(self._bucket).upload_file(local_path, key, Config=config)
+                        transfer_client.upload_file(local_path, self._bucket, key, Config=config)
                     else:
                         raise
                 else:
@@ -567,20 +568,26 @@ class _S3Backend(_StorageBackend):
         # download-back failure) returns False so it is treated as unverified.
         return _checksum_confirmed
 
-    def get(self, category, file_id, local_path, verify_checksum=False):
+    def get(self, category, file_id, local_path, verify_checksum=False, known_size=None):
         """Download a file from S3 with size verification and atomic local write.
+        known_size: the size a stat() just read; without verify_checksum it
+        replaces the HEAD this would otherwise send first.
         If verify_checksum=True, also compares the downloaded file's SHA-256 against
         the ChecksumSHA256 stored in S3 (if present). Silently skips hash check
         for objects uploaded without ChecksumSHA256 (legacy objects)."""
         client = self._get_client()
         key = self._key(category, file_id)
-        # Get expected size (and checksum if available) first
-        head_kwargs = {'Bucket': self._bucket, 'Key': key}
-        if self._checksum_supported:
-            head_kwargs['ChecksumMode'] = 'ENABLED'
-        head = client.head_object(**head_kwargs)
-        expected_size = head['ContentLength']
-        remote_checksum_b64 = head.get('ChecksumSHA256') if verify_checksum else None
+        if known_size is not None and not verify_checksum:
+            expected_size = int(known_size)
+            remote_checksum_b64 = None
+        else:
+            # Get expected size (and checksum if available) first
+            head_kwargs = {'Bucket': self._bucket, 'Key': key}
+            if self._checksum_supported:
+                head_kwargs['ChecksumMode'] = 'ENABLED'
+            head = client.head_object(**head_kwargs)
+            expected_size = head['ContentLength']
+            remote_checksum_b64 = head.get('ChecksumSHA256') if verify_checksum else None
         # Download to a UNIQUE temp sibling first, then atomic rename (matches
         # SSH backend pattern). AUDIT FIX (finding 12): a fixed '.s3_tmp' name
         # collided between concurrent downloads of the same destination.

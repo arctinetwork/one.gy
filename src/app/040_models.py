@@ -54,25 +54,36 @@ class User(db.Model):
         so restoring from trash never needs room. Versions count whatever their
         live file's state.
         Uses disk_size (actual on-disk encrypted size) when available for accurate
-        quota tracking; falls back to size (logical/plaintext size) for older files."""
+        quota tracking; falls back to size (logical/plaintext size) for older files.
+        Memoized per request until the session writes or its transaction ends
+        (_storage_used_memo_clear), so a check after a write, or under the quota
+        lock after _refresh_quota_snapshot(), always recomputes."""
+        memo = _storage_used_memo()
+        if memo is not None and self.id in memo:
+            return memo[self.id]
         file_total = db.session.query(
             db.func.sum(db.func.coalesce(File.disk_size, File.size))
         ).filter(
             File.registered_user_id == self.id
-        ).scalar() or 0
+        ).scalar_subquery()
         live = db.aliased(File)
         version_total = db.session.query(
             db.func.sum(db.func.coalesce(File.disk_size, File.size))
         ).join(live, live.id == File.version_of_id).filter(
             live.registered_user_id == self.id
-        ).scalar() or 0
+        ).scalar_subquery()
         note_total = db.session.query(db.func.sum(Note.size)).filter(
             Note.user_id == self.id
-        ).scalar() or 0
+        ).scalar_subquery()
         note_version_total = db.session.query(db.func.sum(NoteVersion.size)).filter(
             NoteVersion.user_id == self.id
-        ).scalar() or 0
-        return int(file_total or 0) + int(version_total or 0) + int(note_total or 0) + int(note_version_total or 0)
+        ).scalar_subquery()
+        # One round trip for the four sums.
+        totals = db.session.query(file_total, version_total, note_total, note_version_total).one()
+        used = sum(int(total or 0) for total in totals)
+        if memo is not None:
+            memo[self.id] = used
+        return used
     
     def get_storage_used_gb(self):
         """Get storage used in GB"""
@@ -85,6 +96,34 @@ class User(db.Model):
     def has_storage_available(self, file_size_bytes):
         """Check if user has enough storage for a file"""
         return self.get_storage_used() + file_size_bytes <= (self.storage_limit_gb * 1024 * 1024 * 1024)
+
+
+def _storage_used_memo():
+    """Per-request {user_id: bytes} memo of User.get_storage_used(); None outside a request."""
+    if not has_request_context():
+        return None
+    memo = getattr(g, '_storage_used_memo', None)
+    if memo is None:
+        memo = g._storage_used_memo = {}
+    return memo
+
+
+def _storage_used_memo_clear(*_args):
+    if has_request_context():
+        g.pop('_storage_used_memo', None)
+
+
+# The usage sums change for this request only through its own writes (a flush,
+# or a bulk/raw statement) or a new transaction's snapshot (a commit, or the
+# rollback in _refresh_quota_snapshot), so each of those drops the memo.
+event.listen(db.session, 'after_flush', _storage_used_memo_clear)
+event.listen(db.session, 'after_transaction_end', _storage_used_memo_clear)
+
+
+@event.listens_for(db.session, 'do_orm_execute')
+def _storage_used_memo_on_execute(orm_execute_state):
+    if not orm_execute_state.is_select:
+        _storage_used_memo_clear()
 
 # Avatar color palette — muted, dark-theme-friendly colors
 AVATAR_COLORS = [
@@ -1221,13 +1260,18 @@ def _get_raw_setting(key):
             if key in request_cache:
                 return request_cache[key]
         try:
-            raw = db.session.query(AppSetting.value).filter(AppSetting.key == key).scalar()
+            if request_cache is None:
+                return db.session.query(AppSetting.value).filter(AppSetting.key == key).scalar()
+            # One query answers every security toggle for the rest of the request
+            # (each template render reads four of them).
+            stored = dict(db.session.query(AppSetting.key, AppSetting.value).filter(
+                AppSetting.key.in_(sorted(_SECURITY_RESTRICTIVE_SETTINGS))).all())
         except Exception as e:
             print(f'[SETTINGS] Failed to read setting {key}: {e}')
             return _DB_ERROR_SENTINEL
-        if request_cache is not None:
-            request_cache[key] = raw
-        return raw
+        for security_key in _SECURITY_RESTRICTIVE_SETTINGS:
+            request_cache.setdefault(security_key, stored.get(security_key))
+        return request_cache[key]
 
     cached = _settings_cache_get(key)
     if cached is not _SENTINEL:

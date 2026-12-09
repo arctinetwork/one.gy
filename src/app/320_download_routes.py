@@ -250,7 +250,9 @@ def download_file_logic(file_id):
                 detail='THE LINK MAY BE INVALID OR THE FILE MAY HAVE BEEN REMOVED'), 404
 
     try:
-        encrypted_path = storage.get_file_path(file.filename)
+        # Every delivery path below re-verifies the payload checksum while it
+        # decrypts, so a checksummed local copy skips the separate full pre-hash.
+        encrypted_path = storage.get_file_path(file.filename, verify_hash=not file.payload_checksum)
     except OSError as e:
         print(f'[ERROR] [DOWNLOAD] Payload unreadable for {file.id}: {e}')
         return render_template('notfound.html',
@@ -306,9 +308,8 @@ def download_file_logic(file_id):
         else:
             mimetype = safe_served_mimetype(file.orig_name)
 
-        # For large files, decrypt to a temp file first then serve.
-        # Streaming decryption directly over SSL causes "bad record mac" errors
-        # for long-running transfers (especially with CLI clients like wget/curl).
+        # Large browser downloads decrypt to a temp file behind a progress page;
+        # every other client gets the verified decryption streamed directly.
         if request.method == 'HEAD':
             return _build_streaming_response(
                 lambda: iter(()), mimetype, disposition='attachment',
@@ -355,45 +356,9 @@ def download_file_logic(file_id):
                                        filename=file.orig_name,
                                        prep_id=prep_id,
                                        download_url=url_for('download_prepared_file', prep_id=prep_id))
-            else:
-                # CLI client (wget/curl/etc): decrypt to temp file synchronously, then serve.
-                # This avoids SSL corruption from long-running streaming decryption.
-                print(f'[DOWNLOAD] Large file ({orig_size} bytes) from CLI client, decrypting to temp file first')
-                tmp_path, _cleanup_tmp = _prepare_sync_download(encrypted_path, file)
-                if tmp_path is None:
-                    return 'SERVER BUSY - TOO MANY DOWNLOADS IN PROGRESS. PLEASE TRY AGAIN LATER.', 503
 
-                try:
-                    print(f'[DOWNLOAD] Streaming decrypted temp file to CLI: {_log_safe(file.orig_name)} ({file.size} bytes)')
-                    success, error = check_and_increment_download(file)
-                    if not success:
-                        _cleanup_tmp(False)
-                        if error == 'limit_reached':
-                            return 'Download limit reached', 410
-                        return render_template('notfound.html',
-                            title='DOWNLOAD UNAVAILABLE',
-                            subtitle='THIS FILE COULD NOT BE DOWNLOADED AT THIS TIME',
-                            detail='THE DOWNLOAD CHECK FAILED. THE FILE MAY HAVE BEEN REMOVED'), 404
-                    return _build_streaming_response(
-                        lambda: _iter_file_chunks(tmp_path),
-                        mimetype,
-                        disposition='attachment',
-                        filename=file.orig_name,
-                        content_length=file.size,
-                        headers={
-                            'Cache-Control': 'no-cache, no-store, must-revalidate',
-                            'Pragma': 'no-cache',
-                            'Expires': '0',
-                            'X-Accel-Buffering': 'no'
-                        },
-                        on_finalize=_finalize_download_with_temp_cleanup(file.id, _cleanup_tmp)
-                    )
-                except Exception:
-                    _cleanup_tmp(False)
-                    raise
-
-        # Small files: stream decryption directly with payload-checksum +
-        # disk-size verification. AUDIT Tier 0 #1.
+        # Stream decryption directly with payload-checksum + disk-size
+        # verification. AUDIT Tier 0 #1.
         print(f'[DOWNLOAD] Streaming file ({orig_size} bytes) with Content-Length')
 
         # AUDIT FIX S3: reject a corrupt/truncated stored payload BEFORE emitting
@@ -490,6 +455,7 @@ def _prepare_download_background(prep_id, encrypted_path, file_size,
             raise RuntimeError(f'Prep state {prep_id} disappeared')
 
         total_written = 0
+        last_progress_update = time.monotonic()
         with os.fdopen(tmp_fd, 'wb') as tmp_file:
             for decrypted_chunk in decrypt_file_chunked(
                 encrypted_path,
@@ -500,9 +466,15 @@ def _prepare_download_background(prep_id, encrypted_path, file_size,
             ):
                 tmp_file.write(decrypted_chunk)
                 total_written += len(decrypted_chunk)
-                pct = min(99, (total_written / file_size) * 100) if file_size > 0 else 50
                 # Each tick also refreshes the state file's mtime, which is what
-                # marks this prep as still alive for the stale-slot reaper.
+                # marks this prep as still alive for the stale-slot reaper
+                # (_PREP_STALL_SECONDS). A tick takes the global prep lock and
+                # fsyncs, so it runs at most every 0.5 s, not per chunk.
+                now = time.monotonic()
+                if now - last_progress_update < 0.5:
+                    continue
+                last_progress_update = now
+                pct = min(99, (total_written / file_size) * 100) if file_size > 0 else 50
                 if not _transition_prep_state(
                         prep_id, ('decrypting',), progress=pct):
                     raise RuntimeError(f'Prep state {prep_id} could not record progress')
@@ -753,7 +725,8 @@ def download_folder_logic(share_token):
             detail='THE FOLDER EXISTS BUT HAS NO FILES TO DOWNLOAD'), 404
 
     # AUDIT FIX M2: enforce per-ZIP and concurrent-ZIP caps to bound
-    # anonymous DoS via public/shared folder downloads.
+    # anonymous DoS via public/shared folder downloads. Checked from the File
+    # rows alone: no payload is read before the request is admitted.
     ok, err_resp = _enforce_zip_limits(files_to_zip)
     if not ok:
         return err_resp
@@ -763,117 +736,20 @@ def download_folder_logic(share_token):
     if not zip_reservation:
         return err_resp
 
-    # Create zip file on disk to avoid memory issues with large folders
-    try:
-        temp_zip_dir = create_work_dir('folder_download_')
-    except Exception:
-        _release_zip_slot(zip_reservation)
-        raise
-    temp_zip_path = os.path.join(temp_zip_dir, 'folder.zip')
-    slot_handed_off = False
-    
-    try:
-        files_added = 0
-        added_file_ids = []
-        added_reservations = []  # AUDIT FIX (finding 1): (id, reservation) for pre-response rollback
-        skipped_names = list(pre_skipped)  # AUDIT FIX H5/P5: every omission, whatever the reason
-        used_names = set()                 # AUDIT FIX P4: no member may shadow another
-        # AUDIT FIX M2: ZIP_STORED instead of ZIP_DEFLATED. The data is
-        # already encrypted/random, so DEFLATE just burns CPU for ~0% gain.
-        with zipfile.ZipFile(temp_zip_path, 'w', zipfile.ZIP_STORED) as zf:
-            for file_path, zip_path, file_obj in files_to_zip:
-                reserved = None
-                entry_name = zip_path
-                try:
-                    # AUDIT FIX D7: keep the work dir provably alive while a long
-                    # ZIP build is running.
-                    touch_work_dir(temp_zip_dir)
-                    reserved, skip_reason = _reserve_zip_download_slot(file_obj)
-                    if not reserved:
-                        skipped_names.append(_zip_skip_entry(zip_path, skip_reason))
-                        continue
-                    entry_name = _unique_zip_entry_name(zip_path, used_names)
-                    if file_obj.is_e2e_encrypted:
-                        # E2E files are stored as-is (already encrypted client-side), add directly
-                        print(f'[FOLDER DOWNLOAD] Adding E2E file directly: {entry_name}')
-                        zf.write(file_path, entry_name)
-                        files_added += 1
-                    else:
-                        # Decrypt file to a temp file first, then add to zip
-                        # This avoids holding decrypted data in memory
-                        print(f'[FOLDER DOWNLOAD] Decrypting {file_path}')
-                        
-                        temp_decrypted_path = os.path.join(temp_zip_dir, f'dec_{files_added}')
-                        decrypted_size = 0
-                        with open(temp_decrypted_path, 'wb') as dec_f:
-                            for chunk in decrypt_file_chunked(
-                                file_path,
-                                expected_size=file_obj.size,
-                                expected_payload_checksum=file_obj.payload_checksum,
-                                expected_disk_size=file_obj.disk_size,
-                                file_id=file_obj.id,
-                            ):
-                                dec_f.write(chunk)
-                                decrypted_size += len(chunk)
-                        
-                        print(f'[FOLDER DOWNLOAD] Decrypted to {decrypted_size} bytes')
-                        
-                        # Add decrypted temp file to zip
-                        zf.write(temp_decrypted_path, entry_name)
-                        files_added += 1
-                        print(f'[FOLDER DOWNLOAD] Added to zip: {entry_name}')
-                        
-                        # Clean up decrypted temp file immediately to save disk space
-                        os.remove(temp_decrypted_path)
-                    added_file_ids.append(file_obj.id)
-                    added_reservations.append((file_obj.id, reserved))
-                except Exception as e:
-                    if reserved:
-                        rollback_reserved_download(file_obj.id, reserved)
-                    skipped_names.append(_zip_skip_entry(entry_name, 'DECRYPTION OR INTEGRITY FAILURE'))
-                    print(f'[FOLDER DOWNLOAD] Error adding file {entry_name}: {type(e).__name__}: {str(e)}')
-                    import traceback
-                    traceback.print_exc()
-                    continue
-            _write_zip_skip_manifest(zf, skipped_names, used_names)
+    # Generate safe filename for zip
+    safe_folder_name = secure_filename(folder.name)
+    zip_filename = f'{safe_folder_name}.zip'
+    # The slot now belongs to the response (released when the stream ends).
+    response = _zip_stream_response(files_to_zip, pre_skipped, zip_filename, '[FOLDER DOWNLOAD]', zip_reservation)
+    # AUDIT FIX H5: do not return a ZIP with zero real files as a clean 200.
+    if response is None:
+        raise RuntimeError('NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
 
-        # AUDIT FIX H5: do not return a ZIP with zero real files as a clean 200.
-        if files_added == 0:
-            raise RuntimeError('NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
+    print(f'[FOLDER DOWNLOAD] Downloading folder: {_log_safe(folder.name)} ({len(files_to_zip)} files)')
 
-        print(f'[FOLDER DOWNLOAD] Zip created with {files_added} files ({len(skipped_names)} skipped)')
-        
-        # Generate safe filename for zip
-        safe_folder_name = secure_filename(folder.name)
-        zip_filename = f'{safe_folder_name}.zip'
-        
-        print(f'[FOLDER DOWNLOAD] Downloaded folder: {_log_safe(folder.name)} ({len(files_to_zip)} files)')
-        
-        # Track folder + sub-folder download counts (cascading)
-        increment_folder_download_counts(folder.id)
-        
-        response = _build_zip_download_response(temp_zip_path, temp_zip_dir, zip_filename, added_file_ids,
-                                                '[FOLDER DOWNLOAD]', incomplete_count=len(skipped_names),
-                                                release_zip_reservation=zip_reservation)
-        # Slot ownership now belongs to the response finalizer (AUDIT FIX P11).
-        slot_handed_off = True
-        return response
-    except Exception as e:
-        # AUDIT FIX (finding 1): release member slots reserved by this
-        # build -- see browse_folder_download_subfolder. Failed members were
-        # already rolled back per-member; hand-off hands slots to the finalizer.
-        if not slot_handed_off:
-            for _fid, _res in added_reservations:
-                rollback_reserved_download(_fid, _res)
-        # Clean up on error
-        try:
-            shutil.rmtree(temp_zip_dir)
-        except Exception:
-            pass
-        raise
-    finally:
-        if not slot_handed_off:
-            _release_zip_slot(zip_reservation)
+    # Track folder + sub-folder download counts (cascading)
+    increment_folder_download_counts(folder.id)
+    return response
 
 
 def _render_shared_folder_browse(folder, is_owner, share_token):
@@ -904,48 +780,71 @@ def _render_shared_folder_browse(folder, is_owner, share_token):
 def _collect_shared_folder_zip_files(folder, pre_skipped, folder_id, path_prefix='', parent_is_owner=False,
                                      folder_is_public=False):
     """
-    Collect files from the folder tree (depth-first, iterative so a deep tree
-    cannot hit the recursion limit), checking individual file permissions.
+    Collect [(zip_path, File)] from the folder tree (depth-first, iterative so a
+    deep tree cannot hit the recursion limit), checking individual file permissions.
     parent_is_owner: whether the current user owns the root folder being downloaded
     folder_is_public: whether the root folder being downloaded is public
     AUDIT FIX D3: the visited set guards against a parent_id cycle.
     Sub-folders left unwalked at _MAX_FOLDER_TREE_NODES are listed in the skip
     manifest, so a truncated archive never looks complete.
+    The subtree's folders and the walked folders' files load in bulk
+    (O(depth) + 2 queries), not per folder.
     """
-    files_to_zip = []
+    root_obj = db.session.get(Folder, folder_id)
+    if not root_obj or root_obj.is_trashed:
+        print(f'[FOLDER DOWNLOAD] Folder {folder_id} not found or trashed')
+        return []
+    subtree_ids = _collect_descendant_folder_ids([folder_id], include_roots=True)
+    children_map = {}
+    for fld in Folder.query.filter(Folder.id.in_(list(subtree_ids)), Folder.is_trashed == False).all():
+        children_map.setdefault(fld.parent_id, []).append(fld)
+
+    walked = []
     visited = set()
-    stack = [(folder_id, path_prefix)]
+    stack = [(root_obj, path_prefix)]
     while stack:
-        folder_id, path_prefix = stack.pop()
-        if folder_id in visited:
-            print(f'[WARNING] Folder cycle detected while collecting files at folder {folder_id}; skipping')
+        folder_obj, path_prefix = stack.pop()
+        if folder_obj.id in visited:
+            print(f'[WARNING] Folder cycle detected while collecting files at folder {folder_obj.id}; skipping')
             continue
         if len(visited) >= _MAX_FOLDER_TREE_NODES:
             print(f'[WARNING] Folder download walk exceeded {_MAX_FOLDER_TREE_NODES} folders; truncating')
-            for unwalked_id, unwalked_prefix in reversed(stack + [(folder_id, path_prefix)]):
-                if unwalked_id not in visited:
+            for unwalked, unwalked_prefix in reversed(stack + [(folder_obj, path_prefix)]):
+                if unwalked.id not in visited:
                     pre_skipped.append(_zip_skip_entry(os.path.join(unwalked_prefix, ''), 'FOLDER LIMIT REACHED'))
             break
-        visited.add(folder_id)
+        visited.add(folder_obj.id)
+        walked.append((folder_obj, path_prefix))
+        # Queue non-trashed subfolders (parent ownership carries down)
+        for subfolder in reversed(children_map.get(folder_obj.id, [])):
+            # AUDIT FIX P2: an expired sub-folder cuts off everything below it.
+            if not _folder_not_expired(subfolder) or _locked_folder_share(subfolder, folder):
+                print(f'[FOLDER DOWNLOAD] Skipping expired subfolder: {_log_safe(subfolder.name)}')
+                continue
+            stack.append((subfolder, os.path.join(path_prefix, safe_zip_entry_name(subfolder.name))))
+
+    files_by_folder = {}
+    for f in File.query.filter(
+        File.folder_id.in_(list(visited)),
+        File.is_temp_upload == False,
+        File.is_trashed == False
+    ).all():
+        files_by_folder.setdefault(f.folder_id, []).append(f)
+
+    files_to_zip = []
+    for folder_obj, path_prefix in walked:
         files_to_zip.extend(_collect_shared_folder_zip_level(
-            folder, pre_skipped, folder_id, path_prefix, parent_is_owner, folder_is_public, stack))
+            folder, pre_skipped, folder_obj, path_prefix, parent_is_owner, folder_is_public,
+            files_by_folder.get(folder_obj.id, [])))
     return files_to_zip
 
 
-def _collect_shared_folder_zip_level(folder, pre_skipped, folder_id, path_prefix, parent_is_owner,
-                                     folder_is_public, stack):
-    """One folder of _collect_shared_folder_zip_files(): its files, plus its
-    non-trashed sub-folders pushed onto stack in walk order."""
+def _collect_shared_folder_zip_level(folder, pre_skipped, folder_obj, path_prefix, parent_is_owner,
+                                     folder_is_public, files):
+    """One folder of _collect_shared_folder_zip_files(): the members among its files."""
     files_to_zip = []
-    folder_obj = db.session.get(Folder, folder_id)
-    if not folder_obj or folder_obj.is_trashed:
-        print(f'[FOLDER DOWNLOAD] Folder {folder_id} not found or trashed')
-        return files_to_zip
     folder_e2e_boundary = _e2e_upload_boundary_for_folder(folder_obj)
-
-    # Add files from this folder with SECURITY CHECKS (exclude trashed files)
-    files = File.query.filter_by(folder_id=folder_id, is_temp_upload=False, is_trashed=False).all()
-    print(f'[FOLDER DOWNLOAD] Found {len(files)} files in folder {folder_id}')
+    print(f'[FOLDER DOWNLOAD] Found {len(files)} files in folder {folder_obj.id}')
 
     for file in files:
         # AUDIT FIX P1: never ZIP an expired file through a folder token.
@@ -983,20 +882,6 @@ def _collect_shared_folder_zip_level(folder, pre_skipped, folder_id, path_prefix
         if _zip_skip_if_e2e(file, zip_path, pre_skipped):
             continue
 
-        file_path = _zip_member_payload_path(file, zip_path, pre_skipped)
-        if file_path:
-            files_to_zip.append((file_path, zip_path, file))
-            print(f'[FOLDER DOWNLOAD] Added file: {file.orig_name}')
-
-    # Queue non-trashed subfolders (parent ownership carries down)
-    subfolders = Folder.query.filter_by(parent_id=folder_id, is_trashed=False).all()
-    print(f'[FOLDER DOWNLOAD] Found {len(subfolders)} subfolders in folder {folder_id}')
-    for subfolder in reversed(subfolders):
-        # AUDIT FIX P2: an expired sub-folder cuts off everything below it.
-        if not _folder_not_expired(subfolder) or _locked_folder_share(subfolder, folder):
-            print(f'[FOLDER DOWNLOAD] Skipping expired subfolder: {_log_safe(subfolder.name)}')
-            continue
-        subfolder_path = os.path.join(path_prefix, safe_zip_entry_name(subfolder.name))
-        stack.append((subfolder.id, subfolder_path))
+        files_to_zip.append((zip_path, file))
 
     return files_to_zip

@@ -14,7 +14,10 @@ import (
 )
 
 // DB is the engine state database.
-type DB struct{ *sql.DB }
+type DB struct {
+	*sql.DB
+	read *sql.DB // read-only connections (Read); nil in a Read view
+}
 
 // Open opens (creating if needed) the database and applies pending migrations.
 func Open(path string) (*DB, error) {
@@ -31,19 +34,49 @@ func Open(path string) (*DB, error) {
 	for _, p := range []string{"journal_mode(WAL)", "synchronous(FULL)", "foreign_keys(1)", "busy_timeout(10000)"} {
 		q.Add("_pragma", p)
 	}
-	db, err := sql.Open("sqlite", "file:"+(&url.URL{Path: path}).EscapedPath()+"?"+q.Encode())
+	file := "file:" + (&url.URL{Path: path}).EscapedPath() + "?"
+	db, err := sql.Open("sqlite", file+q.Encode())
 	if err != nil {
 		return nil, err
 	}
-	// ponytail: one connection serialises all access (no SQLITE_BUSY between
-	// our own goroutines); add a read pool if queries ever queue behind writes.
+	// One writer connection serialises all writes (no SQLITE_BUSY between
+	// our own goroutines).
 	db.SetMaxOpenConns(1)
-	s := &DB{db}
+	s := &DB{DB: db}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
 	}
+	// Readers for IPC (Read): WAL lets them run beside a long write
+	// transaction instead of queueing behind it.
+	rq := url.Values{}
+	for _, p := range []string{"query_only(1)", "busy_timeout(10000)"} {
+		rq.Add("_pragma", p)
+	}
+	if s.read, err = sql.Open("sqlite", file+rq.Encode()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	s.read.SetMaxOpenConns(4)
 	return s, nil
+}
+
+// Read is the database on the read-only connections: queries see the last
+// commit without waiting for a running transaction. For IPC status and
+// lists; the sync's own reads stay on the writer (NodeGen relies on that).
+func (s *DB) Read() *DB {
+	if s.read == nil {
+		return s
+	}
+	return &DB{DB: s.read}
+}
+
+// Close closes the readers and the writer.
+func (s *DB) Close() error {
+	if s.read != nil {
+		s.read.Close()
+	}
+	return s.DB.Close()
 }
 
 // migrations are applied in order; PRAGMA user_version records how many ran.
@@ -211,6 +244,8 @@ var migrations = []string{
 	// cached nodes for rows synced before.
 	`ALTER TABLE synced ADD COLUMN e2ee INTEGER NOT NULL DEFAULT 0;
 	UPDATE synced SET e2ee = 1 WHERE kind = 'file' AND remote_id IN (SELECT id FROM remote_node WHERE kind = 'file' AND is_e2e = 1);`,
+	// 7: ops look their base row up by remote id (SyncedByRemote).
+	`CREATE INDEX synced_remote ON synced (sync_id, remote_id);`,
 }
 
 // remoteNodeDDL is part of migration 1 (live table + snapshot staging table).

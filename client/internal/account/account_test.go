@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -190,6 +192,49 @@ func TestStatusWhileTheServerStalls(t *testing.T) {
 	began := time.Now()
 	if st := m.Status(ctx); !st.SignedIn || quiet.requests != 1 || time.Since(began) > time.Second {
 		t.Fatalf("status right after a /me without an answer asked again: %d requests in %v", quiet.requests, time.Since(began))
+	}
+}
+
+// countStalled is stalled, safe for concurrent requests.
+type countStalled struct{ requests atomic.Int32 }
+
+func (s *countStalled) RoundTrip(r *http.Request) (*http.Response, error) {
+	s.requests.Add(1)
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+// Callers that ask at once (IPC status, the sync path's Versioning) share
+// one /me instead of each sending their own.
+func TestStatusSharesOneMe(t *testing.T) {
+	ctx := context.Background()
+	m, srv, _, _ := setup(t, false)
+	if err := m.Authorize(ctx, AuthorizeParams{Server: srv.URL, Username: "alice", Password: password, DeviceName: "PC"}); err != nil {
+		t.Fatal(err)
+	}
+	m.Status(ctx)
+	quiet := &countStalled{}
+	if err := m.SetOptions(api.Options{Version: "0.1.0", Transport: quiet}); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.meAt = time.Time{}
+	m.mu.Unlock()
+	short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if st := m.Status(short); st.StorageLimit != 1000 {
+				t.Errorf("status lost the cached numbers: %+v", st)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := quiet.requests.Load(); n != 1 {
+		t.Fatalf("%d /me requests for 8 concurrent callers", n)
 	}
 }
 

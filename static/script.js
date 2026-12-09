@@ -914,23 +914,31 @@ function _onUploadBodyProgress(e, prog, state, uploadFileId) {
   }
 }
 
+// The next poll is scheduled once the previous reply is in, so slow replies
+// never pile up; pollToken stops a reply that lands after the stop.
 function _startUploadProgressPolling(uploadFileId, prog) {
-  prog.pollInterval = setInterval(async () => {
+  const token = {};
+  prog.pollToken = token;
+  const poll = async () => {
     try {
       const resp = await fetch(`/upload/progress/${uploadFileId}`);
-      if (!resp.ok) return;
-      const data = await resp.json();
-      _renderUploadPhase(data, prog);
+      if (resp.ok) {
+        const data = await resp.json();
+        if (prog.pollToken === token) _renderUploadPhase(data, prog);
+      }
     } catch (e) {
       // Polling errors are non-critical
     }
-  }, 1000);
+    if (prog.pollToken === token) prog.pollInterval = setTimeout(poll, 1000);
+  };
+  prog.pollInterval = setTimeout(poll, 1000);
 }
 
 function _stopUploadProgressPolling(prog) {
   if (prog.pollInterval) {
-    clearInterval(prog.pollInterval);
+    clearTimeout(prog.pollInterval);
     prog.pollInterval = null;
+    prog.pollToken = null;
     const speedLabel = document.getElementById('progressSpeedLabel');
     if (speedLabel) speedLabel.textContent = 'Speed';
   }

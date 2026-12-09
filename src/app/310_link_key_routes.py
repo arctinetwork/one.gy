@@ -23,26 +23,19 @@ def regenerate_file_link(file_id):
         return _backup_read_only_error()
 
     rewrite_lock = _acquire_file_rewrite_lock(file.id)
-    lifecycle_lock = _acquire_file_lifecycle_lock(file)
+    lifecycle_lock = work_dir = None
     try:
-        # Fresh snapshot under the locks: a concurrent trash/delete or staged
-        # rewrite of this file must not race the copy + PK rotation below.
+        # Copy the payload under the rewrite lock alone: copying a large file
+        # while holding the owner's lifecycle lock stalled every upload, move
+        # and delete of that user for as long as the copy ran. Staged rewrites
+        # of this file wait on the rewrite lock, and the row is checked again
+        # under the lifecycle lock before the copy is published.
         db.session.rollback()
         file = db.session.get(File, file_id, populate_existing=True)
         if not file or file.is_trashed:
             return jsonify({'error': 'FILE NOT FOUND'}), 404
+        staged = (file.filename, file.disk_size, file.payload_checksum)
 
-        old_id = file.id
-        old_filename = file.filename
-        old_code = file.short_code
-        new_id = str(uuid.uuid4())
-        new_filename = f'{new_id}.enc'
-        new_short_code = generate_short_code() if file.short_code else None
-
-        # Copy physical file to new name (keeps original until DB commit succeeds).
-        # The StorageManager call also creates replica rows for the new object and
-        # queues remote nodes to copy new_filename instead of inheriting stale rows.
-        #
         # AUDIT FIX (F6 connectivity-aware existence): do NOT gate on
         # storage.file_exists(), which swallows per-backend connectivity errors and
         # reports a healthy-but-unreachable remote replica as "missing" — that would
@@ -51,12 +44,45 @@ def regenerate_file_link(file_id):
         # verified local/remote failover and only returns None when no node can
         # actually serve the bytes.
         try:
-            old_path = storage.get_file_path(old_filename)
-            if old_path and os.path.exists(old_path):
-                storage.store_file_copy(new_filename, old_path)
-            else:
-                print(f'[FILE] Warning: physical file not retrievable during regenerate: {old_filename}')
+            old_path = storage.get_file_path(staged[0])
+            if not old_path or not os.path.exists(old_path):
+                print(f'[FILE] Warning: physical file not retrievable during regenerate: {staged[0]}')
                 return jsonify({'error': 'FAILED TO REGENERATE LINK: FILE DATA UNAVAILABLE'}), 404
+            work_dir = create_work_dir('regenerate_link_')
+            staged_payload = os.path.join(work_dir, 'payload')
+            shutil.copyfile(old_path, staged_payload)
+            staged_ok = not staged[2] or _sha256_file(staged_payload) == staged[2]
+        except Exception as e:
+            print(f'[FILE] Error copying file during regenerate: {e}')
+            return jsonify({'error': 'FAILED TO REGENERATE LINK: FILE SYSTEM ERROR'}), 500
+        if not staged_ok:
+            print(f'[ERROR] [FILE] Checksum mismatch on {staged[0]} during regenerate; refused')
+            return jsonify({'error': 'FAILED TO REGENERATE LINK: FILE DATA UNAVAILABLE'}), 500
+
+        lifecycle_lock = _acquire_file_lifecycle_lock(file)
+        # Fresh snapshot under the locks: a concurrent trash/delete must not
+        # race the PK rotation below, and the staged copy must still be the
+        # committed payload.
+        db.session.rollback()
+        file = db.session.get(File, file_id, populate_existing=True)
+        if not file or file.is_trashed:
+            return jsonify({'error': 'FILE NOT FOUND'}), 404
+        if (file.filename, file.disk_size, file.payload_checksum) != staged:
+            return jsonify({'error': 'FILE CHANGED DURING REGENERATE, TRY AGAIN'}), 409
+
+        old_id = file.id
+        old_filename = file.filename
+        old_code = file.short_code
+        new_id = str(uuid.uuid4())
+        new_filename = f'{new_id}.enc'
+        new_short_code = generate_short_code() if file.short_code else None
+
+        # Publish the staged copy under the new name (keeps the original until
+        # the DB commit succeeds). The StorageManager call also creates replica
+        # rows for the new object and queues remote nodes to copy new_filename
+        # instead of inheriting stale rows.
+        try:
+            storage.store_file(new_filename, staged_payload)
         except Exception as e:
             print(f'[FILE] Error copying file during regenerate: {e}')
             return jsonify({'error': 'FAILED TO REGENERATE LINK: FILE SYSTEM ERROR'}), 500
@@ -182,6 +208,8 @@ def regenerate_file_link(file_id):
     finally:
         _release_lifecycle_lock(lifecycle_lock)
         _release_file_rewrite_lock(rewrite_lock)
+        if work_dir:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     # DB commit succeeded: the new object is tracked and the OLD file + thumbnail
     # objects were tombstoned and un-tracked atomically above. Purge the OLD
@@ -317,6 +345,26 @@ def set_folder_link_secret(folder_id):
         print(f'[FOLDER] Link shared set for folder: {_log_safe(folder.name)}')
     return jsonify({'success': True, 'share_token': target_folder.share_token})
 
+def _name_link_key_folders(user_id):
+    """Folders whose link-wrapped name key user_id may set: their own live ones."""
+    return Folder.query.filter_by(user_id=user_id, is_trashed=False)
+
+
+def _name_link_key_wrap_error(data):
+    """The 400 response for a malformed link-wrapped folder name key, else None."""
+    if not isinstance(data, dict) or not data.get('encrypted_name_key') or not data.get('nonce'):
+        return jsonify({'error': 'INVALID REQUEST'}), 400
+    return _e2ee_wrap_field_error((
+        ('encrypted_name_key', data['encrypted_name_key'], 48),
+        ('name_key_nonce', data['nonce'], 12),
+    ))
+
+
+def _store_name_link_key(folder, data):
+    folder.link_encrypted_name_key = data['encrypted_name_key']
+    folder.link_name_key_nonce = data['nonce']
+
+
 @app.route('/folder/<int:folder_id>/name-link-key', methods=['POST'])
 @limiter.limit(file_ops_rate_limit)
 @login_required
@@ -325,28 +373,61 @@ def set_folder_name_link_key(folder_id):
     The folder name key is re-wrapped with the link-specific secret (URL fragment).
     This allows anyone with the share link to decrypt the folder name."""
     user = _current_session_user()
-    folder = Folder.query.filter_by(id=folder_id, user_id=user.id, is_trashed=False).first()
+    folder = _name_link_key_folders(user.id).filter_by(id=folder_id).first()
     if not folder:
         return jsonify({'error': 'FOLDER NOT FOUND'}), 404
     if not folder.encrypted_name_key:
         return jsonify({'error': 'FOLDER HAS NO ENCRYPTED NAME'}), 400
     
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or not data.get('encrypted_name_key') or not data.get('nonce'):
-        return jsonify({'error': 'INVALID REQUEST'}), 400
-    _wrap_err = _e2ee_wrap_field_error((
-        ('encrypted_name_key', data['encrypted_name_key'], 48),
-        ('name_key_nonce', data['nonce'], 12),
-    ))
+    _wrap_err = _name_link_key_wrap_error(data)
     if _wrap_err:
         return _wrap_err
     
-    folder.link_encrypted_name_key = data['encrypted_name_key']
-    folder.link_name_key_nonce = data['nonce']
+    _store_name_link_key(folder, data)
     db.session.commit()
     
     print(f'[FOLDER] Link name key set for folder: {_log_safe(folder.name)} (id={folder.id})')
     return jsonify({'success': True})
+
+_MAX_BATCH_NAME_LINK_KEYS = 500
+
+@app.route('/folder/batch-name-link-key', methods=['POST'])
+@limiter.limit(file_ops_rate_limit)
+@login_required
+def batch_set_folder_name_link_keys():
+    """Store link-wrapped folder name keys for up to _MAX_BATCH_NAME_LINK_KEYS
+    folders in one transaction, with the rules of /folder/<id>/name-link-key.
+    Body: {"items": [{"folder_id", "encrypted_name_key", "nonce"}]}. Answers
+    {"success": true, "keyed": [ids], "failed": [ids]}; failed ids are not this
+    user's live folders with an encrypted name."""
+    user = _current_session_user()
+    data = request.get_json(silent=True)
+    items = data.get('items') if isinstance(data, dict) else None
+    if not isinstance(items, list) or not items or len(items) > _MAX_BATCH_NAME_LINK_KEYS:
+        return jsonify({'error': 'INVALID REQUEST'}), 400
+    wraps = {}
+    for item in items:
+        folder_id = item.get('folder_id') if isinstance(item, dict) else None
+        if isinstance(folder_id, bool) or not isinstance(folder_id, (int, str)):
+            return jsonify({'error': 'INVALID REQUEST'}), 400
+        try:
+            folder_id = int(folder_id)
+        except ValueError:
+            return jsonify({'error': 'INVALID REQUEST'}), 400
+        wrap_err = _name_link_key_wrap_error(item)
+        if wrap_err:
+            return wrap_err
+        wraps[folder_id] = item
+    folders = _name_link_key_folders(user.id).filter(Folder.id.in_(list(wraps))).all()
+    keyed = []
+    for folder in folders:
+        if folder.encrypted_name_key:
+            _store_name_link_key(folder, wraps[folder.id])
+            keyed.append(folder.id)
+    db.session.commit()
+    print(f'[FOLDER] Link name keys set for {len(keyed)} folders')
+    return jsonify({'success': True, 'keyed': keyed, 'failed': sorted(set(wraps) - set(keyed))})
 
 @app.route('/folder/<int:folder_id>/encrypt-name', methods=['POST'])
 @limiter.limit(file_ops_rate_limit)
@@ -724,7 +805,9 @@ def download_encrypted(file_id):
             subtitle='THE LINK MAY BE INVALID OR THE FILE MAY HAVE BEEN REMOVED',
             detail='THE LINK MAY BE INVALID OR THE FILE MAY HAVE BEEN REMOVED'), 404
 
-    encrypted_path = storage.get_file_path(file.filename)
+    # The stream below verifies the payload checksum, so a local copy needs no
+    # full pre-hash before the first byte when one is recorded.
+    encrypted_path = storage.get_file_path(file.filename, verify_hash=not file.payload_checksum)
     if not encrypted_path or not os.path.exists(encrypted_path):
         return render_template('notfound.html',
             title='FILE UNAVAILABLE',

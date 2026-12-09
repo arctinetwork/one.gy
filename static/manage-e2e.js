@@ -341,13 +341,12 @@ window.ManageModalE2E = function(m) {
 
     const encResp = await fetch(`/f/${target.id}/encrypted`)
     if (!encResp.ok) throw new Error('FAILED TO DOWNLOAD ENCRYPTED FILE')
-    const encData = await encResp.arrayBuffer()
 
-    updateReencryptToast(t, 'DECRYPTING...', 40)
-
-    const decrypted = await OneGyCrypto.decryptFileForDownload(
-      encData, keyInfo.encrypted_file_key, keyInfo.file_key_nonce, masterKey,
-      (p) => { updateReencryptToast(t, 'DECRYPTING...', 40 + p * 20) }
+    // Each chunk decrypts as soon as it has downloaded.
+    const fileKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(keyInfo.encrypted_file_key, keyInfo.file_key_nonce, masterKey)
+    const decrypted = await OneGyCrypto.decryptResponse(
+      encResp, fileKey,
+      (p) => { updateReencryptToast(t, 'DECRYPTING...', 20 + p * 0.4) }
     )
 
     updateReencryptToast(t, 'RE-ENCRYPTING ON SERVER...', 60)
@@ -562,13 +561,13 @@ window.ManageModalE2E = function(m) {
       }
 
       let completed = 0
-      for (const fileInfo of nonE2EFiles) {
+      await _convertInPool(nonE2EFiles, async (fileInfo) => {
         updateReencryptToast(t, `ENCRYPTING ${completed + 1}/${nonE2EFiles.length}`, 5 + (completed / nonE2EFiles.length) * 90, fileInfo.name)
         const r = await _encryptFolderFile(fileInfo, masterKey)
         if (r.ok) progress.succeeded++
         if (r.linkKeyFailed) linkKeyFailures++
         completed++
-      }
+      })
 
       updateReencryptToast(t, 'COMPLETE!', 100)
 
@@ -615,6 +614,35 @@ window.ManageModalE2E = function(m) {
     } else {
       cfg().showToast('FAILED TO ENCRYPT FILES. CHECK CONSOLE FOR DETAILS', 'error')
     }
+  }
+
+  // Folder conversions run a few files at a time. The byte cap bounds the
+  // plaintext and ciphertext they hold at once; a file over it runs alone.
+  // A failure stops new files from starting and is thrown once the running
+  // ones have settled, so the batch's succeeded count is final when it throws.
+  const CONVERT_POOL = 3
+  const CONVERT_POOL_BYTES = 256 * 1024 * 1024
+
+  async function _convertInPool(files, work) {
+    const running = new Set()
+    let next = 0
+    let bytes = 0
+    let failure = null
+    for (;;) {
+      while (!failure && next < files.length && running.size < CONVERT_POOL &&
+             (!running.size || bytes + (Number(files[next].size) || 0) <= CONVERT_POOL_BYTES)) {
+        const fileInfo = files[next++]
+        const size = Number(fileInfo.size) || 0
+        bytes += size
+        const job = work(fileInfo)
+          .catch((err) => { if (!failure) failure = err })
+          .then(() => { bytes -= size; running.delete(job) })
+        running.add(job)
+      }
+      if (!running.size) break
+      await Promise.race(running)
+    }
+    if (failure) throw failure
   }
 
   // One file of a folder batch. A failed download or make-private is logged
@@ -709,11 +737,11 @@ window.ManageModalE2E = function(m) {
       await _decryptFolderFileNames(e2eFiles, masterKey)
 
       let completed = 0
-      for (const fileInfo of e2eFiles) {
+      await _convertInPool(e2eFiles, async (fileInfo) => {
         updateReencryptToast(t, `DECRYPTING ${completed + 1}/${e2eFiles.length}`, 5 + (completed / e2eFiles.length) * 90, fileInfo.name)
         if (await _decryptFolderFile(fileInfo, masterKey)) progress.succeeded++
         completed++
-      }
+      })
 
       updateReencryptToast(t, 'COMPLETE!', 100)
 
@@ -776,11 +804,8 @@ window.ManageModalE2E = function(m) {
       console.error(`[MANAGE MODAL] Failed to download ${fileInfo.name}`)
       return false
     }
-    const encData = await encResp.arrayBuffer()
-
-    const decrypted = await OneGyCrypto.decryptFileForDownload(
-      encData, fileInfo.encrypted_file_key, fileInfo.file_key_nonce, masterKey
-    )
+    const fileKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(fileInfo.encrypted_file_key, fileInfo.file_key_nonce, masterKey)
+    const decrypted = await OneGyCrypto.decryptResponse(encResp, fileKey)
 
     const makeResp = await _postForm(`/f/${fileInfo.id}/make-public`, _makePublicForm(decrypted, fileInfo.name))
     if (!makeResp.ok) {
