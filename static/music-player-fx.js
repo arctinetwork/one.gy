@@ -558,6 +558,7 @@
   // The canvas follows the bar through the ResizeObserver (_startFx); the
   // loop stops while paused and core's 'playing' listener (_startFx) picks it up again.
   Object.assign(mp, {
+    _setFxMenu,
     _toggleFx,
     _startFx,
     _stopFxLoop,

@@ -346,14 +346,30 @@
 
   function _navigateMusic(type, id) {
     if (!type || !id) return
-    if (window.MusicBrowse && typeof window.MusicBrowse.navigate === 'function') {
+    var page = mp._pageWin()
+    if (page.MusicBrowse && typeof page.MusicBrowse.navigate === 'function') {
       // On the music page: open the view in place (fullscreen would hide it)
       if (mp._isFullscreen) mp._collapseFullscreen()
-      window.MusicBrowse.navigate(type, id)
-    } else {
-      // Navigate to the music page with hash for deep-link (read by music.js)
-      window.location.href = '/music#' + type + ':' + encodeURIComponent(id)
+      page.MusicBrowse.navigate(type, id)
+      return
     }
+    // Navigate the page (in the player shell: its iframe, the player stays)
+    // to the music page with hash for deep-link (read by music.js)
+    var done = false
+    var go = function() {
+      if (done) return
+      done = true
+      page.location.href = '/music#' + type + ':' + encodeURIComponent(id)
+    }
+    if (page !== window && mp._isFullscreen) {
+      // Collapsing pops the fullscreen history entry (history.back() is async):
+      // navigate after it, or that traversal could cancel the navigation
+      window.addEventListener('popstate', go, { once: true })
+      setTimeout(go, 400)
+      mp._collapseFullscreen()
+      return
+    }
+    go()
   }
 
   Object.assign(mp, {

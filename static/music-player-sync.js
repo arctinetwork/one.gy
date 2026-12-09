@@ -559,7 +559,7 @@
   function _syncResetForLocalPlayback() {
     mp._syncRemoteTarget = null
     mp._syncPhantomDeviceId = null
-    if (!mp._syncPhantomMode && !mp._syncPhantomKeepaliveActive && !mp._syncPhantomTimer && !mp._syncPhantomPositionTimer && !audio.loop &&
+    if (!mp._syncPhantomMode && !mp._syncPhantomKeepaliveActive && !mp._syncPhantomTimer && !mp._syncPhantomPositionTimer &&
         !(mp.playerEl && mp.playerEl.classList.contains('mp-phantom'))) return
 
     mp._syncPhantomMode = false

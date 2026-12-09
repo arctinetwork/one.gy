@@ -161,8 +161,12 @@
       // E2EE names arrive as server placeholders ("encrypted_<id>.mp3"):
       // decrypt them with the session keys, as the file list does.
       let masterKey = null
-      if (data.files.some(f => f.is_e2e) && typeof OneGyCrypto !== 'undefined' && OneGyCrypto.hasSessionKeys()) {
-        try { masterKey = await OneGyCrypto.getMasterKeyFromSession() } catch (e) {}
+      if (data.files.some(f => f.is_e2e)) {
+        // The player shell has no crypto.js of its own (the files page has)
+        if (typeof OneGyCrypto === 'undefined') await mp._loadPart('crypto').catch(function() {})
+        if (typeof OneGyCrypto !== 'undefined' && OneGyCrypto.hasSessionKeys()) {
+          try { masterKey = await OneGyCrypto.getMasterKeyFromSession() } catch (e) {}
+        }
       }
       const names = await Promise.all(data.files.map(f => _subfolderTrackName(f, masterKey)))
       if (mp.playlist !== targetPlaylist) return

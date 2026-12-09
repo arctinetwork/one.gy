@@ -159,9 +159,12 @@
   }
   // With the on-screen keyboard up the editor shrinks to the visible area, so
   // the caret line and the status bar stay above the keyboard.
+  // In the player shell (shell-bridge.js) the page is an iframe at the top
+  // window's origin: the keyboard shrinks the top window's viewport, not this one
+  var VIEW = window.__onegyBridge ? window.top : window
   function fitViewport () {
-    var modal = $('previewModal'), vv = window.visualViewport; if (!modal) return
-    var on = !!vv && modal.classList.contains('preview-visible') && modal.classList.contains('pv-text') && vv.scale < 1.05 && vv.height < window.innerHeight - 1
+    var modal = $('previewModal'), vv = VIEW.visualViewport; if (!modal) return
+    var on = !!vv && modal.classList.contains('preview-visible') && modal.classList.contains('pv-text') && vv.scale < 1.05 && vv.height < VIEW.innerHeight - 1
     modal.style.top = on ? vv.offsetTop + 'px' : ''
     modal.style.height = on ? vv.height + 'px' : ''
     modal.style.bottom = on ? 'auto' : ''
@@ -987,7 +990,7 @@
     // with the page itself pinch-zoomed).
     var sx = null, sy = 0
     stage.addEventListener('touchstart', function (e) {
-      var pinched = window.visualViewport && visualViewport.scale > 1.05
+      var pinched = VIEW.visualViewport && VIEW.visualViewport.scale > 1.05
       sx = e.touches.length === 1 && !_zoomed && !pinched && galleryIndex(_current) >= 0 ? e.touches[0].clientX : null
       sy = e.touches[0].clientY
     }, { passive: true })
@@ -997,7 +1000,12 @@
       sx = null
       if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) step(dx < 0 ? 1 : -1)
     }, { passive: true })
-    if (window.visualViewport) { visualViewport.addEventListener('resize', fitViewport); visualViewport.addEventListener('scroll', fitViewport) }
+    var vv = VIEW.visualViewport
+    if (vv) {
+      vv.addEventListener('resize', fitViewport); vv.addEventListener('scroll', fitViewport)
+      // The top window's viewport outlives this page in the player shell
+      window.addEventListener('pagehide', function () { vv.removeEventListener('resize', fitViewport); vv.removeEventListener('scroll', fitViewport) })
+    }
     window.addEventListener('beforeunload', function (e) { if (_editorDirty || _saving) { e.preventDefault(); e.returnValue = '' } })
   }
   window.addEventListener('popstate', onPopState)

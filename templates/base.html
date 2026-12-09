@@ -3,6 +3,8 @@
 <html lang="en"{% if desktop_app %} class="is-desktop-app"{% endif %}{% if request.method == 'POST' %} data-update-hold{% endif %}>
 <head>
   <meta charset="utf-8">
+  {# Shown in the player shell's iframe (227_player_shell.py): music plays on in the top window #}
+  {% if player_framed %}<script src="{{ versioned_static('shell-bridge.js') }}" data-uid="{{ shell_uid }}" data-player="0" data-mirror="{{ '0' if request.method == 'POST' or shell_mirror is sameas false else '1' }}"></script>{% endif %}
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ csrf_token() }}">
   <meta name="onegy-build" content="{{ ui_build }}" data-breaking="{{ ui_breaking }}">

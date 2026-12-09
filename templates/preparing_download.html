@@ -4,6 +4,8 @@
    navigated away from. #}
 {% extends 'base.html' %}
 {% set ui_v2 = true %}
+{# In the player shell: a reload of the top window must not start another prep #}
+{% set shell_mirror = false %}
 {% block title %}Preparing download{% endblock %}
 {% block head_extra %}<link rel="stylesheet" href="{{ versioned_static('gateway.css') }}">{% endblock %}
 

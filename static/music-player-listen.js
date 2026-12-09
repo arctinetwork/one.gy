@@ -20,7 +20,7 @@
   var _lastInputAt = Date.now()
 
   function _reportable() {
-    return mp._context === 'music-library' && !mp._syncPhantomMode && !mp._syncRemoteTarget && !audio.loop
+    return mp._context === 'music-library' && !mp._syncPhantomMode && !mp._syncRemoteTarget && !mp._syncPhantomKeepaliveActive
   }
 
   function _muted() {

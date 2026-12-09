@@ -4,8 +4,6 @@
 
   const { _ssGet, _ssRemove, _isIOS, audio, _stripAudioExtension, _coverUrl } = mp
 
-  var _iosBackgroundRetryTimer = null      // retry timer for iOS background resume
-
   // ─── Media Session API (lock screen / notification controls) ────
   function _updateMediaSession(track) {
     if (!('mediaSession' in navigator) || !track) return
@@ -134,7 +132,6 @@
         }
         // User explicitly paused via Control Center / lock screen
         mp._wasPlayingBeforeBackground = false
-        _stopIOSBackgroundKeepalive()
         audio.pause()
       },
       nexttrack: function() {
@@ -190,8 +187,10 @@
         _updateMediaSessionPositionState()
       },
     }
+    // iOS shows either track or skip buttons on the lock screen: keep the track ones
+    if (_isIOS) actions.seekforward = actions.seekbackward = null
     for (var action in actions) {
-      try { navigator.mediaSession.setActionHandler(action, _asUserInput(actions[action])) } catch(e) {}
+      try { navigator.mediaSession.setActionHandler(action, actions[action] && _asUserInput(actions[action])) } catch(e) {}
     }
   }
 
@@ -200,38 +199,6 @@
     return function(details) {
       mp._listenInput()
       return handler(details)
-    }
-  }
-
-  // ─── iOS Background Audio Keepalive ────────────────────────────
-  // iOS Safari aggressively suspends audio when the page is backgrounded.
-  // This keepalive periodically tries to resume playback in the background.
-  // iOS allows limited JS execution via setInterval for ~30s after
-  // backgrounding, and the Media Session play action can also trigger it.
-  // The keepalive starts when the page goes hidden (if audio was playing)
-  // and stops when the page returns to the foreground.
-  function _startIOSBackgroundKeepalive() {
-    if (_iosBackgroundRetryTimer) return
-    if (!_isIOS) return
-    var attempts = 0
-    var maxAttempts = 15  // ~30s of retries at 2s intervals
-    _iosBackgroundRetryTimer = setInterval(function() {
-      attempts++
-      if (attempts > maxAttempts || !mp._wasPlayingBeforeBackground) {
-        _stopIOSBackgroundKeepalive()
-        return
-      }
-      if (audio.paused && mp._wasPlayingBeforeBackground) {
-        mp._resumeAudioContext()
-        audio.play().catch(function() {})
-      }
-    }, 2000)
-  }
-
-  function _stopIOSBackgroundKeepalive() {
-    if (_iosBackgroundRetryTimer) {
-      clearInterval(_iosBackgroundRetryTimer)
-      _iosBackgroundRetryTimer = null
     }
   }
 
@@ -432,35 +399,23 @@
     _saveState()
   })
 
-  // Also save on visibility change (tab close, mobile switch)
-  // On iOS, this is also where we handle background audio suspension and
-  // foreground resume — iOS Safari aggressively suspends audio when the
-  // page is backgrounded and the AudioContext + audio element need to be
-  // explicitly resumed when the page returns to the foreground.
+  // Also save on visibility change (tab close, mobile switch).
+  // Playback goes on in the background by itself; a track an interruption
+  // (a call, another app's audio) paused meanwhile resumes on return.
+  // Retrying play() while hidden would fight the interruption.
   document.addEventListener('visibilitychange', function() {
     if (document.visibilityState === 'hidden') {
       if (mp.isVisible) _saveState()
+      // In the player shell pagehide is rare: a discarded background tab must not lose a long play
+      mp._listenCheckpoint()
 
       // ── Track whether audio was playing when backgrounded ──
       // Used to auto-resume on foreground return.
-      if (mp.isPlaying && !mp._syncPhantomMode) {
-        mp._wasPlayingBeforeBackground = true
-        // On iOS, try to keep audio alive by re-calling play().
-        // iOS Safari sometimes allows a brief play() call from the
-        // visibilitychange handler (it's technically still in the
-        // foreground when 'hidden' fires).
-        if (_isIOS) {
-          mp._resumeAudioContext()
-          audio.play().catch(function() {})
-          // Start periodic keepalive retries for iOS background
-          _startIOSBackgroundKeepalive()
-        }
-      }
+      if (mp.isPlaying && !mp._syncPhantomMode) mp._wasPlayingBeforeBackground = true
     } else if (document.visibilityState === 'visible') {
       // Sync slows down or stops while hidden: catch up right away.
       mp._syncKick()
       // ── Foreground resume ──
-      _stopIOSBackgroundKeepalive()
       if (mp._wasPlayingBeforeBackground && !mp._syncPhantomMode) {
         mp._wasPlayingBeforeBackground = false
         mp._resumeAudioContext()
@@ -500,7 +455,6 @@
     _updateMediaSession,
     _updateMediaSessionPositionState,
     _initMediaSession,
-    _stopIOSBackgroundKeepalive,
     _restoreState,
   })
 })(window._mpCore)

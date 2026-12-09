@@ -1,0 +1,48 @@
+<!doctype html>
+{# The persistent player shell (src/app/227_player_shell.py, docs/music-player-shell.md):
+   the top window of a signed-in app page. It owns the music player and shows the
+   page in one same-origin iframe (static/player-shell.js); the page side is
+   static/shell-bridge.js. Navigation stays in the iframe, so the player never
+   unloads. No nav, banners or core.js here: the page in the iframe has those. #}
+{% set _mp_uid = shell_uid %}
+<html lang="en" data-rd-shell>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <meta name="onegy-build" content="{{ ui_build }}" data-breaking="{{ ui_breaking }}">
+  <script nonce="{{ csp_nonce }}">/* pre-paint theme (no FOUC) */(function(){try{var t=localStorage.getItem('onegy_theme');var ok=['frost','frost-dark'];document.documentElement.setAttribute('data-theme',ok.indexOf(t)>=0?t:'frost-dark')}catch(e){document.documentElement.setAttribute('data-theme','frost-dark')}})();</script>
+  <title>ONE.GY</title>
+  <link rel="icon" type="image/x-icon" href="{{ versioned_static('logos/favicon.ico') }}">
+  <link rel="icon" type="image/png" sizes="32x32" href="{{ versioned_static('logos/favicon-32x32.png') }}">
+  <link rel="apple-touch-icon" sizes="180x180" href="{{ versioned_static('logos/apple-touch-icon.png') }}">
+  <link rel="manifest" href="{{ versioned_static('manifest.webmanifest') }}">
+  <meta name="theme-color" content="#161616">
+  <link rel="preload" href="{{ url_for('static', filename='vendor/fonts/inter-latin-400-normal.woff2') }}" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="{{ url_for('static', filename='vendor/fonts/inter-latin-600-normal.woff2') }}" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="{{ versioned_static('core.css') }}">
+  <link rel="stylesheet" href="{{ versioned_static('components.css') }}">
+  <link rel="stylesheet" href="{{ versioned_static('themes.css') }}">
+  <link rel="stylesheet" href="{{ versioned_static('ui-v2.css') }}">
+  <link rel="stylesheet" href="{{ versioned_static('music.css') }}">
+</head>
+<body class="rd-body ui-v2 rd-shell">
+<iframe class="rd-shell-frame" id="shellFrame" name="onegy-shell" title="ONE.GY" allow="fullscreen"></iframe>
+{# Right after the iframe: defines window.OneGyShell before the page can load, then sets its src #}
+<script src="{{ versioned_static('player-shell.js') }}" data-uid="{{ shell_uid }}"></script>
+{% include 'partials/_music_player.html' %}
+<div class="toast-container" id="toastContainer"></div>
+<script nonce="{{ csp_nonce }}">
+  function showToast(message, category){var c=document.getElementById('toastContainer');if(!c){c=document.createElement('div');c.id='toastContainer';c.className='toast-container';document.body.appendChild(c);}var t=document.createElement('div');t.className='toast-message toast-'+(category||'error');t.textContent=String(message).toUpperCase().replace(/[.!?]+$/,'');c.appendChild(t);setTimeout(function(){t.style.opacity='0';setTimeout(function(){t.remove();},400);},3500);}
+</script>
+<script src="{{ versioned_static('music-player-core.js') }}" defer></script>
+<script src="{{ versioned_static('music-player-ui.js') }}" defer></script>
+<script src="{{ versioned_static('music-player-session.js') }}" defer></script>
+<script src="{{ versioned_static('music-player-playback.js') }}" defer></script>
+<script src="{{ versioned_static('music-player-queue.js') }}" defer></script>
+<script src="{{ versioned_static('music-player-listen.js') }}" defer></script>
+<script src="{{ versioned_static('music-player-sync.js') }}" defer></script>
+<script src="{{ versioned_static('music-player-devices.js') }}" defer></script>
+<script src="{{ versioned_static('music-player.js') }}" defer></script>
+</body>
+</html>

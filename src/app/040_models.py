@@ -1056,6 +1056,8 @@ _SETTING_DEFAULTS = {
     'allow_api_keys': allow_api_keys,
     'welcome_folder_enabled': welcome_folder_enabled,
     'allow_music': allow_music,
+    # Music keeps playing across pages: app pages load inside the player shell (227_player_shell.py)
+    'music_player_shell': True,
     'replication_speed': 'steady',
     'replication_source': 'primary_fallback',
     'health_check_interval': '300',

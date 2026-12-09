@@ -50,6 +50,9 @@
     getPreviewId: () => mp._previewId ? mp._previewId() : null,
     previewReady: (id, track, offsetMs, context) => mp._previewReady ? mp._previewReady(id, track, offsetMs, context) : false,
     setPreviewLabel: (id, text) => { if (mp._previewLabel) mp._previewLabel(id, text) },
+    // The player shell (static/player-shell.js): a page loaded in its iframe, input there
+    pageChanged: _initFirst(_pageChanged),
+    frameInput: _initFirst(_frameInput),
   }
 
   function init(context, shareToken) {
@@ -66,8 +69,6 @@
     // The player loads after the page's scripts: the music page no longer gets to pass its context
     mp._context = context || (document.getElementById('muView') ? 'music-library' : 'dashboard')
     mp._browseShareToken = shareToken || ''
-    // The add-to-playlist menu lives in music.js (music page only)
-    mp.playerEl.classList.toggle('mp-no-add', !document.getElementById('muView'))
 
     _restructureBar()
 
@@ -228,7 +229,7 @@
       e.stopPropagation()
       var trackId = (mp.currentIndex >= 0 && mp.playlist[mp.currentIndex]) ? mp.playlist[mp.currentIndex].id : null
       if (!trackId) return
-      if (window.MusicBrowse) {
+      if (mp._pageWin().MusicBrowse) {
         document.dispatchEvent(new CustomEvent('musicplayer:fslike', { detail: { id: trackId, button: barHeartBtn } }))
         return
       }
@@ -266,6 +267,7 @@
     const savedFx = _lsGet('mp_fx')
     mp._fxEnabled = savedFx === null ? true : savedFx === '1'
     if (mp.fxBtn && mp._fxEnabled) mp.fxBtn.classList.add('mp-btn-active')
+    if (mp.fxBtn && mp._isIOS) mp.fxBtn.style.display = 'none'  // no visualizer there (mp._fxShown)
 
     // Set initial volume from saved state (slider shows linear position, not curved volume)
     if (volumeSlider) {
@@ -374,11 +376,14 @@
       audio.addEventListener('timeupdate', mp._onTimeUpdate)
       audio.addEventListener('loadedmetadata', mp._onMetadataLoaded)
       audio.addEventListener('ended', mp._onTrackEnded)
+      audio.addEventListener('seeking', mp._onLoopEnd)
       audio.addEventListener('play', mp._onAudioPlay)
       audio.addEventListener('pause', mp._onAudioPause)
       audio.addEventListener('error', mp._onError)
       // Only real playback ends an error streak (not the silent keepalive loop).
-      audio.addEventListener('playing', function () { if (!audio.loop) mp._errorSkipCount = 0 })
+      audio.addEventListener('playing', function () { if (!mp._syncPhantomKeepaliveActive) mp._errorSkipCount = 0 })
+      // iOS drops Media Session handlers set before the element became Now Playing
+      audio.addEventListener('playing', mp._initMediaSession)
       document.addEventListener('keydown', mp._onGlobalKeydown)
       _singletonEventsBound = true
     }
@@ -410,15 +415,7 @@
     // data-music: the music feature is on (the sync API needs it).
     mp._syncLoggedIn = !!(mp.playerEl.dataset.uid && mp.playerEl.dataset.music)
     mp._initSyncDeviceId()
-    // Devices button in the music page's top bar: reachable with no bar shown
-    mp.pageDevicesBtn = document.getElementById('muDevicesBtn')
-    if (mp.pageDevicesBtn && mp._syncLoggedIn) {
-      mp.pageDevicesBtn.hidden = false
-      mp.pageDevicesBtn.addEventListener('click', function(e) {
-        e.stopPropagation()
-        mp._toggleDevicesPanel()
-      })
-    }
+    _pageChanged(document)
     if (mp.devicesBtn) {
       mp.devicesBtn.addEventListener('click', function(e) {
         e.stopPropagation()
@@ -444,6 +441,37 @@
     }
   }
 
+  // The page the player serves: this document, or in the player shell the
+  // page its iframe loaded (MusicPlayer.pageChanged, on every page load)
+  function _pageChanged(doc) {
+    // The add-to-playlist menu lives in music.js (music page only)
+    mp.playerEl.classList.toggle('mp-no-add', !doc.getElementById('muView'))
+    // Devices button in the music page's top bar: reachable with no bar shown
+    mp.pageDevicesBtn = doc.getElementById('muDevicesBtn')
+    if (mp.pageDevicesBtn && mp._syncLoggedIn && !mp.pageDevicesBtn._mpBound) {
+      mp.pageDevicesBtn._mpBound = true
+      mp.pageDevicesBtn.hidden = false
+      mp.pageDevicesBtn.addEventListener('click', function(e) {
+        e.stopPropagation()
+        mp._toggleDevicesPanel()
+      })
+    }
+    mp._syncUpdateDevicesButton()
+  }
+
+  // A click or key in the player shell's page never reaches this document:
+  // what a click here would do (close the panels, prime autoplay inside the
+  // gesture) and listening-history activity. kind: 'click', 'devices' (the
+  // page's Devices button, which toggles the panel itself), 'key'
+  var _primeFromPage = null
+  function _frameInput(kind) {
+    mp._listenInput()
+    if (kind === 'key') return
+    if (_primeFromPage) _primeFromPage()
+    if (kind !== 'devices' && mp.devicesPanel) mp.devicesPanel.classList.remove('mp-devices-visible')
+    if (mp._setFxMenu) mp._setFxMenu(false)
+  }
+
   // ── Pre-warm autoplay permission for phantom mode ──
   // Mobile browsers require a user gesture to allow audio.play().
   // Phantom mode enters from a fetch() callback (no gesture), so the
@@ -460,9 +488,9 @@
   function _bindAutoplayPrimer() {
     if (!mp._syncLoggedIn || !mp._syncEnabled) return
     var ctxPrimed = false, elementPrimed = false
-    document.addEventListener('click', function _primeAutoplay() {
+    function _primeAutoplay() {
       var others = mp._syncOthersOnline()
-      var primeCtx = !ctxPrimed && (others || !!document.getElementById('muView'))
+      var primeCtx = !ctxPrimed && (others || !!mp._pageWin().document.getElementById('muView'))
       var primeElement = !elementPrimed && others
       if (!primeCtx && !primeElement) return
       ctxPrimed = ctxPrimed || primeCtx
@@ -483,7 +511,9 @@
           primer.play().then(function() { primer.pause() }).catch(function() {})
         } catch (e) {}
       }, 0)
-    }, true)
+    }
+    document.addEventListener('click', _primeAutoplay, true)
+    _primeFromPage = _primeAutoplay
   }
 
   // ─── Expose globally ───────────────────────────────────────────
@@ -496,7 +526,7 @@
   document.addEventListener('DOMContentLoaded', function() {
     var el = document.getElementById('musicPlayer')
     if (!el || el._mpInitialized) return
-    if (_ssGet('mp_state') || document.getElementById('muView')) init()
+    if (_ssGet('mp_state') || document.getElementById('muView') || window.OneGyShell) init()
     else _whenIdle(function() { if (!el._mpInitialized) init() }, 300)
   })
 })(window._mpCore)

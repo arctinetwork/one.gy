@@ -273,10 +273,12 @@
     if (!mp._isFullscreen || !mp.playerEl) return
     mp._isFullscreen = false
 
-    // Pop the history entry we pushed on expand (unless triggered by popstate -- already popped)
-    if (!fromPopstate) {
+    // Pop the history entry we pushed on expand (unless triggered by popstate --
+    // already popped -- or a page in the player shell pushed one above it)
+    if (!fromPopstate && !mp._fsHistoryStale) {
       history.back()
     }
+    mp._fsHistoryStale = false
 
     // Repaint progress fill with default colors
     mp._updateProgressFill()

@@ -11,6 +11,7 @@
 
   function _onAudioPlay() {
     if (mp._syncPhantomMode) return  // silent keepalive — phantom manages its own state
+    audio.loop = true  // a track's end is the loop's jump back (_onLoopEnd)
     mp.isPlaying = true
     mp._updatePlayButton()
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'
@@ -25,11 +26,6 @@
           }
         }).catch(function() {})
       }
-      return
-    }
-    // (Not when the track simply ended: play() would restart it.)
-    if (_isIOS && document.visibilityState === 'hidden' && mp._wasPlayingBeforeBackground && !audio.ended) {
-      audio.play().catch(function() {})
       return
     }
     // A pause during the last seconds must stop the incoming track too, or the
@@ -53,6 +49,36 @@
       e.preventDefault()
       togglePlay()
     }
+  }
+
+  // ─── Track End ──────────────────────────────────────────────────
+  // Real tracks loop (_onAudioPlay). When an <audio> element plays to its
+  // natural end, WebKit closes the page's audio session (iOS 17+), and an
+  // installed app in the background cannot open it again: the next track
+  // would wait, paused, until the app is opened (WebKit bugs 261858, 267606).
+  // Looping, the element seeks back to its start instead, and that jump is the
+  // end. _lastPlayPos tells it from other seeks: every currentTime write
+  // (below) and a new source move it along, so only the loop's own jump goes
+  // from well into the track back to its start.
+  var _lastPlayPos = 0
+  var _timeProp = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime')
+  if (_timeProp && _timeProp.set) {
+    Object.defineProperty(audio, 'currentTime', {
+      configurable: true,
+      get: function() { return _timeProp.get.call(audio) },
+      set: function(t) { _timeProp.set.call(audio, t); _lastPlayPos = _timeProp.get.call(audio) },
+    })
+  }
+  audio.addEventListener('emptied', function() { _lastPlayPos = 0 })
+
+  // On seeking, and on timeupdate (an engine may report the jump there first).
+  // True: the track ended.
+  function _onLoopEnd() {
+    if (!audio.loop || mp._syncPhantomMode || !(_lastPlayPos > 1) || !(audio.currentTime < 0.5)) return false
+    _lastPlayPos = 0
+    audio.pause()  // the restarted track is not heard while the next one loads
+    _onTrackEnded()
+    return true
   }
 
   // ─── Track Loading ──────────────────────────────────────────────
@@ -179,7 +205,6 @@
     } else {
       // User explicitly paused — don't auto-resume on foreground return
       mp._wasPlayingBeforeBackground = false
-      mp._stopIOSBackgroundKeepalive()
       audio.pause()
     }
   }
@@ -269,7 +294,6 @@
   // tab returns to the foreground.
   function _pauseAtQueueEnd() {
     mp._wasPlayingBeforeBackground = false
-    mp._stopIOSBackgroundKeepalive()
     audio.pause()
   }
 
@@ -352,11 +376,11 @@
     if (mp._abortE2ELoad) mp._abortE2ELoad()
     if (mp._isFullscreen) mp._collapseFullscreen(true)
     mp._cancelCrossfade()
-    mp._stopIOSBackgroundKeepalive()
     mp._wasPlayingBeforeBackground = false
-    audio.loop = false  // clear silent keepalive loop flag if set
+    audio.loop = false
     audio.pause()
     _clearAudioSrc()
+    mp._setAudioSessionType('auto')  // nothing plays here now: other apps' audio is left alone
     if (mp._currentBlobUrl) {
       URL.revokeObjectURL(mp._currentBlobUrl)
       mp._currentBlobUrl = null
@@ -405,6 +429,8 @@
   // ─── Audio Event Handlers ──────────────────────────────────────
   function _onTimeUpdate() {
     if (mp._syncPhantomMode) return  // phantom mode drives progress via interpolation, not the silent keepalive
+    if (_onLoopEnd()) return
+    _lastPlayPos = audio.currentTime
     mp._listenTick()
     if (!isNaN(audio.duration) && audio.duration > 0) {
       if (!mp._scrubbing) {
@@ -453,7 +479,8 @@
           }
         }
 
-        if (isAtSuggestedBoundary && timeRemaining <= 5 && timeRemaining > 0.5) {
+        // Not on iOS: it ignores element volume, both tracks would play at full volume
+        if (isAtSuggestedBoundary && !_isIOS && timeRemaining <= 5 && timeRemaining > 0.5) {
           mp._startCrossfade()
         }
       }
@@ -558,6 +585,7 @@
     _onAudioPlay,
     _onAudioPause,
     _onGlobalKeydown,
+    _onLoopEnd,
     _loadTrack,
     _seekToProgress,
     togglePlay,

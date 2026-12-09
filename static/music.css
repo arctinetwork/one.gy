@@ -11,14 +11,25 @@
 
 /* The bar rides on every app page (_app_base.html): the other full-height
    shells end above it, scrolling pages scroll past it. --mp-h is the room it
-   takes at the bottom of the screen: fixed bottom layers add var(--mp-h,0px). */
-.ui-v2:has(.music-player.mp-visible:not(.mp-fs-open)){ --mp-h:68px; }
+   takes at the bottom of the screen: fixed bottom layers add var(--mp-h,0px).
+   --mp-bar-h is that room while the bar shows (72px below 850px). */
+:root{ --mp-bar-h:68px; }
+.ui-v2:has(.music-player.mp-visible:not(.mp-fs-open)){ --mp-h:var(--mp-bar-h); }
 .ui-v2:has(.music-player.mp-visible:not(.mp-fs-open)) .nt-shell{ height:calc(100dvh - var(--nav-h) - 68px); }
 /* Admin is a full-height shell only above 900px; below it the page scrolls (admin.css) */
 @media (min-width:901px){
   .ui-v2:has(.music-player.mp-visible:not(.mp-fs-open)) :is(.adm-layout, .adm-side){ height:calc(100dvh - var(--nav-h) - 68px); }
 }
 .ui-v2:has(.music-player.mp-visible:not(.mp-fs-open)):not(:has(.fx-shell, .nt-shell, .mu-shell, .bw-shell, .adm-layout)) .rd-app-main{ padding-bottom:68px; }
+
+/* Player shell (templates/shell.html): the page is an iframe that ends above
+   the bar, so nothing in it lies under the bar (the page has no player of its
+   own: --mp-h stays 0 there). Fullscreen keeps the size: the page stays put
+   under the overlay. */
+html[data-rd-shell], html[data-rd-shell] body{ height:100%; margin:0; overflow:hidden; overscroll-behavior:none; }
+html[data-rd-shell]{ scrollbar-gutter:auto; }
+.rd-shell-frame{ position:fixed; top:0; left:0; display:block; width:100%; height:100%; border:0; }
+.ui-v2:has(.music-player.mp-visible) .rd-shell-frame{ height:calc(100% - var(--mp-bar-h)); }
 
 /* ============================================================================
    PLAYER BAR — desktop: three columns (track · transport + progress · tools)
@@ -186,7 +197,7 @@ body.mp-fs-open{ overflow:hidden; }
 /* Mobile player: floating mini bar + fullscreen "Now playing". 850px is the
    threshold music-player.js uses for tap-to-expand. */
 @media (max-width:850px){
-  .ui-v2:has(.music-player.mp-visible:not(.mp-fs-open)){ --mp-h:72px; }
+  :root{ --mp-bar-h:72px; }
 
   .ui-v2 .music-player:not(.mp-fullscreen){
     left:8px; right:8px; bottom:calc(8px + env(safe-area-inset-bottom)); border:0; border-radius:12px;

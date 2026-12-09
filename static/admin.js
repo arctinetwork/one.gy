@@ -480,6 +480,7 @@
           tog('allow_registration', 'Open registration', 'Allow new accounts to sign up.') +
           tog('allow_temp_uploads', 'Quick Share', 'Enable anonymous temporary uploads.') +
           tog('allow_music', 'Music', 'Show the Music section.') +
+          tog('music_player_shell', 'Music across pages', 'Keep the player running while moving between pages (pages load inside a player shell).') +
           tog('allow_api_keys', 'API keys', 'Let users create programmatic API keys.') +
           tog('captcha_enabled', 'Captcha', 'Require captcha on sensitive actions.') +
           tog('welcome_folder_enabled', 'Welcome folder', 'Seed new accounts with a welcome folder.'),

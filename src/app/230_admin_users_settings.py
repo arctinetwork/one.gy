@@ -693,6 +693,7 @@ def admin_api_settings():
         'allow_api_keys': get_setting('allow_api_keys'),
         'welcome_folder_enabled': get_setting('welcome_folder_enabled'),
         'allow_music': get_setting('allow_music'),
+        'music_player_shell': get_setting('music_player_shell'),
         'storage_cache_ttl_minutes': get_numeric_setting('storage_cache_ttl_minutes'),
         # AUDIT FIX D5: trash retention is a setting now, not a magic constant.
         'trash_retention_hours': get_trash_retention_hours(),
@@ -730,7 +731,7 @@ def admin_api_settings_update():
 
     import math as _math
 
-    boolean_keys = {'allow_registration', 'captcha_enabled', 'allow_temp_uploads', 'allow_api_keys', 'welcome_folder_enabled', 'allow_music',
+    boolean_keys = {'allow_registration', 'captcha_enabled', 'allow_temp_uploads', 'allow_api_keys', 'welcome_folder_enabled', 'allow_music', 'music_player_shell',
                     'allow_desktop_sync', 'music_discovery_enabled', 'music_downloads_enabled', 'music_proxy_direct'}
     numeric_keys = {'storage_cache_ttl_minutes', 'trash_retention_hours', 'max_devices_per_user', 'desktop_pin_max_age_days',
                     'sync_tombstone_retention_days', 'sync_upload_session_ttl',

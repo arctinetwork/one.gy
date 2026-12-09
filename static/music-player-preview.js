@@ -74,7 +74,6 @@
     // The queue's track pauses (and stays current) as on a user pause
     if (!audio.paused) {
       mp._wasPlayingBeforeBackground = false
-      mp._stopIOSBackgroundKeepalive()
       audio.pause()
     }
     var el = new Audio('/music/catalog/preview/' + encodeURIComponent(t.dz_id))
@@ -181,7 +180,7 @@
     _toggle()
   }, true)
   // The queue's element starting (a pick, Next, a remote command, phantom mode) ends the preview
-  audio.addEventListener('play', function() { if (pv) _stop(audio.loop) })
+  audio.addEventListener('play', function() { if (pv) _stop(mp._syncPhantomKeepaliveActive) })
 
   Object.assign(mp, {
     _playPreview,

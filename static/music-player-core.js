@@ -130,8 +130,9 @@
   mp._chaosMode = false
 
   // ─── iOS Detection ────────────────────────────────────────────
-  // iOS Safari suspends audio when the page is backgrounded and requires
-  // special handling to maintain background playback and Media Session controls.
+  // iOS keeps a plain <audio> element playing in the background (also as an
+  // installed app), but not one routed through Web Audio, and it ignores the
+  // element's volume. Media Session controls need iOS-specific handling.
   var _isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
   mp._wasPlayingBeforeBackground = false  // tracks if audio was playing when page was hidden
@@ -304,6 +305,12 @@
     return _parts[name]
   }
 
+  // The window of the page the player serves: in the player shell
+  // (static/player-shell.js) the page lives in its iframe
+  function _pageWin() {
+    return (window.OneGyShell && OneGyShell.page && OneGyShell.page()) || window
+  }
+
   // Detach the media resource without an error event. `audio.src = ''` loads
   // the page URL as media, fails, and _onError would then auto-skip.
   function _clearAudioSrc() {
@@ -344,14 +351,23 @@
   // Every start of playback wakes it, whichever path called play()
   audio.addEventListener('play', _resumeAudioContext)
 
+  // An installed iOS app plays on in the background only in the long-form
+  // 'playback' audio session (Audio Session API, Safari 16.4+). Declared when
+  // something plays, not on load: opening a page claims nothing.
+  function _setAudioSessionType(type) {
+    try { if (navigator.audioSession) navigator.audioSession.type = type } catch (e) {}
+  }
+  audio.addEventListener('play', function() { _setAudioSessionType('playback') })
+
   // ─── Visualizer (music-player-fx.js, loaded when it can show) ──
   // The canvas is hidden in the mobile bar and fullscreen (850px, as in
   // music.css) and with reduced motion outside chaos mode: nothing is drawn
-  // or routed through Web Audio there.
+  // or routed through Web Audio there. Never on iOS: WebKit suspends the
+  // AudioContext in the background and the element routed into it goes silent.
   var _narrowMql = window.matchMedia ? window.matchMedia('(max-width: 850px)') : null
   var _calmMql = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null
   function _fxShown() {
-    return mp._fxEnabled && mp.isVisible && !(_narrowMql && _narrowMql.matches) &&
+    return mp._fxEnabled && mp.isVisible && !_isIOS && !(_narrowMql && _narrowMql.matches) &&
       (mp._chaosMode || !(_calmMql && _calmMql.matches))
   }
   // Stand-ins until the part arrives (it replaces them); a mirror shows no spectrum
@@ -390,9 +406,11 @@
     _stripAudioExtension,
     _coverUrl,
     _loadPart,
+    _pageWin,
     _clearAudioSrc,
     _ensureAudioContext,
     _resumeAudioContext,
+    _setAudioSessionType,
     _fxShown,
     _startFx,
     _toggleFx,

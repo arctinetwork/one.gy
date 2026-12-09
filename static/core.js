@@ -78,6 +78,13 @@
       root.classList.remove('rd-nav-open')
       if (toggle) toggle.setAttribute('aria-expanded', 'false')
     })
+    // In the player shell (shell-bridge.js) a click on the player never reaches
+    // this document: leaving it closes the menus instead
+    if (window.__onegyBridge) window.addEventListener('blur', function () {
+      closeMenus(null)
+      root.classList.remove('rd-nav-open')
+      if (toggle) toggle.setAttribute('aria-expanded', 'false')
+    })
 
     var nb = document.getElementById('notesNavBadge')
     if (nb && window.fetch) {
@@ -377,6 +384,10 @@
     var nativeFetch = window.fetch
     var lastCheck = 0, lastInput = Date.now(), seen = null, ready = null, toast = null, tick = null, net = 0
     var typed = null, typedAt = 0, back = 0
+    // In the player shell (shell-bridge.js) a reload takes the top window with
+    // it (player and page from the same build), never while music plays there
+    var shell = null
+    try { if (window.__onegyBridge) shell = window.top.OneGyShell } catch (e) {}
 
     // What the page before an update reload left for this one (same URL, just now).
     var resume = null
@@ -456,6 +467,7 @@
     // a page that answered a form post).
     function busy () {
       if (net > 0 || [].some.call(document.querySelectorAll('[data-update-hold]'), shown)) return true
+      try { if (shell && typeof shell.busy === 'function' && shell.busy()) return true } catch (e) {}
       if (window.OneGyCrypto && OneGyCrypto.busy && OneGyCrypto.busy()) return true
       // Every page's unsaved-work and upload guard is a cancelling beforeunload listener.
       var ev = new Event('beforeunload', { cancelable: true })
@@ -477,7 +489,7 @@
     function reload () {
       fetchBuild().then(function (d) {
         if (!d || !d.build) return
-        if (d.build !== meta.content) { keepPlace(); location.reload(); return }
+        if (d.build !== meta.content) { keepPlace(); (shell ? window.top : window).location.reload(); return }
         clearInterval(tick)
         if (toast) toast.remove()
         ready = seen = toast = null
@@ -496,7 +508,7 @@
       btn.type = 'button'
       btn.className = 'rd-btn rd-btn-ghost rd-btn-sm'
       btn.textContent = 'Reload'
-      btn.addEventListener('click', function () { keepPlace(); location.reload() })
+      btn.addEventListener('click', function () { keepPlace(); (shell ? window.top : window).location.reload() })
       toast.appendChild(btn)
       host.appendChild(toast)
     }
@@ -581,10 +593,11 @@
       setInterval(function () { check() }, CHECK_MS)
     }
 
-    return { init: init, busy: busy, resume: resume, note: showBuildNote }
+    return { init: init, busy: busy, resume: resume, note: showBuildNote, keepPlace: keepPlace }
   })()
   // ONE.GY Desktop asks before an update restart (desktop/docs/site-bridge.md).
-  window.OneGyUpdate = { busy: Update.busy, resume: Update.resume }
+  // keepPlace: the player shell saves the page's place before it reloads (player-shell.js)
+  window.OneGyUpdate = { busy: Update.busy, resume: Update.resume, keepPlace: Update.keepPlace }
 
     document.addEventListener('submit', function (e) {
       var form = e.target && e.target.closest ? e.target.closest('form.js-logout-form') : null

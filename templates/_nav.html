@@ -46,7 +46,7 @@
         <a class="rd-menu-item" href="{{ url_for('account') }}">Account &amp; settings</a>
         <a class="rd-menu-item" href="{{ url_for('account_devices') }}">Devices</a>
         <div class="rd-menu-sep"></div>
-        <form method="post" action="{{ url_for('logout') }}" class="js-logout-form">
+        <form method="post" action="{{ url_for('logout') }}" class="js-logout-form" target="_top">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <button class="rd-menu-item rd-menu-danger" type="submit">Sign out</button>
         </form>
@@ -108,7 +108,7 @@
           </div>
           <a class="rd-menu-item" href="{{ url_for('account') }}">Account &amp; settings</a>
           <div class="rd-menu-sep"></div>
-          <form method="post" action="{{ url_for('logout') }}" class="js-logout-form">
+          <form method="post" action="{{ url_for('logout') }}" class="js-logout-form" target="_top">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button class="rd-menu-item rd-menu-danger" type="submit">Log out</button>
           </form>
@@ -150,7 +150,7 @@
       {% if _cu.is_admin %}<a class="rd-nav-link {{ 'is-active' if _nav == 'admin' }}" href="{{ url_for('admin') }}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4.5 6v5.5c0 4.6 3.1 8 7.5 9.5 4.4-1.5 7.5-4.9 7.5-9.5V6z"/><path d="m9 12 2.2 2.2L15.5 10"/></svg>Admin</a>{% endif %}
       <button class="rd-nav-link rd-sync" type="button" data-desktop-sync data-username="{{ _cu.username }}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 0 1-13.7 5.6M4 12a8 8 0 0 1 13.7-5.6"/><path d="M18 3v3.6h-3.6M6 21v-3.6h3.6"/></svg>Sync<span class="rd-sync-dot" aria-hidden="true"></span><span class="rd-sync-note" hidden></span></button>
       <a class="rd-nav-link {{ 'is-active' if _nav == 'account' }}" href="{{ url_for('account') }}"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.5" r="3.8"/><path d="M4.5 20.5c.9-3.9 3.8-6 7.5-6s6.6 2.1 7.5 6"/></svg>Account</a>
-      <form method="post" action="{{ url_for('logout') }}" class="js-logout-form">
+      <form method="post" action="{{ url_for('logout') }}" class="js-logout-form" target="_top">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <button class="rd-nav-link rd-menu-danger" type="submit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4.5H7a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h7"/><path d="M10 12h10M16.5 8.5 20 12l-3.5 3.5"/></svg>Log out</button>
       </form>
