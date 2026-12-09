@@ -228,6 +228,19 @@ def post_fork(server, worker):
         print(f'[GUNICORN] Worker {worker.pid} failed to start scheduler watchdog: {e}')
         raise
 
+def _expire_idle_connections(worker):
+    """Let a graceful stop close idle keep-alive and pending connections now.
+
+    gthread (gunicorn 26) shuts down by waiting until no connection is left, but
+    it only checks keep-alive expiry after a socket event, so one idle
+    connection (the reverse proxy keeps a pool of them) held every stop until
+    the peer hung up, or until systemd killed the worker. These connections
+    carry no request; with their timers expired, the loop pass that SIGTERM
+    wakes up closes them. In-flight requests are untouched."""
+    for name in ('keepalived_conns', 'pending_conns'):
+        for conn in list(getattr(worker, name, None) or ()):
+            conn.timeout = 0
+
 def post_worker_init(worker):
     """Wrap the worker's SIGTERM handler so APScheduler is stopped cleanly the
     moment a graceful shutdown begins — BEFORE the interpreter tears down
@@ -254,6 +267,10 @@ def post_worker_init(worker):
         def _sigterm_with_scheduler_stop(signum, frame):
             try:
                 shutdown_scheduler_for_exit('SIGTERM')
+            except Exception:
+                pass
+            try:
+                _expire_idle_connections(worker)
             except Exception:
                 pass
             if callable(_gunicorn_sigterm):
