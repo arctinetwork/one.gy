@@ -591,6 +591,7 @@ def file_properties(file_id):
         'encrypted': file.is_e2e_encrypted,
         'is_public': file.is_public,
         'has_password': file.password_hash is not None,
+        'backup_status': _file_backup_status(file),
         'locked_e2e': False
     })
 
@@ -662,6 +663,7 @@ def file_manage_data(file_id):
         'download_count': file.download_count,
         'max_downloads': file.max_downloads,
         'is_temp': file.is_temp_upload,
+        'backup_status': _file_backup_status(file),
         'folder_id': file.folder_id,
         'is_link_shared': bool(file.is_link_shared),
         'has_file_link_key': bool(file.link_encrypted_file_key),
@@ -749,6 +751,7 @@ def file_manage_data_by_token(token):
         'download_count': file.download_count,
         'max_downloads': file.max_downloads,
         'is_temp': file.is_temp_upload,
+        'backup_status': _file_backup_status(file),
         'folder_id': file.folder_id,
         'is_link_shared': bool(file.is_link_shared),
         'has_file_link_key': bool(file.link_encrypted_file_key),

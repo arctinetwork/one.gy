@@ -220,20 +220,30 @@ func (r *run) clash(ppath string, g []*RemoteNode, names []string, used map[stri
 }
 
 // mergeInto moves the children of dup into main (MEGA's merge): identical
-// files are trashed, other name clashes get a " (n)" suffix on one.gy, and
-// the emptied duplicate is trashed. Sub-folder clashes merge on a later pass.
+// files are trashed, clashing folders merge recursively, other name clashes
+// get a " (n)" suffix on one.gy.
 func (r *run) mergeInto(main *RemoteNode, mainPath string, dup *RemoteNode) {
-	r.stallRemote(dup)
+	if !r.remoteStalled[dup.ID] {
+		r.stallRemote(dup)
+	}
+	if main.ReadOnly || dup.ReadOnly {
+		return
+	}
+	// A move or delete can fail or be deferred. Only a fresh snapshot
+	// showing no children permits trashing the folder itself.
+	if len(r.kids[dup.ID]) == 0 {
+		r.add(Op{Kind: TrashRemote, Path: mainPath, EntryKind: localfs.KindDir, RemoteID: dup.ID, RemoteSeq: dup.Seq,
+			RequireEmpty: true, Reason: "duplicate folder merged"})
+		return
+	}
 	have := map[string]*RemoteNode{}
 	for _, c := range r.kids[main.ID] {
-		if c.NameOK {
+		if c.NameOK && !r.remoteStalled[c.ID] {
 			have[r.key(r.names.ToLocal(c.Name))] = c
 		}
 	}
-	keep := false
 	for _, c := range r.kids[dup.ID] {
-		if !c.NameOK {
-			keep = true
+		if !c.NameOK || c.ReadOnly {
 			continue
 		}
 		name := c.Name
@@ -244,22 +254,23 @@ func (r *run) mergeInto(main *RemoteNode, mainPath string, dup *RemoteNode) {
 					RemoteSeq: c.Seq, Size: c.Size, Reason: "identical file in a duplicate folder"})
 				continue
 			}
-			if m.Kind != localfs.KindDir || c.Kind != localfs.KindDir {
-				for n := 2; ; n++ {
-					cand := localfs.InsertSuffix(c.Name, fmt.Sprintf(" (%d)", n))
-					if kk := r.key(r.names.ToLocal(cand)); have[kk] == nil {
-						name, k = cand, kk
-						break
-					}
+			if m.Kind == localfs.KindDir && c.Kind == localfs.KindDir {
+				// Plaintext folders cannot move onto a same-named sibling.
+				if dest := r.remote[m.ID]; dest != nil { // otherwise wait for its planned move
+					r.mergeInto(m, dest.path, c)
+				}
+				continue
+			}
+			for n := 2; ; n++ {
+				cand := localfs.InsertSuffix(c.Name, fmt.Sprintf(" (%d)", n))
+				if kk := r.key(r.names.ToLocal(cand)); have[kk] == nil {
+					name, k = cand, kk
+					break
 				}
 			}
 		}
 		have[k] = c
 		r.add(Op{Kind: MoveRemote, Path: join(mainPath, r.names.ToLocal(name)), EntryKind: c.Kind, RemoteID: c.ID, RemoteSeq: c.Seq,
 			ParentPath: mainPath, ParentRemoteID: main.ID, RemoteName: name, Reason: "merge duplicate folder"})
-	}
-	if !keep {
-		r.add(Op{Kind: TrashRemote, Path: mainPath, EntryKind: localfs.KindDir, RemoteID: dup.ID, RemoteSeq: dup.Seq,
-			Reason: "duplicate folder merged"})
 	}
 }

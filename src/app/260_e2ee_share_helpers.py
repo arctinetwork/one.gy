@@ -633,6 +633,13 @@ def _guest_temp_storage_used_bytes(now=None):
     return int(guest_used or 0)
 
 
+def _guest_upload_session_reserved_bytes():
+    """At-rest size of the open guest upload sessions (275_upload_sessions.py): they
+    hold their share of temp_total_max_gb from create until commit or expiry."""
+    return sum(_upload_stored_size(mode, size) for mode, size in _open_upload_sessions(UploadSession).filter(
+        UploadSession.user_id.is_(None)).with_entities(UploadSession.mode, UploadSession.cipher_size))
+
+
 # AUDIT FIX H4: in-flight guest-upload reservation. The authoritative global-cap
 # check (under the guest_temp_cap flock at finalize) only accounts for COMMITTED
 # rows in the DB, not bodies of OTHER uploads that are currently streaming to
@@ -736,8 +743,14 @@ def _sum_guest_temp_inflight(entries):
     return total
 
 
-def _reserve_guest_temp_inflight(reserve_bytes, total_cap_bytes):
-    """Try to reserve reserve_bytes of in-flight guest temp storage.
+class _TooManyGuestUploads(Exception):
+    """This address has too many uploads, or too many bytes, open."""
+
+
+def _reserve_guest_temp_inflight(reserve_bytes, total_cap_bytes, ip_hash=None):
+    """Try to reserve reserve_bytes of in-flight guest temp storage (total_cap_bytes 0
+    = no aggregate cap). With ip_hash the body also counts toward that address's
+    open uploads and bytes; raises _TooManyGuestUploads when they are used up.
 
     Returns an opaque reservation token the caller MUST pass to
     _release_guest_temp_inflight(), or None when the cap would be exceeded.
@@ -748,13 +761,17 @@ def _reserve_guest_temp_inflight(reserve_bytes, total_cap_bytes):
     lock = _acquire_scoped_lock(_GUEST_TEMP_INFLIGHT_SCOPE, prefix='guest')
     try:
         entries = _read_guest_temp_inflight_entries()
-        committed = _guest_temp_storage_used_bytes()
-        if committed + _sum_guest_temp_inflight(entries) + reserve_bytes > int(total_cap_bytes):
+        if ip_hash and _guest_address_full(ip_hash, entries, reserve_bytes):
+            raise _TooManyGuestUploads()
+        committed = _guest_temp_storage_used_bytes() + _guest_upload_session_reserved_bytes()
+        if total_cap_bytes and committed + _sum_guest_temp_inflight(entries) + reserve_bytes > int(total_cap_bytes):
             return None
         token = str(uuid.uuid4())
-        entries.append({'id': token, 'bytes': reserve_bytes, 'ts': time.time()})
+        entries.append({'id': token, 'bytes': reserve_bytes, 'ts': time.time(), 'ip': ip_hash})
         _write_guest_temp_inflight_entries(entries)
         return token
+    except _TooManyGuestUploads:
+        raise
     except Exception as e:
         print(f'[ERROR] Guest temp in-flight reservation failed: {e}')
         raise
@@ -777,13 +794,13 @@ def _release_guest_temp_inflight(token):
 
 
 def _guest_temp_remaining_bytes(total_cap_bytes):
-    """Remaining guest budget = cap - committed - in-flight (>= 0)."""
+    """Remaining guest budget = cap - committed - open sessions - in-flight (>= 0)."""
     lock = _acquire_scoped_lock(_GUEST_TEMP_INFLIGHT_SCOPE, prefix='guest')
     try:
         inflight = _sum_guest_temp_inflight(_read_guest_temp_inflight_entries())
     finally:
         _release_scoped_lock(lock)
-    committed = _guest_temp_storage_used_bytes()
+    committed = _guest_temp_storage_used_bytes() + _guest_upload_session_reserved_bytes()
     return max(int(total_cap_bytes) - committed - inflight, 0)
 
 

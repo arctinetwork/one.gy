@@ -9,6 +9,33 @@ export function bytes(n) {
   return `${i === 0 ? v : v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
 }
 
+// The site's words (localOnlyNote in static/upload-session.js) before files are
+// uploaded that get no remote backup, with its 1024-based units: the limit is
+// set in GiB. maxBytes 0: the server backs nothing up.
+export function localOnlyNote(maxBytes) {
+  if (!(maxBytes > 0)) return 'Local only — files are not remotely backed up. Keep another copy.';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let u = 0;
+  let n = maxBytes;
+  while (n >= 1024 && u < units.length - 1) { n /= 1024; u++; }
+  const size = u && n < 100 ? parseFloat(n.toFixed(1)) : Math.round(n);
+  return `Local only — files over ${size} ${units[u]} are not remotely backed up. Keep another copy.`;
+}
+
+// result.backup_status of a finished manual upload in the site's words
+// (OneGyBackup in static/core.js), or null: an unknown status shows nothing.
+const BACKUP = {
+  size: { label: 'Local only', text: 'local only, too large for remote backup' },
+  pending: { label: 'Backup pending', text: 'pending, not backed up yet' },
+  backed_up: { label: 'Backed up', text: 'backed up' },
+  failed: { label: 'Backup failed', text: 'failed, will be tried again' },
+  unavailable: { label: 'No remote backup', text: 'not available' },
+};
+export function backupInfo(t) {
+  const status = t.state === 'done' && t.direction === 'up' && t.result ? t.result.backup_status : null;
+  return Object.hasOwn(BACKUP, status) ? { status, ...BACKUP[status] } : null;
+}
+
 export const speed = (bps) => (bps > 0 ? `${bytes(bps)}/s` : '');
 
 export function count(n) {

@@ -296,7 +296,7 @@
   // Close on X / Esc / click-outside — but guard unsaved editor changes. While
   // a save is in flight the old prompt said "discard" although the save went on.
   function requestClose () {
-    if (_saving) { toast('SAVING. WAIT FOR THE SAVE TO FINISH', 'info'); return }
+    if (_saving) { toast('Saving. Wait for the save to finish', 'info'); return }
     if (_editorDirty && !window.confirm('Discard unsaved changes to this file?')) return
     _editorDirty = false
     close()
@@ -304,7 +304,7 @@
   function onPopState (e) {
     if (!_historyOpen) return
     e.stopImmediatePropagation()
-    if (_saving) toast('SAVING. WAIT FOR THE SAVE TO FINISH', 'info')
+    if (_saving) toast('Saving. Wait for the save to finish', 'info')
     if (_saving || (_editorDirty && !window.confirm('Discard unsaved changes to this file?'))) {
       history.pushState(Object.assign({}, history.state || {}, { fxPreview: true }), '', window.location.href)
       return
@@ -831,7 +831,7 @@
         if (dirty) { setStatus('is-mod', 'Unsaved changes'); saveBtn.disabled = false } else setStatus('is-saved', 'Saved')
       } catch (e) {
         if (!isCurrent(generation)) return
-        setStatus('is-err', 'Save failed'); saveBtn.disabled = false; toast('COULD NOT SAVE FILE: ' + String((e && e.message) || 'UNKNOWN ERROR').toUpperCase(), 'error')
+        setStatus('is-err', 'Save failed'); saveBtn.disabled = false; toast('Could not save file: ' + String((e && e.message) || 'Unknown error'), 'error')
       } finally {
         saving = false; _saving = false
       }

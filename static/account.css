@@ -11,7 +11,7 @@
 /* Section nav: sidebar rows on desktop, a sideways segmented strip on mobile */
 .acc-side{position:sticky;top:calc(var(--nav-h) + 24px)}
 .acc-nav{position:relative;display:flex;flex-direction:column;gap:1px}
-.acc-nav-link{display:flex;align-items:center;gap:10px;height:32px;padding:0 10px;border-radius:7px;
+.acc-nav-link{display:flex;align-items:center;gap:10px;height:32px;padding:0 10px;border-radius:var(--tab-item-radius);
   color:var(--text-dim);font-size:.86rem;font-weight:500;white-space:nowrap;text-decoration:none;transition:background .12s,color .12s}
 .acc-nav-link svg{width:16px;height:16px;flex:none}
 .acc-nav-link:hover{background:var(--hover);color:var(--text)}
@@ -43,17 +43,13 @@
 .acc-stat b{display:block;font-size:1.2rem;font-weight:600;letter-spacing:-.02em;line-height:1.25;font-variant-numeric:tabular-nums}
 .acc-stat span{display:block;margin-top:2px;font-size:.76rem;line-height:1.35;color:var(--text-dim)}
 
-/* Theme picker. The previews show the OTHER theme too, so they cannot use the
-   live tokens: the two swatch rules below are the only literals (legacy
-   allowance for theme preview swatches, see AGENTS.md). */
+/* Theme picker */
 .acc-theme-grid{display:grid;grid-template-columns:repeat(2,minmax(0,220px));gap:12px}
 .acc-theme-card{display:flex;flex-direction:column;min-width:0;padding:0;border:0;border-radius:10px;background:var(--surface);
   box-shadow:0 0 0 1px var(--line);overflow:hidden;cursor:pointer;text-align:left;color:var(--text);font:inherit;transition:box-shadow .14s}
 .acc-theme-card:hover{box-shadow:0 0 0 1px var(--line-strong)}
 .acc-theme-card[aria-pressed="true"]{box-shadow:0 0 0 2px var(--accent)}
 .ui-v2 .acc-theme-card:focus-visible{outline-offset:3px;border-radius:10px}
-.acc-theme-preview[data-swatch="frost"]{--sw-bg:#ffffff;--sw-ink:#111418;--sw-accent:#0e8fd6}
-.acc-theme-preview[data-swatch="frost-dark"]{--sw-bg:#08080a;--sw-ink:#ececef;--sw-accent:#37b6ff}
 .acc-theme-preview{--sw-pane:color-mix(in srgb,var(--sw-ink) 4%,var(--sw-bg));--sw-line:color-mix(in srgb,var(--sw-ink) 10%,var(--sw-bg));
   --sw-row:color-mix(in srgb,var(--sw-ink) 17%,var(--sw-bg));
   position:relative;display:block;height:92px;background:var(--sw-bg);border-bottom:1px solid var(--line)}
@@ -129,12 +125,12 @@
   .acc-side{top:var(--nav-h);z-index:5;margin-inline:calc(-1 * clamp(16px,4vw,32px));padding:8px clamp(16px,4vw,32px);
     background:var(--bg)}
   .acc-section{scroll-margin-top:calc(var(--nav-h) + 68px)}
-  .acc-nav{flex-direction:row;gap:2px;padding:3px;border-radius:9px;background:var(--surface);overflow-x:auto;scrollbar-width:none}
+  .acc-nav{flex-direction:row;gap:var(--tab-gap);padding:var(--tab-padding);border-radius:var(--tab-radius);background:var(--surface);overflow-x:auto;scrollbar-width:none}
   .acc-nav::-webkit-scrollbar{display:none}
-  .acc-nav-link{flex:none;height:30px;padding:0 12px;font-size:.82rem}
+  .acc-nav-link{flex:none;height:var(--tab-height);padding:0 12px;font-size:var(--tab-size)}
   .acc-nav-link svg{display:none}
   .acc-nav-link:hover{background:none}
-  .acc-nav-link.is-active, .acc-nav-link.acc-nav-danger.is-active{background:var(--raise);box-shadow:0 1px 2px rgba(0,0,0,.18),0 0 0 1px var(--line)}
+  .acc-nav-link.is-active, .acc-nav-link.acc-nav-danger.is-active{background:var(--raise);box-shadow:var(--tab-shadow)}
 }
 @media (max-width:480px){
   .acc-form-foot .rd-btn{flex:1 1 0}
@@ -144,7 +140,7 @@
   .acc-theme-desc{display:none}
 }
 @media (pointer:coarse){
-  .acc-nav-link{height:34px}
+  .acc-nav-link{height:var(--tab-height)}
 }
 @media (prefers-reduced-motion:reduce){
   .acc-meter-fill, .acc-theme-card, .acc-theme-check{transition:none}

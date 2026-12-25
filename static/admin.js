@@ -46,7 +46,7 @@
   function esc (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] }) }
   function csrf () { var m = document.querySelector('meta[name="csrf-token"]'); return m ? m.getAttribute('content') : '' }
   function toast (m, c) { if (window.showToast) window.showToast(m, c) }
-  function failToast (e, fallback) { toast((e && e.message) ? e.message : (fallback || 'FAILED'), 'error') }
+  function failToast (e, fallback) { toast((e && e.message) ? e.message : (fallback || 'Failed'), 'error') }
   function hdr (json) { var h = { 'X-CSRFToken': csrf(), 'X-Requested-With': 'XMLHttpRequest' }; if (json) h['Content-Type'] = 'application/json'; return h }
   // pending: a fetch already started for u (the template's stats prefetch).
   async function jget (u, pending) {
@@ -214,7 +214,8 @@
   // ---- Users ---------------------------------------------------------------
   function quotaParts (gb) {
     gb = Number(gb) || 0
-    if (gb >= 1024) return { amount: Math.round(gb / 1024 * 1000) / 1000, unit: 'TB' }
+    // Keep GB when the three-decimal TB control would change the allowance.
+    if (gb >= 1024 && Number.isInteger(gb / 1024 * 1000)) return { amount: gb / 1024, unit: 'TB' }
     if (gb < 1) return { amount: Math.round(gb * 1024 * 1000) / 1000, unit: 'MB' }
     return { amount: Math.round(gb * 1000) / 1000, unit: 'GB' }
   }
@@ -470,7 +471,7 @@
       function numRow (key, label, desc, min, max, step, unit, scale) {
         scale = scale || 1
         return '<div class="rd-field-row"><div class="rd-field-text"><label class="rd-field-label" for="admSet_' + key + '">' + esc(label) + '</label><p class="rd-field-hint">' + esc(desc) + '</p></div>' +
-          '<div class="adm-inline"><input class="form-input adm-num-input" type="number" id="admSet_' + key + '" min="' + min + '" max="' + max + '" step="' + step + '" data-setting-num="' + key + '" data-scale="' + scale + '" value="' + (s[key] != null ? s[key] / scale : '') + '"><span class="adm-unit">' + esc(unit) + '</span></div></div>'
+          '<div class="adm-inline"><input class="form-input adm-num-input" type="number" id="admSet_' + key + '" min="' + min + '" max="' + max + '" step="' + step + '" required data-setting-num="' + key + '" data-scale="' + scale + '" value="' + (s[key] != null ? s[key] / scale : '') + '"><span class="adm-unit">' + esc(unit) + '</span></div></div>'
       }
       S.settingsDirty = false
       paint('<div class="adm-narrow">' +
@@ -485,8 +486,15 @@
           tog('captcha_enabled', 'Captcha', 'Require captcha on sensitive actions.') +
           tog('welcome_folder_enabled', 'Welcome folder', 'Seed new accounts with a welcome folder.'),
           { sub: 'Applied across the service as soon as you save.' }) +
+        card('Uploads',
+          numRow('account_upload_max_gb', 'Account file limit', 'Largest single file a signed-in user can upload, 100 GiB at most. The account’s storage allowance still applies.', 0.01, 100, 0.01, 'GiB') +
+          numRow('temp_max_gb', 'Guest file limit', 'Largest single file a guest can upload with Quick Share, 100 GiB at most.', 0.01, 100, 0.01, 'GiB') +
+          numRow('temp_total_max_gb', 'Guest storage total', 'Space all guest files can use together. 0 removes this limit.', 0, 100000, 0.01, 'GiB') +
+          numRow('guest_upload_concurrency', 'Guest uploads at once', 'How many uploads one IP address can run at the same time without an account.', 1, 100, 1, 'uploads') +
+          numRow('upload_min_free_gb', 'Free disk reserve', 'Disk space uploads must leave free on this server. 0 turns the reserve off.', 0, 100000, 0.01, 'GiB') +
+          numRow('remote_backup_max_gb', 'Remote backup size limit', 'Account files up to and including this size are copied to remote storage. Larger files stay on this server only. 5 GiB is the maximum; 0 keeps every file on this server only.', 0, 5, 0.01, 'GiB'),
+          { sub: 'Guest files stay on this server and are never copied to remote storage. 1 GiB is 1,024 MiB.' }) +
         card('Limits and retention',
-          numRow('temp_max_gb', 'Temporary upload limit', 'Maximum size for one anonymous upload.', 0.01, 1024, 0.01, 'GB') +
           numRow('storage_cache_ttl_minutes', 'Staging cache lifetime', 'How long local staging/cache copies (repl_, .cache_, temp files; in cache mode, fully replicated local payloads) are kept before cleanup. Temp files are never removed before 30 minutes.', 1, 10080, 1, 'minutes') +
           numRow('trash_retention_hours', 'Trash retention', 'Time before trashed content is permanently purged.', 1, 8760, 1, 'hours'),
           { sub: 'Bound temporary content and background housekeeping.' }) +
@@ -888,13 +896,13 @@
 
   function createNode (epoch) {
     var name = ($('admNodeName').value || '').trim()
-    if (!name) { toast('NODE NAME REQUIRED', 'error'); return }
+    if (!name) { toast('Node name required', 'error'); return }
     var type = $('admNodeType').value
     jsend('POST', '/admin/api/storage/nodes', {
       name: name, node_type: type, is_primary: $('admNodePrimary').checked, config: collectNodeConfig()
     }).then(function (d) {
-      toast(d.message || 'NODE ADDED', 'success'); refreshTab('storage', epoch)
-    }).catch(function (e) { failToast(e, 'COULD NOT ADD NODE') })
+      toast(d.message || 'Node added', 'success'); refreshTab('storage', epoch)
+    }).catch(function (e) { failToast(e, 'Could not add node') })
   }
 
   function removeNode (id, name, epoch) {
@@ -904,20 +912,20 @@
       if (!atRisk) {
         confirmThen('Remove storage node "' + name + '"? Data already on it is NOT deleted.', function () {
           jsend('DELETE', '/admin/api/storage/nodes/' + id, {})
-            .then(function (d) { toast(d.warning || 'NODE REMOVED', 'success'); refreshTab('storage', epoch) })
-            .catch(function (e) { failToast(e, 'COULD NOT REMOVE NODE') })
+            .then(function (d) { toast(d.warning || 'Node removed', 'success'); refreshTab('storage', epoch) })
+            .catch(function (e) { failToast(e, 'Could not remove node') })
         }, { title: 'Remove storage node?', ok: 'Remove' })
         return
       }
       var typed = window.prompt('This node holds ' + atRisk + ' payload(s) with NO other copy. Removing it makes them unrecoverable.\n\n' +
         'Type the node name "' + name + '" to confirm:')
-      if (typed !== name) { toast('REMOVAL CANCELLED', 'error'); return }
+      if (typed !== name) { toast('Removal cancelled', 'error'); return }
       var phrase = window.prompt('Type: REMOVE EXCLUSIVE DATA RISK')
-      if (!phrase || phrase.trim().toUpperCase() !== 'REMOVE EXCLUSIVE DATA RISK') { toast('REMOVAL CANCELLED', 'error'); return }
+      if (!phrase || phrase.trim().toUpperCase() !== 'REMOVE EXCLUSIVE DATA RISK') { toast('Removal cancelled', 'error'); return }
       jsend('DELETE', '/admin/api/storage/nodes/' + id, { force: true, confirm_node_name: name, confirm_phrase: phrase.trim() })
-        .then(function (d) { toast(d.warning || 'NODE REMOVED', 'success'); refreshTab('storage', epoch) })
-        .catch(function (e) { failToast(e, 'COULD NOT REMOVE NODE') })
-    }).catch(function (e) { failToast(e, 'COULD NOT CHECK REMOVAL SAFETY') })
+        .then(function (d) { toast(d.warning || 'Node removed', 'success'); refreshTab('storage', epoch) })
+        .catch(function (e) { failToast(e, 'Could not remove node') })
+    }).catch(function (e) { failToast(e, 'Could not check removal safety') })
   }
 
   function saveTuning (epoch) {
@@ -929,8 +937,8 @@
       jsend('POST', '/admin/api/storage/verify-checksum', { enabled: $('admVerify').checked })
     ]
     Promise.all(jobs)
-      .then(function () { toast('REPLICATION SETTINGS SAVED', 'success'); refreshTab('storage', epoch) })
-      .catch(function (e) { failToast(e, 'COULD NOT SAVE REPLICATION SETTINGS') })
+      .then(function () { toast('Replication settings saved', 'success'); refreshTab('storage', epoch) })
+      .catch(function (e) { failToast(e, 'Could not save replication settings') })
   }
 
   // ---- Statistics ----------------------------------------------------------
@@ -1083,7 +1091,7 @@
       if (ok) toast(ok, 'success')
     } catch (err) {
       if (input.type === 'checkbox') input.checked = !input.checked
-      failToast(err, 'COULD NOT SAVE')
+      failToast(err, 'Could not save')
     }
     input.disabled = false; input.removeAttribute('data-music-busy')
     refreshTab('music', epoch)
@@ -1161,18 +1169,18 @@
       if (mrf) { S.muQ = mrf.getAttribute('data-music-rule-for'); S.muKeepHeavy = true; window.AdmMusic.setView(panel, 'rules'); refreshTab('music', epoch); return }
       var mac = t.closest('[data-music-artist-clear]')
       if (mac) {
-        jsend('POST', '/admin/api/music/artists/' + mac.getAttribute('data-music-artist-clear'), { mode: null, weight: 1 }).then(function () { refreshTab('music', epoch) }).catch(function (err) { failToast(err, 'COULD NOT SAVE') })
+        jsend('POST', '/admin/api/music/artists/' + mac.getAttribute('data-music-artist-clear'), { mode: null, weight: 1 }).then(function () { refreshTab('music', epoch) }).catch(function (err) { failToast(err, 'Could not save') })
         return
       }
       if (t.closest('[data-music-genre-add]')) {
         var gname = $('muGenreName'), gweight = $('muGenreWeight')
-        if (!gname || !gname.value.trim()) { toast('ENTER A GENRE', 'error'); return }
-        jsend('POST', '/admin/api/music/genres', { genre: gname.value.trim(), weight: parseFloat(gweight.value) }).then(function () { refreshTab('music', epoch) }).catch(function (err) { failToast(err, 'COULD NOT SAVE') })
+        if (!gname || !gname.value.trim()) { toast('Enter a genre', 'error'); return }
+        jsend('POST', '/admin/api/music/genres', { genre: gname.value.trim(), weight: parseFloat(gweight.value) }).then(function () { refreshTab('music', epoch) }).catch(function (err) { failToast(err, 'Could not save') })
         return
       }
       var mgr = t.closest('[data-music-genre-remove]')
       if (mgr) {
-        jsend('DELETE', '/admin/api/music/genres/' + mgr.getAttribute('data-music-genre-remove')).then(function () { refreshTab('music', epoch) }).catch(function (err) { failToast(err, 'REMOVE FAILED') })
+        jsend('DELETE', '/admin/api/music/genres/' + mgr.getAttribute('data-music-genre-remove')).then(function () { refreshTab('music', epoch) }).catch(function (err) { failToast(err, 'Remove failed') })
         return
       }
       var mps = t.closest('[data-music-preset]')
@@ -1182,12 +1190,12 @@
         return
       }
       if (t.closest('[data-music-retry]')) {
-        jsend('POST', '/admin/api/music/retry').then(function (d) { toast(plural(d.count, 'song') + ' will retry now', 'success'); refreshTab('music', epoch) }).catch(function (err) { failToast(err, 'RETRY FAILED') })
+        jsend('POST', '/admin/api/music/retry').then(function (d) { toast(plural(d.count, 'song') + ' will retry now', 'success'); refreshTab('music', epoch) }).catch(function (err) { failToast(err, 'Retry failed') })
         return
       }
       if (t.closest('[data-music-proxy-add]')) {
         var box = $('muProxyText'), text = box ? box.value : ''
-        if (!text.trim()) { toast('PASTE AT LEAST ONE PROXY', 'error'); return }
+        if (!text.trim()) { toast('Paste at least one proxy', 'error'); return }
         jsend('POST', '/admin/api/music/proxies', { text: text }).then(function (r) {
           var parts = [num(r.added) + (r.added === 1 ? ' proxy' : ' proxies') + ' added']
           if (r.duplicates) parts.push(num(r.duplicates) + ' already listed')
@@ -1195,20 +1203,20 @@
           toast(parts.join(' · '), r.rejected.length ? 'error' : 'success')
           S.muProxyDraft = ''
           refreshTab('music', epoch)
-        }).catch(function (err) { failToast(err, 'COULD NOT ADD PROXIES') })
+        }).catch(function (err) { failToast(err, 'Could not add proxies') })
         return
       }
       var mpr = t.closest('[data-music-proxy-remove]')
       if (mpr) {
         confirmThen('Remove ' + mpr.getAttribute('data-name') + '?', function () {
-          jsend('DELETE', '/admin/api/music/proxies/' + mpr.getAttribute('data-music-proxy-remove')).then(function () { refreshTab('music', epoch) }).catch(function (err) { failToast(err, 'REMOVE FAILED') })
+          jsend('DELETE', '/admin/api/music/proxies/' + mpr.getAttribute('data-music-proxy-remove')).then(function () { refreshTab('music', epoch) }).catch(function (err) { failToast(err, 'Remove failed') })
         }, { title: 'Remove proxy?', ok: 'Remove' })
         return
       }
       var mrm = t.closest('[data-music-remove]')
       if (mrm) {
         confirmThen('Remove ' + mrm.getAttribute('data-name') + ' from the list? It comes back if it starts again.', function () {
-          jsend('DELETE', '/admin/api/music/workers/' + mrm.getAttribute('data-music-remove')).then(function () { refreshTab('music', epoch) }).catch(function (err) { failToast(err, 'REMOVE FAILED') })
+          jsend('DELETE', '/admin/api/music/workers/' + mrm.getAttribute('data-music-remove')).then(function () { refreshTab('music', epoch) }).catch(function (err) { failToast(err, 'Remove failed') })
         }, { title: 'Remove worker?', ok: 'Remove' })
         return
       }
@@ -1225,8 +1233,8 @@
         var willPromote = ta.getAttribute('data-is-admin') !== '1'
         confirmThen((willPromote ? 'Grant administrator access to ' : 'Remove administrator access from ') + (ta.getAttribute('data-name') || 'this account') + '?', function () {
           jsend('POST', '/admin/user/' + ta.getAttribute('data-user-admin') + '/toggle_admin', { expected_current: ta.getAttribute('data-is-admin') === '1' ? 1 : 0 })
-            .then(function (d) { toast(d.username ? (d.username + ' IS NOW ' + (d.is_admin ? 'AN ADMIN' : 'A USER')) : 'UPDATED', 'success'); refreshTab('users', epoch) })
-            .catch(function (err) { failToast(err, 'COULD NOT UPDATE ADMIN STATUS') })
+            .then(function (d) { toast(d.username ? (d.username + ' is now ' + (d.is_admin ? 'an admin' : 'a user')) : 'Updated', 'success'); refreshTab('users', epoch) })
+            .catch(function (err) { failToast(err, 'Could not update admin status') })
         }, willPromote ? { title: 'Make administrator?', ok: 'Make admin', icon: I.shield, safe: true } : { title: 'Remove admin role?', ok: 'Remove role', icon: I.shield })
         return
       }
@@ -1234,8 +1242,8 @@
       if (revoke) {
         confirmThen('Sign out ' + revoke.getAttribute('data-name') + ' on every device and revoke all active API keys? Their data and password will not change.', function () {
           jsend('POST', '/admin/user/' + revoke.getAttribute('data-user-revoke') + '/revoke-access', {})
-            .then(function (d) { toast('ACCESS REVOKED FOR ' + String(d.username || '').toUpperCase(), 'success'); refreshTab('users', epoch) })
-            .catch(function (err) { failToast(err, 'COULD NOT REVOKE ACCESS') })
+            .then(function (d) { toast('Access revoked for ' + String(d.username || ''), 'success'); refreshTab('users', epoch) })
+            .catch(function (err) { failToast(err, 'Could not revoke access') })
         }, { title: 'Sign out everywhere?', ok: 'Sign out', icon: I.alert })
         return
       }
@@ -1243,8 +1251,8 @@
       if (td) {
         confirmThen('Delete user "' + td.getAttribute('data-name') + '" and all their data? This cannot be undone.', function () {
           jsend('POST', '/admin/user/' + td.getAttribute('data-user-del') + '/delete', {})
-            .then(function (d) { toast('DELETED USER ' + String(d.username || '').toUpperCase(), 'success'); refreshTab('users', epoch) })
-            .catch(function (err) { failToast(err, 'USER DELETION FAILED') })
+            .then(function (d) { toast('Deleted user ' + String(d.username || ''), 'success'); refreshTab('users', epoch) })
+            .catch(function (err) { failToast(err, 'User deletion failed') })
         }, { title: 'Delete account?', ok: 'Delete' })
         return
       }
@@ -1254,16 +1262,16 @@
       if (tmp) {
         confirmThen('Delete this temporary file?', function () {
           jsend('DELETE', '/admin/api/temp-files/' + encodeURIComponent(tmp.getAttribute('data-temp-del')), null)
-            .then(function () { toast('DELETED', 'success'); refreshTab('temp-files', epoch) })
-            .catch(function (err) { failToast(err, 'COULD NOT DELETE FILE') })
+            .then(function () { toast('Deleted', 'success'); refreshTab('temp-files', epoch) })
+            .catch(function (err) { failToast(err, 'Could not delete file') })
         }, { title: 'Delete file?', ok: 'Delete' })
         return
       }
       if (t.closest('#admCleanup')) {
         confirmThen('Run temp-file cleanup now?', function () {
           jsend('POST', '/admin/api/cleanup', {})
-            .then(function () { toast('CLEANUP DONE', 'success'); refreshTab('temp-files', epoch) })
-            .catch(function (err) { failToast(err, 'CLEANUP FAILED') })
+            .then(function () { toast('Cleanup done', 'success'); refreshTab('temp-files', epoch) })
+            .catch(function (err) { failToast(err, 'Cleanup failed') })
         }, { title: 'Run cleanup?', ok: 'Run cleanup', icon: I.refresh, safe: true })
         return
       }
@@ -1273,7 +1281,7 @@
       if (ntog) {
         jsend('POST', '/admin/api/notifications/' + ntog.getAttribute('data-notif-toggle') + '/toggle', {})
           .then(function () { refreshTab('notifications', epoch) })
-          .catch(function (err) { failToast(err, 'COULD NOT TOGGLE BANNER') })
+          .catch(function (err) { failToast(err, 'Could not toggle banner') })
         return
       }
       var ndel = t.closest('[data-notif-del]')
@@ -1281,7 +1289,7 @@
         confirmThen('Delete this banner?', function () {
           jsend('DELETE', '/admin/api/notifications/' + ndel.getAttribute('data-notif-del'), null)
             .then(function () { refreshTab('notifications', epoch) })
-            .catch(function (err) { failToast(err, 'COULD NOT DELETE BANNER') })
+            .catch(function (err) { failToast(err, 'Could not delete banner') })
         }, { title: 'Delete banner?', ok: 'Delete' })
         return
       }
@@ -1289,8 +1297,8 @@
       if (fbdel) {
         confirmThen('Delete this feedback?', function () {
           jsend('DELETE', '/admin/api/prompt-feedback/' + fbdel.getAttribute('data-fb-del'), null)
-            .then(function () { toast('DELETED', 'success'); refreshTab('feedback', epoch) })
-            .catch(function (err) { failToast(err, 'COULD NOT DELETE FEEDBACK') })
+            .then(function () { toast('Deleted', 'success'); refreshTab('feedback', epoch) })
+            .catch(function (err) { failToast(err, 'Could not delete feedback') })
         }, { title: 'Delete feedback?', ok: 'Delete' })
         return
       }
@@ -1304,32 +1312,32 @@
       if (t.closest('#admRetryErrors')) {
         confirmThen('Reset failed replication state so it can be retried?', function () {
           jsend('POST', '/admin/api/storage/retry-errors', { exhausted_only: false, include_deferred_deletes: true })
-            .then(function () { toast('FAILED STATE RESET', 'success'); refreshTab('storage', epoch) })
-            .catch(function (err) { failToast(err, 'COULD NOT RESET FAILED STATE') })
+            .then(function () { toast('Failed state reset', 'success'); refreshTab('storage', epoch) })
+            .catch(function (err) { failToast(err, 'Could not reset failed state') })
         }, { title: 'Retry failed items?', ok: 'Retry', icon: I.refresh, safe: true })
         return
       }
       if (t.closest('#admPurgeLocal')) {
         confirmThen('Purge local copies that are already mirrored to a remote node?', function () {
           jsend('POST', '/admin/api/storage/purge-local', {})
-            .then(function () { toast('PURGE STARTED', 'success'); pollPurge(false, epoch) })
-            .catch(function (err) { failToast(err, 'COULD NOT START PURGE') })
+            .then(function () { toast('Purge started', 'success'); pollPurge(false, epoch) })
+            .catch(function (err) { failToast(err, 'Could not start purge') })
         }, { title: 'Purge local copies?', ok: 'Purge', icon: I.alert })
         return
       }
       var ntest = t.closest('[data-node-test]')
       if (ntest) {
         jsend('POST', '/admin/api/storage/nodes/' + ntest.getAttribute('data-node-test') + '/test', {})
-          .then(function (d) { toast(d.message || (d.success ? 'CONNECTION OK' : 'CONNECTION FAILED'), d.success ? 'success' : 'error') })
-          .catch(function (err) { failToast(err, 'CONNECTION TEST FAILED') })
+          .then(function (d) { toast(d.message || (d.success ? 'Connection OK' : 'Connection failed'), d.success ? 'success' : 'error') })
+          .catch(function (err) { failToast(err, 'Connection test failed') })
         return
       }
       var nprim = t.closest('[data-node-primary]')
       if (nprim) {
         confirmThen('Make this node the primary read node?', function () {
           jsend('POST', '/admin/api/storage/nodes/' + nprim.getAttribute('data-node-primary') + '/set-primary', {})
-            .then(function () { toast('PRIMARY NODE UPDATED', 'success'); refreshTab('storage', epoch) })
-            .catch(function (err) { failToast(err, 'COULD NOT SET PRIMARY NODE') })
+            .then(function () { toast('Primary node updated', 'success'); refreshTab('storage', epoch) })
+            .catch(function (err) { failToast(err, 'Could not set primary node') })
         }, { title: 'Change primary node?', ok: 'Make primary', icon: I.db, safe: true })
         return
       }
@@ -1338,8 +1346,8 @@
         var enable = ntoggle.getAttribute('data-enabled') === '0'
         confirmThen((enable ? 'Enable' : 'Disable') + ' this storage node?', function () {
           jsend('PUT', '/admin/api/storage/nodes/' + ntoggle.getAttribute('data-node-toggle'), { is_enabled: enable })
-            .then(function () { toast(enable ? 'NODE ENABLED' : 'NODE DISABLED', 'success'); refreshTab('storage', epoch) })
-            .catch(function (err) { failToast(err, 'COULD NOT UPDATE NODE') })
+            .then(function () { toast(enable ? 'Node enabled' : 'Node disabled', 'success'); refreshTab('storage', epoch) })
+            .catch(function (err) { failToast(err, 'Could not update node') })
         }, { title: (enable ? 'Enable' : 'Disable') + ' node?', ok: enable ? 'Enable' : 'Disable', icon: I.db, safe: true })
         return
       }
@@ -1348,8 +1356,8 @@
         var newName = window.prompt('Node name:', nren.getAttribute('data-name'))
         if (newName != null && newName.trim()) {
           jsend('PUT', '/admin/api/storage/nodes/' + nren.getAttribute('data-node-rename'), { name: newName.trim() })
-            .then(function () { toast('NODE RENAMED', 'success'); refreshTab('storage', epoch) })
-            .catch(function (err) { failToast(err, 'COULD NOT RENAME NODE') })
+            .then(function () { toast('Node renamed', 'success'); refreshTab('storage', epoch) })
+            .catch(function (err) { failToast(err, 'Could not rename node') })
         }
         return
       }
@@ -1359,8 +1367,8 @@
       // --- Statistics ---
       if (t.closest('#admMusicRescan')) {
         jsend('POST', '/admin/api/music/rescan', {})
-          .then(function (d) { toast(num(d.available_songs) + ' SONGS AVAILABLE', 'success') })
-          .catch(function (err) { failToast(err, 'MUSIC RESCAN FAILED') })
+          .then(function (d) { toast(num(d.available_songs) + ' songs available', 'success') })
+          .catch(function (err) { failToast(err, 'Music rescan failed') })
         return
       }
     })
@@ -1422,7 +1430,7 @@
   }
 
   function createNotif (epoch) {
-    var msg = $('admNotifMsg').value.trim(); if (!msg) { toast('MESSAGE REQUIRED', 'error'); return }
+    var msg = $('admNotifMsg').value.trim(); if (!msg) { toast('Message required', 'error'); return }
     var body = {
       message: msg,
       title: $('admNotifTitle').value.trim(),
@@ -1434,20 +1442,34 @@
     var exp = $('admNotifExpires').value
     if (exp) body.expires_at = new Date(exp).toISOString()
     jsend('POST', '/admin/api/notifications', body)
-      .then(function () { toast('BANNER CREATED', 'success'); refreshTab('notifications', epoch) })
-      .catch(function (e) { failToast(e, 'COULD NOT CREATE BANNER') })
+      .then(function () { toast('Banner created', 'success'); refreshTab('notifications', epoch) })
+      .catch(function (e) { failToast(e, 'Could not create banner') })
   }
 
   function saveSettings () {
-    var body = {}
-    panel.querySelectorAll('[data-setting]').forEach(function (i) { body[i.getAttribute('data-setting')] = i.checked })
-    panel.querySelectorAll('[data-setting-num]').forEach(function (i) { if (i.value !== '') body[i.getAttribute('data-setting-num')] = parseFloat(i.value) * (Number(i.getAttribute('data-scale')) || 1) })
+    // Only what changed: untouched settings keep following the server default,
+    // and a stored value outside today's range cannot block the other settings.
+    var body = {}, saved = []
+    panel.querySelectorAll('[data-setting]').forEach(function (i) {
+      if (i.checked === i.defaultChecked) return
+      var on = i.checked
+      body[i.getAttribute('data-setting')] = on
+      saved.push(function () { i.defaultChecked = on })
+    })
+    var nums = Array.from(panel.querySelectorAll('[data-setting-num]')).filter(function (i) { return i.value !== i.defaultValue })
+    for (var n = 0; n < nums.length; n++) if (!nums[n].reportValidity()) return
+    nums.forEach(function (i) {
+      var value = i.value
+      body[i.getAttribute('data-setting-num')] = parseFloat(value) * (Number(i.getAttribute('data-scale')) || 1)
+      saved.push(function () { i.defaultValue = value })
+    })
     var button = $('admSaveSettings'); if (button) button.disabled = true
     S.settingsDirty = false
+    if (!saved.length) return
     jsend('POST', '/admin/api/settings', body)
-      .then(function () { toast('SETTINGS SAVED', 'success') })
+      .then(function () { saved.forEach(function (f) { f() }); toast('Settings saved', 'success') })
       // Still dirty: keep Save usable so the same values can be retried.
-      .catch(function (e) { if (button && button.isConnected) { S.settingsDirty = true; button.disabled = false } failToast(e, 'COULD NOT SAVE SETTINGS') })
+      .catch(function (e) { if (button && button.isConnected) { S.settingsDirty = true; button.disabled = false } failToast(e, 'Could not save settings') })
   }
 
   function markSettingsDirty () {
@@ -1486,8 +1508,8 @@
     button.disabled = true
     var fd = new FormData(); fd.append('storage_limit_gb', String(gb)); fd.append('csrf_token', csrf())
     jsend('POST', '/admin/user/' + button.getAttribute('data-user-id') + '/edit', fd, true)
-      .then(function (d) { toast('STORAGE LIMIT UPDATED TO ' + d.storage_limit_gb + ' GB', 'success'); refreshTab('users', epoch) })
-      .catch(function (err) { button.disabled = false; failToast(err, 'COULD NOT SAVE STORAGE LIMIT') })
+      .then(function (d) { toast('Storage limit updated to ' + d.storage_limit_gb + ' GB', 'success'); refreshTab('users', epoch) })
+      .catch(function (err) { button.disabled = false; failToast(err, 'Could not save storage limit') })
   }
 
   window.__admMock = function (tab, data) { panel = $('admPanel'); S.stats = data && data.stats; if (data && data._users) { window.__admU = data._users }; go(tab || 'overview') }

@@ -48,10 +48,12 @@ type Service struct {
 	app    io.ReadWriteCloser // the app that started the engine (SetAppConn), or nil
 	pool   *exec.Pool
 	xenv   *exec.Env
+	manual *exec.Manual
 	senv   *syncer.Env
 	mgr    *syncer.Manager
 
 	keysMu sync.Mutex // one key-tree maintenance at a time
+	pathMu sync.Mutex // one remote_path resolution at a time (folders are created once)
 
 	mu         sync.Mutex
 	cfg        Settings
@@ -100,6 +102,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	s.pool.Notify = func(v exec.TransferView) { s.rpc.Broadcast("transfer", v) }
 	s.pool.Finished = s.recordTransfer
 	s.xenv = &exec.Env{DB: db, Tree: s.tree, Acct: s.acct, Pool: s.pool, Caps: s.capabilities, FreeSpace: freeSpace}
+	s.manual = exec.NewManual(s.xenv, opts.StateDir)
 	s.senv = &syncer.Env{Exec: s.xenv, Settings: s.syncSettings, Device: s.device, Events: syncer.Events{
 		Sync: s.syncChanged,
 		Issue: func(v syncer.IssueView) {

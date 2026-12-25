@@ -1,8 +1,8 @@
 {# Shared file-management modal (populated by manage-modal.js) + re-encrypt
    progress toast. Include on any page that manages files. #}
-<div class="modal manage-modal" id="manageModal">
+<div class="modal manage-modal" id="manageModal" role="dialog" aria-modal="true" aria-label="Manage" aria-labelledby="manageModalName">
   <div class="manage-modal-panel">
-    <button class="manage-modal-close" id="closeManageModal">
+    <button class="manage-modal-close" id="closeManageModal" type="button" aria-label="Close">
       <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M15 5L5 15M5 5l10 10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
     </button>
 
@@ -13,7 +13,7 @@
         <div class="manage-modal-title-wrap">
           <div class="manage-modal-name-row">
             <h2 class="manage-modal-name" id="manageModalName"></h2>
-            <button class="manage-modal-copy-name" id="manageModalCopyName" title="Copy file name" type="button">
+            <button class="manage-modal-copy-name rd-btn rd-btn-sm rd-btn-ghost" id="manageModalCopyName" title="Copy file name" type="button">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
             </button>
           </div>
@@ -22,10 +22,10 @@
       </div>
 
       <!-- Tabs -->
-      <div class="manage-modal-tabs">
-        <button class="manage-modal-tab manage-modal-tab-active" data-tab="details">Details</button>
-        <button class="manage-modal-tab" data-tab="settings">Settings</button>
-        <button class="manage-modal-tab" data-tab="versions" hidden>Versions</button>
+      <div class="manage-modal-tabs rd-tabs rd-tabs-fill" role="group" aria-label="Manage sections">
+        <button type="button" class="manage-modal-tab rd-tab is-active manage-modal-tab-active" data-tab="details" aria-pressed="true">Details</button>
+        <button type="button" class="manage-modal-tab rd-tab" data-tab="settings" aria-pressed="false">Settings</button>
+        <button type="button" class="manage-modal-tab rd-tab" data-tab="versions" aria-pressed="false" hidden>Versions</button>
       </div>
 
       <!-- Tab: Details -->
@@ -92,23 +92,23 @@
                    <div class="manage-modal-share-spinner-icon"></div>
                  </div>
                </div>
-               <button class="manage-modal-share-copy" id="manageShareCopy">Copy</button>
+               <button type="button" class="manage-modal-share-copy rd-btn rd-btn-sm rd-btn-primary" id="manageShareCopy">Copy</button>
              </div>
              <div class="manage-modal-wget" id="manageWgetSection" style="display:none;">
                <label class="manage-modal-label">wget</label>
                <div class="manage-modal-share-row">
                  <code class="manage-modal-share-input manage-modal-cmd" id="manageWgetCommand"></code>
-                 <button class="manage-modal-share-copy" id="manageWgetCopy">Copy</button>
+                 <button type="button" class="manage-modal-share-copy rd-btn rd-btn-sm rd-btn-primary" id="manageWgetCopy">Copy</button>
                </div>
              </div>
              <div class="manage-modal-wget" id="manageCliSection" style="display:none;">
                <label class="manage-modal-label">Bash</label>
                <div class="manage-modal-share-row">
                  <code class="manage-modal-share-input manage-modal-cmd" id="manageCliCommand"></code>
-                 <button class="manage-modal-share-copy" id="manageCliCopy">Copy</button>
+                 <button type="button" class="manage-modal-share-copy rd-btn rd-btn-sm rd-btn-primary" id="manageCliCopy">Copy</button>
                </div>
              </div>
-             <button class="manage-modal-regenerate-btn" id="manageRegenerateLink" style="display:none;">
+             <button type="button" class="manage-modal-regenerate-btn rd-btn rd-btn-sm rd-btn-ghost" id="manageRegenerateLink" style="display:none;">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
               Regenerate share link
             </button>

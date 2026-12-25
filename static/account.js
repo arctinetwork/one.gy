@@ -20,12 +20,12 @@
   }
   async function parse (r, valid) {
     var contentType = r.headers.get('content-type') || ''
-    if (contentType.indexOf('application/json') === -1) throw new Error(r.ok ? 'INVALID SERVER RESPONSE' : 'REQUEST FAILED')
+    if (contentType.indexOf('application/json') === -1) throw new Error(r.ok ? 'Invalid server response' : 'Request failed')
     var data
-    try { data = await r.json() } catch (e) { throw new Error('INVALID SERVER RESPONSE') }
-    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('INVALID SERVER RESPONSE')
-    if (!r.ok) throw new Error(typeof data.error === 'string' && data.error ? data.error : 'REQUEST FAILED')
-    if (valid && !valid(data)) throw new Error('INVALID SERVER RESPONSE')
+    try { data = await r.json() } catch (e) { throw new Error('Invalid server response') }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid server response')
+    if (!r.ok) throw new Error(typeof data.error === 'string' && data.error ? data.error : 'Request failed')
+    if (valid && !valid(data)) throw new Error('Invalid server response')
     return data
   }
   function succeeded (d) { return d.success === true }
@@ -46,7 +46,7 @@
         var s = document.createElement('script')
         s.src = cryptoSrc
         s.onload = function () { resolve() }
-        s.onerror = function () { s.remove(); cryptoLoad = null; reject(new Error('COULD NOT LOAD crypto.js')) }
+        s.onerror = function () { s.remove(); cryptoLoad = null; reject(new Error('Could not load crypto.js')) }
         document.head.appendChild(s)
       })
     }
@@ -71,7 +71,7 @@
   async function credentialProof (password) {
     var info = await keyInfo()
     try { await loadCrypto() } catch (e) {}
-    if (!hasCrypto || !window.OneGyCrypto) throw new Error('THIS BROWSER CANNOT VERIFY YOUR PASSWORD SECURELY')
+    if (!hasCrypto || !window.OneGyCrypto) throw new Error('This browser cannot verify your password securely')
     var split = await OneGyCrypto.deriveAuthAndWrappingKeys(password, info.auth_token_salt)
     return { auth_token: split.authToken, _split: split }
   }
@@ -202,7 +202,7 @@
   if (tfaStart) tfaStart.addEventListener('click', async function () {
     var pwEl = document.getElementById('tfaStartPw')
     var pw = pwEl ? pwEl.value : ''
-    if (!pw) { need(pwEl, 'ENTER YOUR PASSWORD'); return }
+    if (!pw) { need(pwEl, 'Enter your password'); return }
     tfaStart.disabled = true
     try {
       var proof = await credentialProof(pw)
@@ -217,7 +217,7 @@
       openModal('tfaModal'); if (code) setTimeout(function () { code.focus() }, 60)
     } catch (e) {
       console.error('[ACCOUNT] 2FA setup failed:', e)
-      toast(e && e.message ? e.message : 'COULD NOT START 2FA SETUP', 'error')
+      toast(e && e.message ? e.message : 'Could not start 2FA setup', 'error')
     } finally { tfaStart.disabled = false }
   })
 
@@ -225,18 +225,20 @@
   if (tfaConfirm) tfaConfirm.addEventListener('click', async function () {
     var codeEl = document.getElementById('tfaCode')
     var code = (codeEl.value || '').trim()
-    if (!code) { need(codeEl, 'ENTER YOUR 6-DIGIT CODE'); return }
-    if (!tfaPendingProof) { toast('SETUP EXPIRED. START AGAIN', 'error'); closeModal(tfaModal); return }
+    if (!code) { need(codeEl, 'Enter your 6-digit code'); return }
+    if (!tfaPendingProof) { toast('Setup expired. Start again', 'error'); closeModal(tfaModal); return }
     tfaConfirm.disabled = true
     try {
       await parse(await jpost('/account/2fa/confirm', proofBody(tfaPendingProof, { totp_code: code })), succeeded)
       tfaPendingProof = null
-      closeModal(tfaModal); setTfa(true); toast('TWO-FACTOR ENABLED', 'success')
+      closeModal(tfaModal); setTfa(true)
+      toast('Two-factor authentication enabled. All API keys revoked', 'success')
+      loadKeys()
     } catch (e) {
       // The server burns the pending secret on a failed confirm, so restart.
       tfaPendingProof = null
       closeModal(tfaModal)
-      toast(e && e.message ? e.message : 'COULD NOT ENABLE TWO-FACTOR', 'error')
+      toast(e && e.message ? e.message : 'Could not enable two-factor authentication', 'error')
     } finally {
       tfaConfirm.disabled = false
     }
@@ -252,8 +254,8 @@
   if (tfaDisableConfirm) tfaDisableConfirm.addEventListener('click', async function () {
     var pwEl = document.getElementById('tfaDisablePw'), codeEl = document.getElementById('tfaDisableCode')
     var pw = pwEl ? pwEl.value : '', code = codeEl ? (codeEl.value || '').trim() : ''
-    if (!pw) { need(pwEl, 'ENTER YOUR PASSWORD'); return }
-    if (!code) { need(codeEl, 'ENTER YOUR 6-DIGIT CODE'); return }
+    if (!pw) { need(pwEl, 'Enter your password'); return }
+    if (!code) { need(codeEl, 'Enter your 6-digit code'); return }
     tfaDisableConfirm.disabled = true
     try {
       var proof = await credentialProof(pw)
@@ -261,10 +263,10 @@
       if (pwEl) pwEl.value = ''
       if (codeEl) codeEl.value = ''
       closeModal(document.getElementById('tfaDisableModal'))
-      setTfa(false); toast('TWO-FACTOR DISABLED', 'success')
+      setTfa(false); toast('Two-factor authentication disabled', 'success')
     } catch (e) {
       console.error('[ACCOUNT] 2FA disable failed:', e)
-      toast(e && e.message ? e.message : 'COULD NOT DISABLE TWO-FACTOR', 'error')
+      toast(e && e.message ? e.message : 'Could not disable two-factor authentication', 'error')
     } finally { tfaDisableConfirm.disabled = false }
   })
 
@@ -291,22 +293,22 @@
     var curEl = document.getElementById('pwCurrent'), newEl = document.getElementById('pwNew'), confEl = document.getElementById('pwConfirm')
     var current = curEl ? curEl.value : '', next = newEl ? newEl.value : '', confirmPw = confEl ? confEl.value : ''
 
-    if (!current || !next || !confirmPw) { need(!current ? curEl : !next ? newEl : confEl, 'ALL FIELDS ARE REQUIRED'); return }
-    if (next !== confirmPw) { need(confEl, 'NEW PASSWORDS DO NOT MATCH'); return }
+    if (!current || !next || !confirmPw) { need(!current ? curEl : !next ? newEl : confEl, 'All fields are required'); return }
+    if (next !== confirmPw) { need(confEl, 'New passwords do not match'); return }
     // Client-side policy, kept identical to register + recovery. The server can
     // only sanity-check the asserted length (zero-knowledge: it never sees the
     // password), so this is the authoritative check for honest clients.
-    if (next.length < 6) { need(newEl, 'PASSWORD MUST BE AT LEAST 6 CHARACTERS'); return }
-    if (next.length > 1024) { need(newEl, 'PASSWORD MUST BE 1024 CHARACTERS OR LESS'); return }
-    if (next === current) { need(newEl, 'NEW PASSWORD MUST BE DIFFERENT'); return }
-    if (!hasCrypto) { toast('THIS BROWSER CANNOT CHANGE YOUR PASSWORD SECURELY', 'error'); return }
+    if (next.length < 6) { need(newEl, 'Password must be at least 6 characters'); return }
+    if (next.length > 1024) { need(newEl, 'Password must be 1024 characters or less'); return }
+    if (next === current) { need(newEl, 'New password must be different'); return }
+    if (!hasCrypto) { toast('This browser cannot change your password securely', 'error'); return }
     var pwTotpEl = document.getElementById('pwTotp'), pwTotp = tfaCode('pwTotp')
-    if (pwTotpEl && !pwTotpEl.closest('[data-tfa-field]').hidden && !pwTotp) { need(pwTotpEl, 'ENTER YOUR 6-DIGIT CODE'); return }
+    if (pwTotpEl && !pwTotpEl.closest('[data-tfa-field]').hidden && !pwTotp) { need(pwTotpEl, 'Enter your 6-digit code'); return }
 
     pwSave.disabled = true
     try {
       try { await loadCrypto() } catch (e) {}
-      if (!window.OneGyCrypto) throw new Error('THIS BROWSER CANNOT CHANGE YOUR PASSWORD SECURELY')
+      if (!window.OneGyCrypto) throw new Error('This browser cannot change your password securely')
       var info = await keyInfo(true)
 
       // 1) Prove the CURRENT credentials, and get the current wrapping key.
@@ -343,7 +345,7 @@
           })
           masterKey = unlocked.masterKey
         }
-        if (!masterKey) throw new Error('COULD NOT UNLOCK YOUR ENCRYPTION KEYS. CHECK YOUR CURRENT PASSWORD')
+        if (!masterKey) throw new Error('Could not unlock your encryption keys. Check your current password')
         var rewrapped = await OneGyCrypto.wrapMasterKey(masterKey, newSplit.wrappingKey, newSplit.salt)
         payload.encrypted_master_key = rewrapped.encryptedMasterKey
         payload.master_key_nonce = rewrapped.nonce
@@ -359,11 +361,12 @@
       _keyInfo = null
       ;[curEl, newEl, confEl, pwTotpEl].forEach(function (el) { if (el) el.value = '' })
       closeModal(document.getElementById('pwModal'))
-      toast('PASSWORD CHANGED. OTHER DEVICES SIGNED OUT', 'success')
+      toast('Password changed. Other sessions ended and all API keys revoked', 'success')
+      loadKeys()
       quRefresh()
     } catch (e) {
       console.error('[ACCOUNT] Password change failed:', e)
-      toast(e && e.message ? e.message : 'PASSWORD CHANGE FAILED', 'error')
+      toast(e && e.message ? e.message : 'Password change failed', 'error')
     } finally { pwSave.disabled = false }
   })
 
@@ -378,19 +381,21 @@
   if (signOutAllConfirm) signOutAllConfirm.addEventListener('click', async function () {
     var pwEl = document.getElementById('signOutAllPw')
     var pw = pwEl ? pwEl.value : ''
-    if (!pw) { need(pwEl, 'ENTER YOUR PASSWORD'); return }
+    if (!pw) { need(pwEl, 'Enter your password'); return }
     signOutAllConfirm.disabled = true
     try {
       var proof = await credentialProof(pw)
       var devEl = document.getElementById('signOutAllDevices')
-      await parse(await jpost('/account/sign-out-all', proofBody(proof, { revoke_devices: !devEl || devEl.checked })), succeeded)
+      var revokeDevices = !devEl || devEl.checked
+      await parse(await jpost('/account/sign-out-all', proofBody(proof, { revoke_devices: revokeDevices })), succeeded)
       if (pwEl) pwEl.value = ''
       closeModal(document.getElementById('signOutAllModal'))
-      toast('SIGNED OUT ON ALL OTHER DEVICES', 'success')
+      toast('Other sessions ended and all API keys revoked. ' + (revokeDevices ? 'Desktop devices disconnected' : 'Desktop devices stay connected'), 'success')
+      loadKeys()
       quRefresh()
     } catch (e) {
       console.error('[ACCOUNT] Sign-out-all failed:', e)
-      toast(e && e.message ? e.message : 'COULD NOT SIGN OUT OTHER DEVICES', 'error')
+      toast(e && e.message ? e.message : 'Could not sign out other devices', 'error')
     } finally { signOutAllConfirm.disabled = false }
   })
 
@@ -427,17 +432,17 @@
     quSave.addEventListener('click', async function () {
       if (quPrompt) { var waiting = quPrompt; quPrompt = null; quSave.disabled = true; waiting.resolve(); return }
       var method = quMethod(), pinEl = document.getElementById('quPin'), pwEl = document.getElementById('quPw')
-      if (method === 'pin' && !QU.PIN_RE.test(pinEl.value)) { need(pinEl, 'THE PIN MUST BE AT LEAST 6 DIGITS'); return }
-      if (!pwEl.value) { need(pwEl, 'ENTER YOUR PASSWORD'); return }
+      if (method === 'pin' && !QU.PIN_RE.test(pinEl.value)) { need(pinEl, 'The PIN must be at least 6 digits'); return }
+      if (!pwEl.value) { need(pwEl, 'Enter your password'); return }
       quSave.disabled = true
       try {
         var info = await keyInfo(true)
-        if (!info.has_e2ee_keys) throw new Error('THIS ACCOUNT HAS NO ENCRYPTION KEYS')
+        if (!info.has_e2ee_keys) throw new Error('This account has no encryption keys')
         var proof = await credentialProof(pwEl.value)
         var keys = await OneGyCrypto.unlockUserKeys(proof._split.wrappingKey, {
           encryptedMasterKey: info.encrypted_master_key, masterKeyNonce: info.master_key_nonce, masterKeySalt: info.master_key_salt,
           encryptedPrivateKey: info.encrypted_private_key, privateKeyNonce: info.private_key_nonce
-        }).catch(function () { throw new Error('INCORRECT PASSWORD') })
+        }).catch(function () { throw new Error('Incorrect password') })
         await QU.enroll({
           method: method, authToken: proof.auth_token, masterKey: keys.masterKey, username: info.username, pin: pinEl.value,
           beforePrompt: function (kind) {
@@ -450,15 +455,15 @@
         })
         pwEl.value = ''; pinEl.value = ''
         closeModal(document.getElementById('quModal'))
-        toast('QUICK UNLOCK IS ON IN THIS BROWSER', 'success')
+        toast('Quick unlock is on in this browser', 'success')
       } catch (e) {
         console.error('[ACCOUNT] Quick unlock setup failed:', e)
-        if (!(e && e.message === 'CANCELLED')) toast(e && e.name === 'NotAllowedError' ? 'CANCELLED' : (e && e.message ? e.message : 'COULD NOT SET UP QUICK UNLOCK'), 'error')
+        if (!(e && e.message === 'CANCELLED')) toast(e && e.name === 'NotAllowedError' ? 'Cancelled' : (e && e.message ? e.message : 'Could not set up quick unlock'), 'error')
       } finally { quPrompt = null; quSave.disabled = false; quSave.textContent = 'Continue'; quRefresh() }
     })
     quOff.addEventListener('click', async function () {
       quOff.disabled = true
-      try { await QU.disable(); toast('QUICK UNLOCK IS OFF IN THIS BROWSER', 'success') } catch (e) { toast('COULD NOT TURN OFF QUICK UNLOCK', 'error') }
+      try { await QU.disable(); toast('Quick unlock is off in this browser', 'success') } catch (e) { toast('Could not turn off quick unlock', 'error') }
       finally { quOff.disabled = false; quRefresh() }
     })
   }
@@ -496,7 +501,7 @@
       var keys = d.keys
     } catch (e) {
       keyList.innerHTML = '<div class="acc-empty">Could not load API keys</div>'
-      toast(e && e.message ? e.message : 'COULD NOT LOAD API KEYS', 'error')
+      toast(e && e.message ? e.message : 'Could not load API keys', 'error')
       return
     }
     if (!keys.length) { keyList.innerHTML = '<div class="acc-empty"><b>No API keys yet</b>Create one to script uploads and downloads.</div>'; return }
@@ -530,8 +535,8 @@
         // encodeURIComponent: even with validKeyId's charset check, keep the
         // path construction injection-proof by construction (F11).
         await parse(await jpost('/account/api-keys/' + encodeURIComponent(String(id)), null, 'DELETE'), succeeded)
-        row.remove(); toast('KEY REVOKED', 'success'); if (!keyList.querySelector('.acc-keyrow')) loadKeys()
-      } catch (e) { toast(e && e.message ? e.message : 'COULD NOT REVOKE KEY', 'error') }
+        row.remove(); toast('Key revoked', 'success'); if (!keyList.querySelector('.acc-keyrow')) loadKeys()
+      } catch (e) { toast(e && e.message ? e.message : 'Could not revoke key', 'error') }
     })
     var keyCreate = document.getElementById('keyCreateBtn'), keySave = document.getElementById('keySaveBtn')
     if (keyCreate) keyCreate.addEventListener('click', function () {
@@ -547,7 +552,7 @@
       var perms = {}; document.querySelectorAll('#keyModal [data-perm]').forEach(function (c) { perms[c.dataset.perm] = c.checked })
       var pwEl = document.getElementById('keyPw')
       var pw = pwEl ? pwEl.value : ''
-      if (!pw) { need(pwEl, 'ENTER YOUR PASSWORD'); return }
+      if (!pw) { need(pwEl, 'Enter your password'); return }
       var totpEl = document.getElementById('keyTotp')
       var totp = totpEl && !totpEl.hidden ? (totpEl.value || '').trim() : ''
       keySave.disabled = true
@@ -558,21 +563,21 @@
         if (totp) payload.totp_code = totp
         d = await parse(await jpost('/account/api-keys', payload), function (v) { return validKeyId(v.id) && typeof v.key === 'string' && !!v.key })
       } catch (e) {
-        toast(e && e.message ? e.message : 'COULD NOT CREATE KEY', 'error')
+        toast(e && e.message ? e.message : 'Could not create key', 'error')
         return
       } finally { keySave.disabled = false }
       var full = d.key || d.api_key || d.full_key || d.plaintext_key || d.secret || ''
       var rev = document.getElementById('keyReveal'), val = document.getElementById('keyValue')
-      if (!full || !rev || !val) { toast('INVALID SERVER RESPONSE', 'error'); return }
+      if (!full || !rev || !val) { toast('Invalid server response', 'error'); return }
       val.textContent = full; rev.hidden = false
       if (pwEl) pwEl.value = ''
       if (totpEl) totpEl.value = ''
-      toast('KEY CREATED', 'success'); loadKeys()
+      toast('Key created', 'success'); loadKeys()
     })
     var keyCopy = document.getElementById('keyCopy')
     if (keyCopy) keyCopy.addEventListener('click', function () {
       var v = document.getElementById('keyValue').textContent
-      navigator.clipboard && navigator.clipboard.writeText(v).then(function () { toast('COPIED', 'success') })
+      navigator.clipboard && navigator.clipboard.writeText(v).then(function () { toast('Copied', 'success') })
     })
   }
 
@@ -601,8 +606,8 @@
   if (delAllConfirm) delAllConfirm.addEventListener('click', async function () {
     var pwEl = document.getElementById('delAllPw'), capEl = document.getElementById('delAllCaptcha')
     var pw = pwEl ? pwEl.value : '', cap = capEl ? (capEl.value || '').trim() : ''
-    if (!pw) { need(pwEl, 'ENTER YOUR PASSWORD'); return }
-    if (!cap) { need(capEl, 'SOLVE THE CAPTCHA'); return }
+    if (!pw) { need(pwEl, 'Enter your password'); return }
+    if (!cap) { need(capEl, 'Solve the captcha'); return }
     delAllConfirm.disabled = true
     try {
       var proof = await credentialProof(pw)
@@ -610,10 +615,10 @@
       if (pwEl) pwEl.value = ''
       if (capEl) capEl.value = ''
       closeModal(document.getElementById('delAllModal'))
-      toast('ALL FILES DELETED', 'success')
+      toast('All files deleted', 'success')
     } catch (e) {
       console.error('[ACCOUNT] Delete all files failed:', e)
-      toast(e && e.message ? e.message : 'COULD NOT DELETE FILES', 'error')
+      toast(e && e.message ? e.message : 'Could not delete files', 'error')
       reloadDelAllCaptcha()
     } finally { delAllConfirm.disabled = false }
   })
@@ -644,9 +649,9 @@
     var pwEl = document.getElementById('delAcctPw'), capEl = document.getElementById('delAcctCaptcha')
     var pw = pwEl ? pwEl.value : '', cap = capEl ? (capEl.value || '').trim() : ''
     var totpEl = document.getElementById('delAcctTotp'), totp = tfaCode('delAcctTotp')
-    if (!pw) { need(pwEl, 'ENTER YOUR PASSWORD'); return }
-    if (totpEl && !totpEl.closest('[data-tfa-field]').hidden && !totp) { need(totpEl, 'ENTER YOUR 6-DIGIT CODE'); return }
-    if (!cap) { need(capEl, 'SOLVE THE CAPTCHA'); return }
+    if (!pw) { need(pwEl, 'Enter your password'); return }
+    if (totpEl && !totpEl.closest('[data-tfa-field]').hidden && !totp) { need(totpEl, 'Enter your 6-digit code'); return }
+    if (!cap) { need(capEl, 'Solve the captcha'); return }
     delAcctConfirm.disabled = true
     try {
       var proof = await credentialProof(pw)
@@ -657,7 +662,7 @@
       window.location.href = d.redirect || '/'
     } catch (e) {
       console.error('[ACCOUNT] Account deletion failed:', e)
-      toast(e && e.message ? e.message : 'COULD NOT DELETE ACCOUNT', 'error')
+      toast(e && e.message ? e.message : 'Could not delete account', 'error')
       reloadDelAcctCaptcha()
     } finally { delAcctConfirm.disabled = false }
   })

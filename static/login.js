@@ -57,7 +57,7 @@ function fetchPreLogin(username) {
     headers: { 'Content-Type': 'application/json', 'X-CSRFToken': document.getElementById('csrf_token').value },
     body: JSON.stringify({ username })
   }).then(function(resp) {
-    if (!resp.ok) throw new Error('LOGIN SERVICE TEMPORARILY UNAVAILABLE. REFRESH AND RETRY')
+    if (!resp.ok) throw new Error('Sign-in service temporarily unavailable. Refresh and retry')
     return resp.json()
   })
 }
@@ -107,9 +107,9 @@ async function safeParseJSON(response) {
   // Non-JSON response — extract a meaningful error from the HTML/text body
   const text = await response.text()
   if (text.includes('CSRF')) {
-    throw new Error('SESSION EXPIRED. PLEASE REFRESH THE PAGE AND TRY AGAIN')
+    throw new Error('Session expired. Please refresh the page and try again')
   }
-  throw new Error(response.status === 429 ? 'TOO MANY ATTEMPTS. PLEASE WAIT' : 'REQUEST FAILED. PLEASE REFRESH THE PAGE')
+  throw new Error(response.status === 429 ? 'Too many attempts. Please wait' : 'Request failed. Please refresh the page')
 }
 
 // ─── Login Flow ─────────────────────────────────────────────────────
@@ -137,7 +137,7 @@ document.getElementById('loginForm').addEventListener('submit', async function(e
     let keyWarning = false
     const preData = await takePreLogin(username)
     if (!preData || preData.split_key_version !== 1) {
-      throw new Error('LOGIN SERVICE TEMPORARILY UNAVAILABLE. REFRESH AND RETRY')
+      throw new Error('Sign-in service temporarily unavailable. Refresh and retry')
     }
     authTokenSalt = preData.auth_token_salt
 
@@ -148,10 +148,10 @@ document.getElementById('loginForm').addEventListener('submit', async function(e
     try {
       if (typeof authTokenSalt !== 'string' || !authTokenSalt.trim() || !atob(authTokenSalt).length) throw new Error('INVALID SALT')
     } catch (saltErr) {
-      throw new Error('LOGIN SERVICE TEMPORARILY UNAVAILABLE. REFRESH AND RETRY')
+      throw new Error('Sign-in service temporarily unavailable. Refresh and retry')
     }
     if (!window.crypto || !window.crypto.subtle) {
-      throw new Error('SECURE LOGIN REQUIRES A MODERN HTTPS BROWSER WITH WEBCRYPTO ENABLED')
+      throw new Error('Secure sign-in requires a modern HTTPS browser with Web Crypto enabled')
     }
     try {
       // Split-key: derive auth_token + wrapping_key from password (server never sees password)
@@ -159,7 +159,7 @@ document.getElementById('loginForm').addEventListener('submit', async function(e
       loginPayload.auth_token = splitKeys.authToken
     } catch (deriveErr) {
       console.warn('[LOGIN] Split-key derivation failed:', deriveErr)
-      throw new Error('SECURE LOGIN REQUIRES A MODERN HTTPS BROWSER WITH WEBCRYPTO ENABLED')
+      throw new Error('Secure sign-in requires a modern HTTPS browser with Web Crypto enabled')
     }
 
     // Step 2: Authenticate and get encrypted key material
@@ -182,9 +182,9 @@ document.getElementById('loginForm').addEventListener('submit', async function(e
         if (group) group.style.display = ''
         if (img) img.src = LOGIN_URLS.captcha + '?t=' + Date.now()
         if (captchaInput) { captchaInput.value = ''; captchaInput.focus() }
-        throw new Error(result.error || 'CAPTCHA REQUIRED')
+        throw new Error(result.error || 'Captcha required')
       }
-      throw new Error(result.error || 'LOGIN FAILED')
+      throw new Error(result.error || 'Sign-in failed')
     }
 
     // Check if 2FA is required — show inline TOTP input (no page redirect)
@@ -219,11 +219,11 @@ document.getElementById('loginForm').addEventListener('submit', async function(e
           ])
           quickOffer = { authToken: splitKeys.authToken, masterKey, username }
           
-          showFlash('ENCRYPTION KEYS UNLOCKED', 'success')
+          showFlash('Encryption keys unlocked', 'success')
         } catch (keyErr) {
           console.error('[LOGIN] Key unlock failed:', keyErr)
           keyWarning = true
-          showFlash('KEY UNLOCK FAILED. YOU MAY NEED TO RE-ENTER PASSWORD', 'error')
+          showFlash('Key unlock failed. You may need to re-enter password', 'error')
         }
       } else {
         // Existing user WITHOUT keys — generate and store them now
@@ -258,7 +258,7 @@ document.getElementById('loginForm').addEventListener('submit', async function(e
           })
           
           const keyResult = await safeParseJSON(keyResp)
-          if (!keyResp.ok || keyResult.success !== true) throw new Error(keyResult.error || 'FAILED TO SAVE ENCRYPTION KEYS')
+          if (!keyResp.ok || keyResult.success !== true) throw new Error(keyResult.error || 'Failed to save encryption keys')
           keysSaved = true
 
           await completeFirstTimeProvisioning(keyData)
@@ -271,7 +271,7 @@ document.getElementById('loginForm').addEventListener('submit', async function(e
             return
           }
           keyWarning = true
-          showFlash('KEY SETUP FAILED. WILL RETRY ON NEXT LOGIN', 'error')
+          showFlash('Key setup failed. Will retry at next sign-in', 'error')
         }
       }
     }
@@ -284,7 +284,7 @@ document.getElementById('loginForm').addEventListener('submit', async function(e
     
   } catch (err) {
     console.error('[LOGIN]', err)
-    showFlash(err.message || 'LOGIN FAILED', 'error')
+    showFlash(err.message || 'Sign-in failed', 'error')
     btn.disabled = false
     btn.textContent = 'Sign in'
     if (/INVALID/i.test(err.message || '')) {
@@ -303,7 +303,7 @@ document.getElementById('inlineTwoFactorForm').addEventListener('submit', async 
   const totpCode = document.getElementById('totp_code').value.trim()
 
   if (!totpCode || totpCode.length !== 6) {
-    showFlash('PLEASE ENTER A 6-DIGIT CODE', 'error')
+    showFlash('Please enter a 6-digit code', 'error')
     return
   }
 
@@ -324,7 +324,7 @@ document.getElementById('inlineTwoFactorForm').addEventListener('submit', async 
     const result = await safeParseJSON(response)
 
     if (!response.ok) {
-      throw new Error(result.error || 'VERIFICATION FAILED')
+      throw new Error(result.error || 'Verification failed')
     }
     let quickOffer = null
     let keyWarning = false
@@ -347,11 +347,11 @@ document.getElementById('inlineTwoFactorForm').addEventListener('submit', async 
           ])
           quickOffer = { authToken: pending2FA.splitKeys.authToken, masterKey, username: document.getElementById('username').value.trim() }
 
-          showFlash('ENCRYPTION KEYS UNLOCKED', 'success')
+          showFlash('Encryption keys unlocked', 'success')
         } catch (keyErr) {
           console.error('[LOGIN] Key unlock failed after 2FA:', keyErr)
           keyWarning = true
-          showFlash('KEY UNLOCK FAILED. YOU MAY NEED TO RE-ENTER PASSWORD', 'error')
+          showFlash('Key unlock failed. You may need to re-enter password', 'error')
         }
       } else if (!result.has_e2ee_keys) {
         // User without keys — generate and store them now
@@ -385,7 +385,7 @@ document.getElementById('inlineTwoFactorForm').addEventListener('submit', async 
           })
 
           const keyResult = await safeParseJSON(keyResp)
-          if (!keyResp.ok || keyResult.success !== true) throw new Error(keyResult.error || 'FAILED TO SAVE ENCRYPTION KEYS')
+          if (!keyResp.ok || keyResult.success !== true) throw new Error(keyResult.error || 'Failed to save encryption keys')
           keysSaved = true
 
           pending2FA = null
@@ -400,7 +400,7 @@ document.getElementById('inlineTwoFactorForm').addEventListener('submit', async 
             return
           }
           keyWarning = true
-          showFlash('KEY SETUP FAILED. WILL RETRY ON NEXT LOGIN', 'error')
+          showFlash('Key setup failed. Will retry at next sign-in', 'error')
         }
       }
     }
@@ -416,7 +416,7 @@ document.getElementById('inlineTwoFactorForm').addEventListener('submit', async 
 
   } catch (err) {
     console.error('[2FA]', err)
-    showFlash(err.message || 'VERIFICATION FAILED', 'error')
+    showFlash(err.message || 'Verification failed', 'error')
     btn.disabled = false
     btn.textContent = 'Verify'
     document.getElementById('totp_code').value = ''
@@ -472,7 +472,7 @@ document.getElementById('recoveryFormInner').addEventListener('submit', async fu
   if (!username || !recoveryKeyB64 || !newPassword) return
   if (newPassword !== confirmPassword) {
     setFieldError('rec_confirm_password', 'Passwords do not match')
-    showFlash('PASSWORDS DO NOT MATCH', 'error')
+    showFlash('Passwords do not match', 'error')
     return
   }
   // AUDIT FIX M10: keep the client-side policy identical across
@@ -480,11 +480,11 @@ document.getElementById('recoveryFormInner').addEventListener('submit', async fu
   // ASSERTED length (it never sees the password), so these bounds are the real
   // enforcement for honest clients and must not drift between the three paths.
   if (newPassword.length < 6) {
-    showFlash('PASSWORD MUST BE AT LEAST 6 CHARACTERS', 'error')
+    showFlash('Password must be at least 6 characters', 'error')
     return
   }
   if (newPassword.length > 1024) {
-    showFlash('PASSWORD MUST BE 1024 CHARACTERS OR LESS', 'error')
+    showFlash('Password must be 1024 characters or less', 'error')
     return
   }
   
@@ -511,7 +511,7 @@ document.getElementById('recoveryFormInner').addEventListener('submit', async fu
     })
     const challenge = await safeParseJSON(challengeResp)
     if (!challengeResp.ok) {
-      throw new Error(challenge.error || 'RECOVERY FAILED')
+      throw new Error(challenge.error || 'Recovery failed')
     }
     
     // Resolve the master key. Legacy accounts (whose recovery key IS the master
@@ -557,17 +557,17 @@ document.getElementById('recoveryFormInner').addEventListener('submit', async fu
     const result = await safeParseJSON(response)
     
     if (!response.ok) {
-      throw new Error(result.error || 'RECOVERY FAILED')
+      throw new Error(result.error || 'Recovery failed')
     }
     
     // AUDIT FIX M3: a NEW recovery key is active now — it must be shown, and the
     // old one (possibly compromised) no longer works.
-    showFlash('ACCOUNT RECOVERED! SAVE YOUR NEW RECOVERY KEY, THEN LOGIN WITH YOUR NEW PASSWORD', 'success')
+    showFlash('Account recovered! Save your new recovery key, then sign in with your new password', 'success')
     showRecoveryKeyModal(rotated.recoveryKey, LOGIN_URLS.login)
     
   } catch (err) {
     console.error('[RECOVERY]', err)
-    showFlash(err.message || 'RECOVERY FAILED', 'error')
+    showFlash(err.message || 'Recovery failed', 'error')
   }
   
   btn.disabled = false
@@ -604,7 +604,7 @@ async function completeFirstTimeProvisioning(keyData) {
     console.warn('[LOGIN] Keys saved but session key storage failed:', sessionErr)
     showFlash('Encryption keys saved. Save the recovery key, then sign in again in this browser.', 'error')
   }
-  if (sessionReady) showFlash('ENCRYPTION KEYS READY', 'success')
+  if (sessionReady) showFlash('Encryption keys ready', 'success')
   showRecoveryKeyModal(recoveryKeyB64)
 }
 

@@ -188,7 +188,7 @@ def _acquire_upload_key_locks(upload_scope):
               f'({type(db_lock_err).__name__}: {db_lock_err}); failing closed with 503')
         _release_upload_idempotency_lock(flock)
         return None, None, True
-    if has_request_context():
+    if has_app_context():
         # _commit_new_upload() re-checks ownership right before its commit.
         g.upload_key_db_lock = db_lock
     return flock, db_lock, False
@@ -211,23 +211,28 @@ def _acquire_finalize_quota_lock(user_id):
 def _cleanup_failed_upload_artifacts(encrypted_filename, file_id, payload_written, thumbnail_written):
     """Remove payload/thumbnail artifacts left behind by a failed upload.
 
-    AUDIT FIX D15: the upload failure handlers used to run these deletes inside
-    bare `try/except Exception: pass` blocks guarded by `'name' in dir()` string
-    probes, so a written payload silently stayed on disk (and on every replica)
-    with nothing in the log. Failures are logged with [ERROR] and each artifact
-    is gated on an explicit sentinel."""
-    if payload_written and encrypted_filename:
-        try:
-            if not storage.delete_file(encrypted_filename):
-                print(f'[ERROR] Upload cleanup could not durably delete payload {encrypted_filename}; '
-                      f'left for orphan cleanup')
-        except Exception as e:
-            print(f'[ERROR] Upload cleanup failed to remove payload {encrypted_filename}: {e}')
-    if thumbnail_written and file_id:
-        try:
-            delete_thumbnail_from_disk(file_id)
-        except Exception as e:
-            print(f'[ERROR] Upload cleanup failed to remove thumbnail for {file_id}: {e}')
+    Local disk only: the File row never committed, so nothing was replicated and
+    there is no remote copy to delete. A PendingRemoteDelete tombstone here would
+    mark the id as used and refuse the retry of an upload that reserved it.
+    When the row exists after all (a commit whose answer was lost) or that cannot
+    be checked, nothing is touched; cleanup_orphaned_files reaps real leftovers."""
+    if not (payload_written or thumbnail_written):
+        return
+    try:
+        db.session.rollback()
+        if db.session.query(File.id).filter(File.id == file_id).first() is not None:
+            print(f'[WARNING] Upload {file_id} was committed although it failed; keeping its payload')
+            return
+        local_backend = storage._require_local_backend()
+    except Exception as e:
+        print(f'[ERROR] Upload cleanup of {file_id} could not run; left for orphan cleanup: {e}')
+        return
+    targets = [('files', encrypted_filename)] if payload_written else []
+    if thumbnail_written:
+        targets.append(('thumbnails', f'{file_id}.e2e'))
+    for category, object_id in targets:
+        if not local_backend.delete(category, object_id):
+            print(f'[ERROR] Upload cleanup could not delete {category}/{object_id}; left for orphan cleanup')
 
 
 def _commit_new_upload(file_record, staged_path, owner_id, key_scope,
@@ -255,12 +260,38 @@ def _commit_new_upload(file_record, staged_path, owner_id, key_scope,
     is_e2e = bool(file_record.is_e2e_encrypted)
     payload_written = False
     thumbnail_written = False
+    # _commit_with_short_code_retry() assigns it; the INSERT below must not collide on it.
+    short_code, file_record.short_code = file_record.short_code, None
     lifecycle_lock = _acquire_user_lifecycle_lock(owner_id) if owner_id else None
     try:
-        # AUDIT FIX P0-2/P1-13: add the File row BEFORE store_file so
-        # _mark_replica_synced (called inside store_file) sees the pending row
-        # through the identity map and back-fills the local FileReplica.
+        # AUDIT FIX P0-2/P1-13: INSERT the File row BEFORE store_file so
+        # _mark_replica_synced (called inside store_file) sees it and back-fills
+        # the local FileReplica. Every unique key (id, upload key) is taken here,
+        # so a doomed upload never publishes a payload.
         db.session.add(file_record)
+        try:
+            db.session.flush()
+        except _IdempotencyIntegrityError as _key_err:
+            # AUDIT FIX M9: the per-owner UNIQUE indexes on upload_idempotency_key
+            # back the flock + GET_LOCK locks. Losing that race is an idempotent
+            # retry: serve the winner's row (or release trashed duplicates and
+            # retry once) instead of failing.
+            if not upload_key or 'upload_idempotency_key' not in str(getattr(_key_err, 'orig', _key_err)).lower():
+                raise
+            db.session.rollback()
+            existing_upload, conflict_action = _resolve_upload_key_unique_conflict(upload_key, **key_scope)
+            if conflict_action == 'retry':
+                print(f'[{log_prefix}] Released trashed duplicate idempotency rows for key {upload_key}; retrying insert')
+                db.session.add(file_record)
+                db.session.flush()
+            elif conflict_action == 'reused':
+                print(f'[{log_prefix}] Reused existing upload for idempotency key (DB unique backstop): {upload_key}')
+                return 'reused', existing_upload
+            else:
+                raise RuntimeError(
+                    f'UPLOAD CONFLICT: idempotency key {upload_key} is held by a live file row '
+                    f'outside this request\'s dedup scope; refusing to create a duplicate'
+                )
         # AUDIT FIX H4: drop any stale tombstone for this key before the row can
         # replicate (belt and braces; Phase B also checks).
         _clear_pending_remote_deletes_for('files', [encrypted_filename, file_id])
@@ -305,7 +336,7 @@ def _commit_new_upload(file_record, staged_path, owner_id, key_scope,
             payload_written = thumbnail_written = False
             return 'folder_missing', None
 
-        if has_request_context() and not _upload_db_lock_still_held(g.get('upload_key_db_lock')):
+        if has_app_context() and not _upload_db_lock_still_held(g.get('upload_key_db_lock')):
             print(f'[ERROR] [{log_prefix}] Upload idempotency database lock lost before commit of {file_id}; '
                   'failing closed with 503')
             db.session.rollback()
@@ -313,45 +344,19 @@ def _commit_new_upload(file_record, staged_path, owner_id, key_scope,
             payload_written = thumbnail_written = False
             return 'lock_lost', None
 
-        try:
-            # AUDIT FIX H3: refuse to commit unless the File row is still tracked
-            # by the session (an internal rollback may have expunged it).
-            _file_row_state = inspect(file_record)
-            if not (_file_row_state.pending or _file_row_state.persistent):
-                raise RuntimeError(
-                    f'UPLOAD ABORT: File row {file_id} was expunged from the DB '
-                    'session by an internal rollback before commit; refusing to '
-                    'report success for a row that was never committed'
-                )
-            # AUDIT FIX A20: retry on a short_code uniqueness collision instead of
-            # failing an upload whose payload is already written and encrypted.
-            _commit_with_short_code_retry(file_record)
-        except _IdempotencyIntegrityError as _key_err:
-            # AUDIT FIX M9: the per-owner UNIQUE indexes on upload_idempotency_key
-            # back the flock + GET_LOCK locks. Losing that race is an idempotent
-            # retry: serve the winner's row (or release trashed duplicates and
-            # retry once) instead of failing after the payload was written.
-            if not upload_key or 'upload_idempotency_key' not in str(getattr(_key_err, 'orig', _key_err)).lower():
-                raise
-            db.session.rollback()
-            existing_upload, conflict_action = _resolve_upload_key_unique_conflict(upload_key, **key_scope)
-            if conflict_action == 'retry':
-                print(f'[{log_prefix}] Released trashed duplicate idempotency rows for key {upload_key}; retrying insert')
-                db.session.add(file_record)
-                _clear_pending_remote_deletes_for('files', [encrypted_filename, file_id])
-                touch_folder(folder_id)
-                _commit_with_short_code_retry(file_record)
-            elif conflict_action == 'reused':
-                # This attempt's payload is an orphan: the winner's row owns the key.
-                _cleanup_failed_upload_artifacts(encrypted_filename, file_id, payload_written, thumbnail_written)
-                payload_written = thumbnail_written = False
-                print(f'[{log_prefix}] Reused existing upload for idempotency key (DB unique backstop): {upload_key}')
-                return 'reused', existing_upload
-            else:
-                raise RuntimeError(
-                    f'UPLOAD CONFLICT: idempotency key {upload_key} is held by a live file row '
-                    f'outside this request\'s dedup scope; refusing to create a duplicate'
-                )
+        # AUDIT FIX H3: refuse to commit unless the File row is still tracked
+        # by the session (an internal rollback may have expunged it).
+        _file_row_state = inspect(file_record)
+        if not (_file_row_state.pending or _file_row_state.persistent):
+            raise RuntimeError(
+                f'UPLOAD ABORT: File row {file_id} was expunged from the DB '
+                'session by an internal rollback before commit; refusing to '
+                'report success for a row that was never committed'
+            )
+        # AUDIT FIX A20: retry on a short_code uniqueness collision instead of
+        # failing an upload whose payload is already written and encrypted.
+        file_record.short_code = short_code
+        _commit_with_short_code_retry(file_record)
         # The committed row now owns the payload and thumbnail.
         payload_written = thumbnail_written = False
         return 'committed', file_record
@@ -585,14 +590,16 @@ def _reserve_zip_download_slot(file_obj):
 
 def _finalize_zip_download_slots(file_ids, completed):
     """finalize_reserved_download() for every streamed member, batched: limited
-    members go one by one (burn check); unlimited ones need nothing after a
-    complete stream and one decrement UPDATE per batch after an incomplete one."""
+    members go one by one (burn check); unlimited ones count as a batch on
+    completion and need one decrement UPDATE per batch on an incomplete stream."""
     for start in range(0, len(file_ids), _ZIP_RESERVE_BATCH):
         batch = file_ids[start:start + _ZIP_RESERVE_BATCH]
         try:
             one_by_one = {fid for (fid,) in db.session.query(File.id).filter(
                 File.id.in_(batch), File.max_downloads > 0).all()}
             unlimited = [fid for fid in batch if fid not in one_by_one]
+            if completed and unlimited:
+                _record_completed_downloads(len(unlimited))
             if not completed and unlimited and db.session.query(File).filter(
                     File.id.in_(unlimited),
                     db.func.coalesce(File.download_count, 0) > 0,

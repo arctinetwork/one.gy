@@ -65,6 +65,7 @@ def search_files():
                 return get_folder_path(fld)
         return 'Root'
 
+    backup_statuses = _file_backup_statuses(active_files)
     file_results = []
     for f in active_files:
         fentry = {
@@ -79,6 +80,7 @@ def search_files():
             'has_thumbnail': f.has_thumbnail,
             'extension': _get_compound_ext(f.orig_name),
             'thumbnailable': (not f.is_e2e_encrypted) and _is_thumbnailable_name(f.orig_name),
+            'backup_status': backup_statuses[f.id],
         }
         if f.is_e2e_encrypted and f.encrypted_name:
             fentry['encrypted_name'] = f.encrypted_name
@@ -117,21 +119,22 @@ def search_index():
     /search can never match them; the browser decrypts this index and matches
     names itself. Entries mirror /files/list so results render the same way.
     ETag: the user's sync_seq covers every sync field the entries carry
-    (045_sync_feed.py); the rest (sharing, thumbnails, dates, expiry) is hashed
-    from a narrow column query, so an unchanged index answers 304 before any
-    entry is built."""
+    (045_sync_feed.py); the rest (sharing, thumbnails, dates, expiry,
+    backup status) is hashed from the rows, so an unchanged index answers 304
+    before any entry is built."""
     user = _current_session_user()
     now_utc = datetime.now(timezone.utc)
-    file_filter = (
+    # ponytail: whole index in one response; page it if accounts reach ~100k files.
+    files = _file_query_without_blobs().filter(
         File.registered_user_id == user.id,
         File.is_temp_upload == False,
         File.is_trashed == False,
         db.or_(File.expires_at == None, File.expires_at >= now_utc),
-    )
-    file_marks = db.session.query(
-        File.id, File.is_public, File.has_thumbnail, File.encrypted_thumbnail_nonce,
-        File.thumbnail_checksum, File.is_e2e_encrypted, File.upload_time,
-    ).filter(*file_filter).order_by(File.id).all()
+    ).order_by(File.upload_time.desc()).all()
+    backup_statuses = _file_backup_statuses(files)
+    file_marks = sorted(
+        (f.id, f.is_public, f.has_thumbnail, f.encrypted_thumbnail_nonce, f.thumbnail_checksum,
+         f.is_e2e_encrypted, f.upload_time, backup_statuses[f.id]) for f in files)
     folder_marks = db.session.query(Folder.id, Folder.updated_at, Folder.created_at).filter_by(
         user_id=user.id, is_trashed=False).order_by(Folder.id).all()
     etag = hashlib.sha256(repr((int(user.sync_seq or 0), file_marks, folder_marks)).encode()).hexdigest()[:32]
@@ -140,8 +143,6 @@ def search_index():
         resp.headers['ETag'] = '"' + etag + '"'
         resp.headers['Cache-Control'] = 'private, no-cache'
         return resp
-    # ponytail: whole index in one response; page it if accounts reach ~100k files.
-    files = File.query.filter(*file_filter).order_by(File.upload_time.desc()).all()
     folders = Folder.query.filter_by(user_id=user.id, is_trashed=False).all()
 
     file_results = []
@@ -160,6 +161,7 @@ def search_index():
             'is_public': f.is_public,
             'has_thumbnail': f.has_thumbnail,
             'thumbnailable': (not f.is_e2e_encrypted) and _is_thumbnailable_name(f.orig_name),
+            'backup_status': backup_statuses[f.id],
         }
         if f.is_e2e_encrypted and f.encrypted_name:
             entry['encrypted_name'] = f.encrypted_name
@@ -258,7 +260,8 @@ def _parse_bulk_id_list(value, cast=None, label='IDS'):
     (None, error) for the caller to answer 400.
 
     cast=int  -> every entry must be int-able (folder ids)
-    cast=None -> every entry must be a str/int scalar (file ids)"""
+    cast=None -> nonblank strings only: MariaDB compares a numeric operand
+    against string file ids by coercing the ids to numbers."""
     if value is None:
         return [], None
     if not isinstance(value, list):
@@ -274,8 +277,10 @@ def _parse_bulk_id_list(value, cast=None, label='IDS'):
                 ids.append(int(item))
             except (TypeError, ValueError):
                 return None, f'INVALID {label} ENTRY'
-        else:
+        elif isinstance(item, str) and item.strip():
             ids.append(item)
+        else:
+            return None, f'INVALID {label} ENTRY'
     # Order-preserving dedupe: a repeated id must not be acted on (and counted) twice.
     return list(dict.fromkeys(ids)), None
 

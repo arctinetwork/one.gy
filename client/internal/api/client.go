@@ -59,6 +59,12 @@ func WithObserver(ctx context.Context, o *Observer) context.Context {
 	return context.WithValue(ctx, observerKey{}, o)
 }
 
+// ObserverOf returns the Observer of ctx (nil = none).
+func ObserverOf(ctx context.Context) *Observer {
+	o, _ := ctx.Value(observerKey{}).(*Observer)
+	return o
+}
+
 // Error is a non-2xx answer from the server.
 type Error struct {
 	Status           int
@@ -69,6 +75,8 @@ type Error struct {
 	MinCursor        int64           // cursor_expired
 	MinClientVersion string          // client_too_old
 	AttemptsLeft     int             // invalid_pin
+	Missing          []int           // complete: parts the server does not have
+	State            string          // guest complete: "failed" = the parts are gone
 	RetryAfter       time.Duration
 }
 
@@ -264,9 +272,10 @@ func (c *Client) do(ctx context.Context, r request) (*http.Response, error) {
 			if errors.Is(err, errStalled) {
 				why = "one.gy stopped responding"
 			}
-		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable:
+		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable ||
+			resp.StatusCode == http.StatusInsufficientStorage && r.content: // 507: a stored part may fit once space is freed
 			apiErr := readError(resp)
-			if attempt >= c.maxRetries {
+			if attempt >= c.maxRetries || apiErr.Code == "too_many_uploads" {
 				return nil, apiErr
 			}
 			wait, why = backoff(attempt), "one.gy is busy"
@@ -453,11 +462,14 @@ func readError(resp *http.Response) *Error {
 		MinCursor        int64           `json:"min_cursor"`
 		MinClientVersion string          `json:"min_client_version"`
 		AttemptsLeft     int             `json:"attempts_left"`
+		Missing          []int           `json:"missing"`
+		State            string          `json:"state"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrBody))
 	if json.Unmarshal(raw, &body) == nil {
 		e.Message, e.Code, e.Field, e.Current = body.Error, body.Code, body.Field, body.Current
 		e.MinCursor, e.MinClientVersion, e.AttemptsLeft = body.MinCursor, body.MinClientVersion, body.AttemptsLeft
+		e.Missing, e.State = body.Missing, body.State
 	}
 	if e.Code == "" {
 		e.Code = fmt.Sprintf("http_%d", resp.StatusCode)
@@ -473,6 +485,51 @@ func backoff(attempt int) time.Duration {
 	}
 	return time.Duration(float64(d) * (0.8 + 0.4*rand.Float64()))
 }
+
+// Patient keeps a long upload alive through an outage: it runs fn again every
+// PatientWait while the server is unreachable or busy (a 500 five times), on
+// top of the retries of each request, and gives up after PatientFor.
+func Patient(ctx context.Context, fn func() error) error {
+	start := time.Now()
+	for try := 1; ; try++ {
+		err := fn()
+		var e *Error
+		again := errors.Is(err, ErrOffline)
+		if errors.As(err, &e) {
+			switch e.Status {
+			case http.StatusTooManyRequests:
+				again = e.Code != "too_many_uploads"
+			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				again = true
+			case http.StatusInternalServerError:
+				again = try < 5
+			}
+		}
+		if !again || time.Since(start) > PatientFor || ctx.Err() != nil {
+			return err
+		}
+		obs, _ := ctx.Value(observerKey{}).(*Observer)
+		if obs != nil && obs.Retry != nil {
+			why := "Connection problem"
+			if e != nil {
+				why = "one.gy is busy"
+			}
+			obs.Retry(why, PatientWait)
+		}
+		if err := sleepCtx(ctx, PatientWait); err != nil {
+			return err
+		}
+		if obs != nil && obs.Retry != nil {
+			obs.Retry("", 0)
+		}
+	}
+}
+
+// Shorter in tests.
+var (
+	PatientWait = 30 * time.Second
+	PatientFor  = 15 * time.Minute
+)
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)

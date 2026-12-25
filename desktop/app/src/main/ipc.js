@@ -18,7 +18,7 @@ const { isUiUrl } = require('./protocol');
 const { removeSync } = require('./remove-sync');
 const { cleanInset, isSitePath } = require('./site-nav');
 const {
-  UI_METHODS, POPOVER_METHODS, SLOW_METHODS, SLOW_TIMEOUT_MS, HWND_METHODS,
+  UI_METHODS, POPOVER_METHODS, SLOW_METHODS, SLOW_TIMEOUT_MS, HWND_METHODS, pickedFiles, mayUsePaths,
 } = require('./ui-methods');
 const { mayUnlock } = require('./sync-status');
 
@@ -84,6 +84,7 @@ function registerIpc({
     if (typeof method !== 'string' || !UI_METHODS.has(method)) throw Object.assign(new Error(`Unknown method ${method}`), { code: 'forbidden' });
     if (params !== undefined && !isPlainObject(params)) throw Object.assign(new Error('params must be an object'), { code: 'validation_failed' });
     if (params !== undefined && JSON.stringify(params).length > MAX_PARAMS_BYTES) throw Object.assign(new Error('params too large'), { code: 'validation_failed' });
+    if (!mayUsePaths(method, params)) throw Object.assign(new Error('Choose the files again.'), { code: 'forbidden' });
     if (HWND_METHODS.has(method)) params = { ...params, hwnd: window.hwnd() };
     const call = engine.call(method, params, SLOW_METHODS.has(method) ? { timeoutMs: SLOW_TIMEOUT_MS } : undefined);
     if (REMOVES_SYNCS.has(method)) call.finally(() => sync.loadSyncs()).catch(() => {});
@@ -117,7 +118,9 @@ function registerIpc({
       title: 'Choose files to upload',
       properties: ['openFile', 'multiSelections', 'dontAddToRecent'],
     });
-    return res.canceled ? [] : res.filePaths;
+    if (res.canceled) return [];
+    for (const p of res.filePaths) pickedFiles.add(p);
+    return res.filePaths;
   });
 
   // Folders open in the file manager; files are only revealed, never executed.

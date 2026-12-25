@@ -462,6 +462,9 @@ class _StorageManagerNodeAdmin:
         rows = replica_query.all()
         if not rows:
             return False
+        file_id = getattr(rows[0], 'file_id', None)  # None for notes
+        if file_id is not None and _remote_backup_exclusion(db.session.get(File, file_id)):
+            return False  # local-only by policy: old remote copies are not maintained
         node_rows = StorageNode.query.filter(
             StorageNode.id.in_([r.node_id for r in rows])
         ).all()
@@ -498,6 +501,9 @@ class _StorageManagerNodeAdmin:
         """Delete one local file payload once enough verified remote copies hold it."""
         filename = f'{fid}.enc'
         if not local_backend.exists('files', filename):
+            return
+        if _remote_backup_exclusion(db.session.get(File, fid)):
+            counts['skipped_files'] += 1  # local-only by policy: the local copy is the maintained one
             return
         try:
             local_size, local_checksum, local_signature = self._purge_local_payload_snapshot(local_backend, 'files', filename)
@@ -705,6 +711,9 @@ class _StorageManagerNodeAdmin:
         """Delete one local thumbnail variant once enough verified remote copies hold it."""
         thumb_id = f'{fid}{ext}'
         if not local_backend.exists('thumbnails', thumb_id):
+            return
+        if _remote_backup_exclusion(db.session.get(File, fid)):
+            counts['skipped_thumbnails'] += 1
             return
         try:
             thumb_size, thumb_checksum, thumb_signature = self._purge_local_payload_snapshot(local_backend, 'thumbnails', thumb_id)
@@ -1054,7 +1063,7 @@ class _StorageManagerNodeAdmin:
             return bool(row[1]) == (ext == 'e2e')
         return False
 
-    def _cleanup_target_blocked(self, category, disk_id, node_id, fresh_expected=None):
+    def _cleanup_target_blocked(self, category, disk_id, node_id, fresh_expected=None, *, reserved=False):
         """CONVOY FIX reconciliation: return (blocked, reason) for a cleanup
         delete target. A target is blocked (must NOT be deleted) when a
         concurrent write has made it current since the planning snapshot, or
@@ -1070,7 +1079,7 @@ class _StorageManagerNodeAdmin:
         blocks the delete. The ``fresh_expected`` parameter is
         accepted for call-site compatibility and ignored: the point lookup is
         strictly fresher and cheaper than any pre-built set."""
-        if self._is_inflight_write(category, disk_id, node_id):
+        if not reserved and self._is_inflight_write(category, disk_id, node_id):
             return True, 'inflight_write'
         # An SSH put stages '<key>.tmp.<8 hex>' under the CANONICAL key's write
         # reservation, which may be held by another worker on this host.
@@ -1092,6 +1101,23 @@ class _StorageManagerNodeAdmin:
             # delete it. A transient DB error must never authorise a purge.
             return True, f'expected_id_check_failed: {e}'
         return False, None
+
+    def _apply_b2_cleanup_plan(self, category, node_id, client, bucket, plan):
+        """Return a skip reason, or delete under the same reservation as replication."""
+        disk_id = plan['file_id']
+        if not self._try_acquire_inflight_write(category, disk_id, node_id):
+            return 'inflight_write'
+        try:
+            # Reservation checks node eligibility in a fresh transaction AFTER
+            # taking both flocks. Membership cannot see the pre-listing snapshot.
+            if plan['action'] == 'purge':
+                blocked, reason = self._cleanup_target_blocked(category, disk_id, node_id, reserved=True)
+                if blocked:
+                    return reason
+            for version_id in plan['delete_version_ids']:
+                client.delete_object(Bucket=bucket, Key=plan['key'], VersionId=version_id)
+        finally:
+            self._release_inflight_write(category, disk_id, node_id)
 
     def cleanup_remote_storage(self, node_ids=None, apply=False):
         """Clean stale remote temp keys and B2 version history.
@@ -1235,42 +1261,16 @@ class _StorageManagerNodeAdmin:
                                 report['totals']['skipped'] += 1
                                 continue
 
-                            # Reconciliation: never delete a target a concurrent
-                            # write has made current. Applies to whole-key purges
-                            # and to version pruning alike; prune version IDs are
-                            # only ever non-latest, but we still defer while an
-                            # in-flight write owns the target so cleanup cannot
-                            # race a landing upload's version history.
-                            blocked, reason = (False, None)
-                            if apply and disk_id is not None and plan.get('action') in ('purge', 'prune'):
-                                # AUDIT FIX (finding 3): this recheck happens
-                                # PER DELETE with a fresh point lookup and
-                                # fails closed — no stale per-node snapshot.
-                                if plan.get('action') == 'prune':
-                                    # Pruning only removes non-latest versions of a
-                                    # live key, so only an in-flight write blocks it.
-                                    if self._is_inflight_write(category, disk_id, node_id):
-                                        blocked, reason = True, 'inflight_write'
-                                else:
-                                    blocked, reason = self._cleanup_target_blocked(
-                                        category, disk_id, node_id)
-
-                            if blocked:
-                                plan['action'] = 'skip'
-                                plan['reason'] = reason or 'blocked'
-                                category_report['actions'].append(plan)
-                                category_report['keys_skipped'] += 1
-                                report['totals']['skipped'] += 1
-                                continue
-
                             category_report['actions'].append(plan)
+                            if apply and plan['action'] in ('purge', 'prune'):
+                                reason = self._apply_b2_cleanup_plan(category, node_id, client, backend._bucket, plan)
+                                if reason:
+                                    plan['action'] = 'skip'
+                                    plan['reason'] = reason
                             if plan['action'] == 'skip':
                                 category_report['keys_skipped'] += 1
                                 report['totals']['skipped'] += 1
                                 continue
-                            if apply and plan['delete_version_ids']:
-                                for version_id in plan['delete_version_ids']:
-                                    client.delete_object(Bucket=backend._bucket, Key=plan['key'], VersionId=version_id)
                             delete_count = len(plan['delete_version_ids'])
                             category_report['versions_deleted'] += delete_count
                             report['totals']['versions_deleted'] += delete_count

@@ -19,9 +19,16 @@ const UI_METHODS = new Set([
   'transfers.list', 'transfers.pause', 'transfers.resume', 'transfers.cancel', 'transfers.clearCompleted',
   'issues.list', 'issues.resolve', 'issues.resolveAll',
   'settings.get', 'settings.set',
-  'manual.upload', 'manual.download',
+  'manual.check', 'manual.upload', 'manual.download',
   'activity.recent',
 ]);
+
+// Local files the user chose in one of the app's open dialogs: the only ones
+// the UI may have the engine look at or upload.
+const pickedFiles = new Set();
+const PICKED_ONLY = new Set(['manual.check', 'manual.upload']);
+const mayUsePaths = (method, params) => !PICKED_ONLY.has(method)
+  || Boolean(params && Array.isArray(params.paths) && params.paths.every((p) => pickedFiles.has(p)));
 
 // What the tray popover reads (popover:engine); it changes nothing itself.
 const POPOVER_METHODS = new Set(['account.status', 'syncs.list', 'transfers.list', 'issues.list']);
@@ -36,5 +43,5 @@ const SLOW_METHODS = new Set(['syncs.validate', 'syncs.preview', 'syncs.create',
 const SLOW_TIMEOUT_MS = 10 * 60 * 1000;
 
 module.exports = {
-  UI_METHODS, POPOVER_METHODS, SLOW_METHODS, SLOW_TIMEOUT_MS, HWND_METHODS,
+  UI_METHODS, POPOVER_METHODS, SLOW_METHODS, SLOW_TIMEOUT_MS, HWND_METHODS, pickedFiles, mayUsePaths,
 };

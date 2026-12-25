@@ -256,7 +256,7 @@
           document.dispatchEvent(new CustomEvent('musicplayer:likechanged', { detail: { id: trackId, liked: data.liked } }))
         })
         .catch(function() {
-          if (typeof showToast === 'function') showToast('COULD NOT UPDATE LIKE', 'error')
+          if (typeof showToast === 'function') showToast('Could not update like', 'error')
         })
         .then(function() { barHeartBtn._busy = false })
     })

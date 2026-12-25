@@ -401,7 +401,8 @@ func sameEntry(in localfs.Info, e *reconcile.Expect, fsKind string) bool {
 	if in.Kind != e.Kind || (e.ID != "" && in.ID != e.ID) {
 		return false
 	}
-	return in.Kind != localfs.KindFile || (in.Size == e.Size && localfs.SameMtime(in.MtimeNs, e.MtimeNs, fsKind))
+	return in.Kind != localfs.KindFile || (in.Size == e.Size && (e.CtimeNs == 0 || in.CtimeNs == e.CtimeNs) &&
+		localfs.SameMtime(in.MtimeNs, e.MtimeNs, fsKind))
 }
 
 // parentDirOK reports whether the local parent folder of rel exists.

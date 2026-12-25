@@ -22,6 +22,7 @@ const { watchEnvironment } = require('./environment');
 const { SyncStatus, appLocked, throttle } = require('./sync-status');
 const { isSitePath, isLockFreePath, LOCKED_PATH } = require('./site-nav');
 const { applyShellIntegration } = require('./shell-integration');
+const { pickedFiles } = require('./ui-methods');
 
 const SITE_STATUS_EVERY_MS = 500; // site-bridge.md: at most 2 updates per second
 const IDLE_CHECK_MS = 30 * 1000;
@@ -421,6 +422,7 @@ function start() {
     if (!sync.authorized()) return;
     const res = await dialog.showOpenDialog({ title: 'Upload to one.gy', properties: ['openFile', 'multiSelections', 'dontAddToRecent'] });
     if (res.canceled || !res.filePaths.length) return;
+    for (const p of res.filePaths) pickedFiles.add(p);
     openPanel('transfers');
     window.send({ type: 'app:action', data: { action: 'upload', paths: res.filePaths } });
   };

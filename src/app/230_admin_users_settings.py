@@ -697,7 +697,12 @@ def admin_api_settings():
         'storage_cache_ttl_minutes': get_numeric_setting('storage_cache_ttl_minutes'),
         # AUDIT FIX D5: trash retention is a setting now, not a magic constant.
         'trash_retention_hours': get_trash_retention_hours(),
+        'account_upload_max_gb': get_float_setting('account_upload_max_gb'),
         'temp_max_gb': get_float_setting('temp_max_gb'),
+        'temp_total_max_gb': get_float_setting('temp_total_max_gb'),
+        'guest_upload_concurrency': get_numeric_setting('guest_upload_concurrency'),
+        'upload_min_free_gb': get_float_setting('upload_min_free_gb'),
+        'remote_backup_max_gb': get_float_setting('remote_backup_max_gb'),
         'allow_desktop_sync': get_setting('allow_desktop_sync'),
         'max_devices_per_user': get_numeric_setting('max_devices_per_user'),
         'desktop_pin_max_age_days': get_numeric_setting('desktop_pin_max_age_days'),
@@ -736,13 +741,13 @@ def admin_api_settings_update():
     numeric_keys = {'storage_cache_ttl_minutes', 'trash_retention_hours', 'max_devices_per_user', 'desktop_pin_max_age_days',
                     'sync_tombstone_retention_days', 'sync_upload_session_ttl',
                     'file_version_retention_count', 'file_version_retention_days',
-                    'music_dl_daily_cap', 'music_library_cap_gb'}
-    float_keys = {'temp_max_gb'}
+                    'music_dl_daily_cap', 'music_library_cap_gb', 'guest_upload_concurrency'}
+    float_keys = {'account_upload_max_gb', 'temp_max_gb', 'temp_total_max_gb', 'upload_min_free_gb', 'remote_backup_max_gb'}
 
     # AUDIT FIX A10/A11: bound numeric input and reject non-finite floats.
     # `float('inf')`/`float('nan')` parse fine in Python and would otherwise be
-    # persisted as config. Integer settings are rejected, not clamped, when out
-    # of range: clamping trash_retention_hours=0 to 1 h would purge the trash.
+    # persisted as config. Values out of range are rejected, not clamped:
+    # clamping trash_retention_hours=0 to 1 h would purge the trash.
     numeric_bounds = {
         'storage_cache_ttl_minutes': (1, 10080),
         'trash_retention_hours': (1, 8760),
@@ -754,8 +759,16 @@ def admin_api_settings_update():
         'file_version_retention_days': (0, 3650),
         'music_dl_daily_cap': (0, 20000),
         'music_library_cap_gb': (1, 100000),
+        'guest_upload_concurrency': (1, 100),
     }
-    float_bounds = {'temp_max_gb': (0.01, 1024.0)}
+    # A low bound of 0 means 0 switches that limit (or remote backup) off.
+    float_bounds = {
+        'account_upload_max_gb': (0.01, 100),
+        'temp_max_gb': (0.01, 100),
+        'temp_total_max_gb': (0, 100000),
+        'upload_min_free_gb': (0, 100000),
+        'remote_backup_max_gb': (0, 5),
+    }
 
     # Phase 1 -- validate ALL keys; persist nothing.
     rejections = {}   # key -> reason
@@ -793,7 +806,14 @@ def admin_api_settings_update():
                 rejections[key] = 'MUST BE A FINITE NUMBER'
                 continue
             low, high = float_bounds.get(key, (0.01, 10 ** 9))
-            prepared.append((key, round(max(low, min(float_val, high)), 2)))
+            if not low <= float_val <= high:
+                rejections[key] = f'MUST BE BETWEEN {low} AND {high}'
+                continue
+            # Rounding must not turn a tiny limit into 0 (off).
+            if 0 < float_val < 0.01:
+                rejections[key] = 'MUST BE 0 OR AT LEAST 0.01'
+                continue
+            prepared.append((key, round(float_val, 2)))
 
     if rejections:
         # M8: nothing has been written -- fail the whole request (all or

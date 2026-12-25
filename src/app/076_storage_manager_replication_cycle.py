@@ -249,13 +249,16 @@ class _StorageManagerReplicationCycle:
 
             self._reset_interrupted_syncing_replicas()
             self._clean_orphan_replicas()
+            _remote_max_bytes = _remote_backup_max_bytes(fresh=True)
+            if self._drop_local_only_replicas(_remote_max_bytes):
+                db.session.commit()
             _enabled_node_ids = [node.id for node in enabled_nodes]
-            self._heal_missing_file_replica_rows(_enabled_node_ids)
+            self._heal_missing_file_replica_rows(_enabled_node_ids, _remote_max_bytes)
 
             # Note replica rows, stale note state and note self-heal are handled
             # by _reconcile_notes_unlocked() before this phase took the lock.
 
-            self._heal_missing_thumbnail_replica_rows(_enabled_node_ids)
+            self._heal_missing_thumbnail_replica_rows(_enabled_node_ids, _remote_max_bytes)
             self._triage_error_replicas(cycle_local_backend, _healed_note_ids)
 
             _succeeded_targets = set()  # Track target nodes that accepted writes (proves online)
@@ -467,7 +470,16 @@ class _StorageManagerReplicationCycle:
         if orphan_file_replicas or orphan_note_replicas or orphan_thumb_replicas or _orphan_node_total:
             db.session.commit()
 
-    def _heal_missing_file_replica_rows(self, _enabled_node_ids):
+    def _replica_expected_clause(self, max_bytes=None):
+        """SQL: this StorageNode should hold this File (every file on the local
+        node, files the remote backup policy allows on a remote one)."""
+        return db.or_(
+            StorageNode.node_type == 'local',
+            StorageNode.id == self._backend_state_snapshot()[2],
+            _remote_backup_clause(max_bytes) == 1,
+        )
+
+    def _heal_missing_file_replica_rows(self, _enabled_node_ids, max_bytes=None):
         # Self-heal: create missing replica rows for any enabled node, even
         # when the file already has at least one replica row.
         #
@@ -489,7 +501,7 @@ class _StorageManagerReplicationCycle:
             StorageNode, StorageNode.id.in_(_enabled_node_ids)
         ).outerjoin(FileReplica, db.and_(
             FileReplica.file_id == File.id, FileReplica.node_id == StorageNode.id,
-        )).filter(FileReplica.id.is_(None)).all()
+        )).filter(FileReplica.id.is_(None), self._replica_expected_clause(max_bytes)).all()
         if _missing_file_pairs:
             _pending_delete_file_ids = {
                 r[0].replace('.enc', '') if r[0].endswith('.enc') else r[0]
@@ -522,7 +534,7 @@ class _StorageManagerReplicationCycle:
                 db.session.commit()
                 print(f'[REPLICATION] Reconciled {healed_rows} missing file replica row(s) across {len(healed_files)} file(s)')
 
-    def _heal_missing_thumbnail_replica_rows(self, _enabled_node_ids):
+    def _heal_missing_thumbnail_replica_rows(self, _enabled_node_ids, max_bytes=None):
         # Self-heal: create missing thumbnail replica rows for any enabled
         # node, not just files with zero thumbnail replica rows.
         # Anti-join on the thumbnail variant matching the file's CURRENT
@@ -536,6 +548,7 @@ class _StorageManagerReplicationCycle:
         )).filter(
             File.has_thumbnail == True,
             ThumbnailReplica.id.is_(None),
+            self._replica_expected_clause(max_bytes),
         ).all()
         if _missing_thumb_rows:
             _pending_delete_thumb_fids = {
@@ -1041,6 +1054,14 @@ class _StorageManagerReplicationCycle:
             db.session.delete(replica)
             db.session.commit()
             return False
+        elif res['status'] == 'ineligible':
+            # Local-only by policy: stop tracking it on this node. Conditional like
+            # the others, so a rewrite that made the file eligible again wins.
+            db.session.query(model).filter(
+                model.id == replica_id, model.status == 'syncing',
+            ).delete(synchronize_session=False)
+            db.session.commit()
+            return False
         else:
             # Conditional like ok/stale/deferred: a rewrite that already reset
             # the row to 'pending' must not be clobbered by this result.
@@ -1337,8 +1358,9 @@ class _StorageManagerReplicationCycle:
                             if ok:
                                 replicated += 1
                             else:
-                                # 'deferred' = in-flight guard requeue, not an error.
-                                if res['status'] not in ('ok', 'stale', 'deferred'):
+                                # 'deferred' = in-flight guard requeue, 'ineligible' =
+                                # local-only by policy; neither is an error.
+                                if res['status'] not in ('ok', 'stale', 'deferred', 'ineligible'):
                                     errors += 1
                         except (StaleDataError, ObjectDeletedError):
                             # Replica row was deleted concurrently (e.g.
@@ -1509,8 +1531,9 @@ class _StorageManagerReplicationCycle:
                 if ok:
                     replicated += 1
                 else:
-                    # 'deferred' = in-flight guard requeue, not an error.
-                    if res['status'] not in ('ok', 'stale', 'deferred'):
+                    # 'deferred' = in-flight guard requeue, 'ineligible' =
+                    # local-only by policy; neither is an error.
+                    if res['status'] not in ('ok', 'stale', 'deferred', 'ineligible'):
                         errors += 1
             except (StaleDataError, ObjectDeletedError):
                 # Replica row deleted concurrently (file/note/thumbnail

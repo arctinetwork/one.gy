@@ -45,6 +45,8 @@
       <div class="gw-file-text">
         <div class="gw-file-name" id="gwManageName" title="{{ shown_name }}" data-server-name="{{ item_name }}">{{ shown_name }}</div>
         <div class="gw-file-meta">{% if is_folder %}Folder{% else %}{{ (file.size or 0)|filesize }} · {{ 'End-to-end encrypted' if file.is_e2e_encrypted else 'Server-side encrypted' }}{% endif %}</div>
+        {% set backup_text = {'guest': 'Local only, never backed up', 'size': 'Local only, too large for remote backup', 'pending': 'Remote backup pending', 'backed_up': 'Backed up', 'failed': 'Remote backup failed', 'unavailable': 'No remote backup'}.get(backup_status) if backup_status is defined else none %}
+        {% if backup_text and not is_folder %}<div class="gw-file-meta" data-backup="{{ backup_status }}">{{ backup_text }}</div>{% endif %}
       </div>
     </div>
 

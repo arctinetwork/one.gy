@@ -60,12 +60,12 @@ window.ManageModal = (function() {
 
   function _blockedByConversion() {
     if (regenerateInFlight) {
-      cfg.showToast('SHARE LINK REGENERATION STILL RUNNING. WAIT FOR IT TO FINISH', 'error')
+      cfg.showToast('Share link regeneration still running. Wait for it to finish', 'error')
       return true
     }
     if (!conversionInFlight) return false
-    const label = String(conversionInFlight.name || conversionInFlight.id || '').toUpperCase()
-    cfg.showToast(`ENCRYPTION CONVERSION STILL RUNNING FOR "${label}". WAIT FOR IT TO FINISH`, 'error')
+    const label = String(conversionInFlight.name || conversionInFlight.id || '')
+    cfg.showToast(`Encryption conversion still running for "${label}". Wait for it to finish`, 'error')
     return true
   }
 
@@ -291,13 +291,13 @@ window.ManageModal = (function() {
 
     // Re-bind click listeners
     if (refs.shareCopy) {
-      refs.shareCopy.onclick = function() { copyShareLink() }
+      refs.shareCopy.onclick = function() { copyText(refs.shareLink.value, this) }
     }
     if (refs.wgetCopy) {
-      refs.wgetCopy.onclick = function() { copyWgetCommand() }
+      refs.wgetCopy.onclick = function() { copyText(refs.wgetCommand.dataset.cmd, this) }
     }
     if (refs.cliCopy) {
-      refs.cliCopy.onclick = function() { copyCliCommand() }
+      refs.cliCopy.onclick = function() { copyText(refs.cliCommand.dataset.cmd, this) }
     }
     if (refs.regenerateBtn) {
       refs.regenerateBtn.onclick = function() { handleRegenerateLink() }
@@ -309,7 +309,7 @@ window.ManageModal = (function() {
       refs.downloadBtn.onclick = function(e) { handleDownload(e) }
     }
     if (refs.copyNameBtn) {
-      refs.copyNameBtn.onclick = function() { copyFileName() }
+      refs.copyNameBtn.onclick = function() { copyText(currentManageData?.name, this, showCopyNameFeedback) }
     }
 
     // Bind tab switching
@@ -318,11 +318,12 @@ window.ManageModal = (function() {
     tabBtns.forEach(btn => {
       btn.onclick = function() {
         const target = this.dataset.tab
-        tabBtns.forEach(b => b.classList.remove('manage-modal-tab-active'))
-        tabPanes.forEach(p => p.classList.remove('manage-modal-tab-active'))
-        this.classList.add('manage-modal-tab-active')
-        const pane = modalScroll.querySelector('.manage-modal-tab-content[data-tab="' + target + '"]')
-        if (pane) pane.classList.add('manage-modal-tab-active')
+        tabBtns.forEach(b => {
+          b.classList.toggle('manage-modal-tab-active', b === this)
+          b.classList.toggle('is-active', b === this)
+          b.setAttribute('aria-pressed', b === this)
+        })
+        tabPanes.forEach(p => p.classList.toggle('manage-modal-tab-active', p.dataset.tab === target))
       }
     })
   }
@@ -677,7 +678,7 @@ window.ManageModal = (function() {
       if (!isActive || isActive()) {
         data._derivedLinkSecret = null
         if (refs.shareLink) refs.shareLink.value = ''
-        cfg.showToast(err.message || 'FAILED TO GENERATE SHARE LINK', 'error')
+        cfg.showToast(err.message || 'Failed to generate share link', 'error')
       }
       return false
     }
@@ -907,7 +908,7 @@ window.ManageModal = (function() {
       if (!isActive || isActive()) {
         data._derivedLinkSecret = null
         if (refs.shareLink) refs.shareLink.value = ''
-        cfg.showToast(err.message || 'FAILED TO GENERATE FOLDER SHARE LINK', 'error')
+        cfg.showToast(err.message || 'Failed to generate folder share link', 'error')
       }
       return false
     }
@@ -1281,7 +1282,18 @@ window.ManageModal = (function() {
         <span class="manage-modal-detail-label"><strong>Encryption</strong></span>
         <span class="manage-modal-detail-value manage-modal-encryption-value ${data.is_e2e ? 'manage-modal-encryption-e2e' : 'manage-modal-encryption-server'}" id="manageEncryptionValue">${data.is_e2e ? 'End-to-end' : 'Server-side'}</span>
       </div>
+      ${_backupDetailHtml(data)}
     `
+  }
+
+  function _backupDetailHtml(data) {
+    const backup = window.OneGyBackup && OneGyBackup.info(data.backup_status)
+    if (!backup) return ''
+    return `
+      <div class="manage-modal-detail">
+        <span class="manage-modal-detail-label"><strong>Remote backup</strong></span>
+        <span class="manage-modal-detail-value manage-modal-backup" id="manageBackupValue" data-backup="${_esc(data.backup_status)}" title="${_esc(backup.note)}">${backup.icon}<span>${_esc(backup.text)}</span></span>
+      </div>`
   }
 
   function _populateFileShareLink(data, isActive) {
@@ -1560,11 +1572,11 @@ window.ManageModal = (function() {
     savingExpiry = true
     try {
       await saveManageSetting('expires', value, data, type)
-      cfg.showToast('EXPIRATION UPDATED', 'success')
+      cfg.showToast('Expiration updated', 'success')
       if (cfg.onAfterSave) cfg.onAfterSave()
     } catch (err) {
       console.error('[MANAGE MODAL] Expiry save error:', err)
-      cfg.showToast(err.message || 'FAILED TO UPDATE EXPIRATION', 'error')
+      cfg.showToast(err.message || 'Failed to update expiration', 'error')
     } finally {
       savingExpiry = false
       if (pendingExpiry) {
@@ -1612,7 +1624,7 @@ window.ManageModal = (function() {
         if (targetData.parent_is_browsable) {
           refs.shareableToggle.checked = true
           refs.shareableToggle.disabled = true
-          cfg.showToast('SHAREABLE STATUS IS INHERITED FROM PARENT FOLDER', 'error')
+          cfg.showToast('Shareable status is inherited from parent folder', 'error')
           return
         }
 
@@ -1660,14 +1672,14 @@ window.ManageModal = (function() {
 
         if (cfg.onRowBadgeUpdate) cfg.onRowBadgeUpdate('file', targetData.id, checked)
         updateModalBadges()
-        cfg.showToast('VISIBILITY UPDATED', 'success')
+        cfg.showToast('Visibility updated', 'success')
         if (cfg.onAfterSave) cfg.onAfterSave()
 
       } else {
         if (targetData.inherited_browsable) {
           refs.shareableToggle.checked = true
           refs.shareableToggle.disabled = true
-          cfg.showToast('SHAREABLE STATUS IS INHERITED FROM PARENT FOLDER', 'error')
+          cfg.showToast('Shareable status is inherited from parent folder', 'error')
           return
         }
 
@@ -1717,12 +1729,12 @@ window.ManageModal = (function() {
           updateCliVisibility()
           if (cfg.onRowBadgeUpdate) cfg.onRowBadgeUpdate('folder', targetData.id, checked)
           updateModalBadges()
-          cfg.showToast('VISIBILITY UPDATED', 'success')
+          cfg.showToast('Visibility updated', 'success')
           if (cfg.onAfterSave) cfg.onAfterSave()
         } else {
           if (!isTargetActive()) return
           refs.shareableToggle.checked = !checked
-          cfg.showToast(result.error || 'FAILED TO UPDATE VISIBILITY', 'error')
+          cfg.showToast(result.error || 'Failed to update visibility', 'error')
         }
       }
     } catch (err) {
@@ -1733,7 +1745,7 @@ window.ManageModal = (function() {
           ? !!targetData.is_public
           : !!targetData.is_browsable
       }
-      cfg.showToast(err.message || 'FAILED TO UPDATE VISIBILITY', 'error')
+      cfg.showToast(err.message || 'Failed to update visibility', 'error')
     } finally {
       savingShareable = false
       if (isTargetActive()) {
@@ -1794,78 +1806,23 @@ window.ManageModal = (function() {
     }
   }
 
-  // ─── Copy share link ────────────────────────────────────────
-  function copyShareLink() {
-    const link = refs.shareLink.value
-    if (!link) return
-    if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(link).then(() => {
-        showCopiedFeedback()
-      }).catch(() => {
-        fallbackCopy(link)
-      })
-    } else {
-      fallbackCopy(link)
-    }
-  }
-
-  function fallbackCopy(text) {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.style.position = 'fixed'
-    ta.style.left = '-9999px'
-    document.body.appendChild(ta)
-    ta.select()
-    document.execCommand('copy')
-    document.body.removeChild(ta)
-    showCopiedFeedback()
-  }
-
-  function showCopiedFeedback() {
-    const btn = refs.shareCopy
-    if (!btn) return
-    const orig = btn.textContent
-    btn.textContent = 'COPIED'
-    btn.style.color = '#4ade80'
-    btn.style.borderColor = '#4ade80'
-    setTimeout(() => {
-      btn.textContent = orig
-      btn.style.color = ''
-      btn.style.borderColor = ''
-    }, 1500)
-  }
-
-  function copyFileName() {
-    if (!currentManageData || !currentManageData.name) return
-    const name = currentManageData.name
-    const btn = refs.copyNameBtn
-    if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(name).then(() => {
-        showCopyNameFeedback(btn)
-      }).catch(() => {
-        fallbackCopy(name)
-        showCopyNameFeedback(btn)
-      })
-    } else {
-      const ta = document.createElement('textarea')
-      ta.value = name
-      ta.style.position = 'fixed'
-      ta.style.left = '-9999px'
-      document.body.appendChild(ta)
-      ta.select()
-      document.execCommand('copy')
-      document.body.removeChild(ta)
-      showCopyNameFeedback(btn)
+  async function copyText(text, button, feedback = window.OneGyRedesign.flashCopied) {
+    if (!text) return
+    try {
+      await window.OneGyRedesign.copyText(text)
+      feedback(button)
+    } catch (e) {
+      cfg.showToast('Failed to copy to clipboard', 'error')
     }
   }
 
   function showCopyNameFeedback(btn) {
-    if (!btn) return
     btn.classList.add('copied')
-    btn.title = 'COPIED!'
-    setTimeout(() => {
+    btn.title = 'Copied'
+    clearTimeout(btn._copyTimer)
+    btn._copyTimer = setTimeout(() => {
       btn.classList.remove('copied')
-      btn.title = 'COPY FILE NAME'
+      btn.title = 'Copy file name'
     }, 1500)
   }
 
@@ -1921,36 +1878,6 @@ window.ManageModal = (function() {
     }
   }
 
-  function copyWgetCommand() {
-    const cmd = refs.wgetCommand ? refs.wgetCommand.dataset.cmd : ''
-    if (!cmd) return
-    if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(cmd).then(() => {
-        showWgetCopiedFeedback()
-      }).catch(() => {
-        fallbackCopy(cmd)
-        showWgetCopiedFeedback()
-      })
-    } else {
-      fallbackCopy(cmd)
-      showWgetCopiedFeedback()
-    }
-  }
-
-  function showWgetCopiedFeedback() {
-    const btn = refs.wgetCopy
-    if (!btn) return
-    const orig = btn.textContent
-    btn.textContent = 'COPIED'
-    btn.style.color = '#4ade80'
-    btn.style.borderColor = '#4ade80'
-    setTimeout(() => {
-      btn.textContent = orig
-      btn.style.color = ''
-      btn.style.borderColor = ''
-    }, 1500)
-  }
-
   // ─── CLI bash download command ─────────────────────────────────
   function updateCliVisibility() {
     if (!refs.cliSection || !currentManageData) return
@@ -1976,36 +1903,6 @@ window.ManageModal = (function() {
       _clearCliCommand()
       refs.cliSection.style.display = 'none'
     }
-  }
-
-  function copyCliCommand() {
-    const cmd = refs.cliCommand ? refs.cliCommand.dataset.cmd : ''
-    if (!cmd) return
-    if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(cmd).then(() => {
-        showCliCopiedFeedback()
-      }).catch(() => {
-        fallbackCopy(cmd)
-        showCliCopiedFeedback()
-      })
-    } else {
-      fallbackCopy(cmd)
-      showCliCopiedFeedback()
-    }
-  }
-
-  function showCliCopiedFeedback() {
-    const btn = refs.cliCopy
-    if (!btn) return
-    const orig = btn.textContent
-    btn.textContent = 'COPIED'
-    btn.style.color = '#4ade80'
-    btn.style.borderColor = '#4ade80'
-    setTimeout(() => {
-      btn.textContent = orig
-      btn.style.color = ''
-      btn.style.borderColor = ''
-    }, 1500)
   }
 
   // ─── Handle delete ──────────────────────────────────────────
@@ -2049,7 +1946,7 @@ window.ManageModal = (function() {
       const resp = await fetch(url)
       if (generation !== manageRequestGeneration) return
       if (!resp.ok) {
-        cfg.showToast('FAILED TO LOAD FILE SETTINGS', 'error')
+        cfg.showToast('Failed to load file settings', 'error')
         if (generation !== manageRequestGeneration) return
         closeManageModal()
         return
@@ -2072,7 +1969,7 @@ window.ManageModal = (function() {
     } catch (err) {
       if (generation !== manageRequestGeneration) return
       console.error('[MANAGE MODAL] Error loading file data:', err)
-      cfg.showToast('FAILED TO LOAD FILE SETTINGS', 'error')
+      cfg.showToast('Failed to load file settings', 'error')
       if (generation !== manageRequestGeneration) return
       closeManageModal()
     }
@@ -2090,7 +1987,7 @@ window.ManageModal = (function() {
       const resp = await fetch(`/file/manage-data-by-token/${managementToken}`)
       if (generation !== manageRequestGeneration) return
       if (!resp.ok) {
-        cfg.showToast('FAILED TO LOAD FILE SETTINGS', 'error')
+        cfg.showToast('Failed to load file settings', 'error')
         if (generation !== manageRequestGeneration) return
         closeManageModal()
         return
@@ -2113,7 +2010,7 @@ window.ManageModal = (function() {
     } catch (err) {
       if (generation !== manageRequestGeneration) return
       console.error('[MANAGE MODAL] Error loading file data by token:', err)
-      cfg.showToast('FAILED TO LOAD FILE SETTINGS', 'error')
+      cfg.showToast('Failed to load file settings', 'error')
       if (generation !== manageRequestGeneration) return
       closeManageModal()
     }
@@ -2131,7 +2028,7 @@ window.ManageModal = (function() {
       const resp = await fetch(`/folder/${folderId}/manage-data`)
       if (generation !== manageRequestGeneration) return
       if (!resp.ok) {
-        cfg.showToast('FAILED TO LOAD FOLDER SETTINGS', 'error')
+        cfg.showToast('Failed to load folder settings', 'error')
         if (generation !== manageRequestGeneration) return
         closeManageModal()
         return
@@ -2153,7 +2050,7 @@ window.ManageModal = (function() {
     } catch (err) {
       if (generation !== manageRequestGeneration) return
       console.error('[MANAGE MODAL] Error loading folder data:', err)
-      cfg.showToast('FAILED TO LOAD FOLDER SETTINGS', 'error')
+      cfg.showToast('Failed to load folder settings', 'error')
       if (generation !== manageRequestGeneration) return
       closeManageModal()
     }

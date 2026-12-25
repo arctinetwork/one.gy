@@ -37,7 +37,7 @@
    bottom-right, clear of the arrowheads (top-right and bottom-left). */
 .dk-rail .dk-rail-link .rd-badge, .dk-rail .rd-sync-note{ position:absolute; top:5px; left:calc(50% + 4px); margin:0;
   min-width:16px; height:16px; padding:0 5px; border-radius:999px; font-size:.62rem; font-weight:600; line-height:16px; }
-.dk-rail .rd-sync-note{ background:var(--accent); color:var(--accent-contrast); }
+.dk-rail [data-desktop-sync]:not([data-sync-state="issues"]) .rd-sync-note{ background:var(--accent); color:var(--accent-contrast); }
 .dk-rail .rd-sync-note:empty{ display:none; }
 .dk-rail .rd-sync-dot{ position:absolute; top:24px; left:calc(50% + 5px); width:8px; height:8px; box-shadow:0 0 0 2px var(--pane); }
 .dk-rail .rd-sync-dot:has(~ .rd-sync-note:not([hidden])){ visibility:hidden; }
@@ -57,7 +57,7 @@
 }
 /* Admin banners: with no nav bar to cover, a banner takes the nav's slot, so
    pages move down by its height exactly like under the website's nav. */
-.is-desktop-app :is(.rd-notif, .rd-notif-inner){ height:44px; min-height:44px; max-height:44px; }
+.is-desktop-app .rd-notif-banners{ --nav-h:44px; }
 .is-desktop-app body:has(.rd-notif-banners .rd-notif){ --nav-h:44px; }
 
 /* ---- Sign-in pages: just the card ------------------------------------------- */

@@ -775,14 +775,14 @@
       window.location.href = f.download_url
       return
     }
-    if (typeof OneGyCrypto === 'undefined') { toast('CRYPTO UNAVAILABLE', 'error'); return }
+    if (typeof OneGyCrypto === 'undefined') { toast('Crypto unavailable', 'error'); return }
     prog.open(f.name)
     try {
       prog.set(0, 'Unwrapping key…')
       var key = await fileKeyFor(f)
       if (!key) {
         prog.fail('No key for this file')
-        toast('NO DECRYPTION KEY. THE SHARE LINK MAY BE INCOMPLETE', 'error')
+        toast('No decryption key. The share link may be incomplete', 'error')
         return
       }
       var buf = await xhrArrayBuffer('/f/' + encodeURIComponent(f.id) + '/encrypted', function (pct, l, t) {
@@ -795,7 +795,7 @@
     } catch (e) {
       console.error('[BROWSE] download failed', e)
       prog.fail(e.message || 'Failed')
-      toast('DOWNLOAD FAILED', 'error')
+      toast('Download failed', 'error')
     }
   }
 
@@ -814,14 +814,9 @@
 
   async function copy (text) {
     try {
-      if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(text)
-      else {
-        var ta = document.createElement('textarea')
-        ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0'
-        document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove()
-      }
-      toast('LINK COPIED', 'success')
-    } catch (e) { toast('FAILED TO COPY LINK', 'error') }
+      await window.OneGyRedesign.copyText(text)
+      toast('Link copied', 'success')
+    } catch (e) { toast('Failed to copy link', 'error') }
   }
 
   // ═══ SELECTION ═══════════════════════════════════════════════════════════
@@ -882,29 +877,31 @@
     return out
   }
   var ZIP32_MAX = 0xFFFFFFFF
+  var ZIP_NAME_ERROR = 'File name too long for ZIP: download individually'
   function uniqueZipName (name, used) {
-    var candidate = String(name || 'unnamed')
-    var key = candidate.toLowerCase()
-    if (!used[key]) { used[key] = true; return candidate }
-    var slash = candidate.lastIndexOf('/')
-    var dir = slash >= 0 ? candidate.slice(0, slash + 1) : ''
-    var base = slash >= 0 ? candidate.slice(slash + 1) : candidate
-    var stem, dot, ext
-    if (!base || (base.charAt(0) === '.' && base.indexOf('.', 1) < 0)) {
-      stem = base; dot = ''; ext = ''
-    } else {
-      var d = base.indexOf('.')
-      if (d > 0) { stem = base.slice(0, d); dot = '.'; ext = base.slice(d + 1) }
-      else { stem = base; dot = ''; ext = '' }
+    // Each directory has its own name table. Files are true, directories are
+    // child tables, so reserving a deep path doesn't copy every prefix.
+    var parts = String(name || 'unnamed').split('/')
+    var base = parts.pop()
+    for (var i = 0; i < parts.length; i++) {
+      var segment = parts[i], key = segment.toLowerCase()
+      for (var n = 1; used[key] === true; n++) {
+        parts[i] = segment + (n === 1 ? ' (folder)' : ' (folder ' + n + ')')
+        key = parts[i].toLowerCase()
+      }
+      if (!used[key]) used[key] = Object.create(null)
+      used = used[key]
     }
-    for (var n = 1; n <= 100000; n++) {
-      var next = dir + stem + ' (' + n + ')' + dot + ext
-      key = next.toLowerCase()
-      if (!used[key]) { used[key] = true; return next }
+    var dot = base.indexOf('.')
+    var stem = dot > 0 ? base.slice(0, dot) : base
+    var ext = dot > 0 ? base.slice(dot) : ''
+    var candidate = base
+    for (var count = 1; used[candidate.toLowerCase()]; count++) {
+      candidate = stem + ' (' + count + ')' + ext
     }
-    next = dir + stem + ' (' + Date.now() + ')' + dot + ext
-    used[next.toLowerCase()] = true
-    return next
+    used[candidate.toLowerCase()] = true
+    parts.push(candidate)
+    return parts.join('/')
   }
   async function storeZip (entries) {
     var locals = [], centrals = [], offset = 0
@@ -913,6 +910,7 @@
     if (entries.length > 0xFFFF) throw new Error('TOO MANY FILES FOR ONE ARCHIVE')
     for (var i = 0; i < entries.length; i++) {
       var name = enc.encode(String(entries[i].name || 'file').replace(/\\/g, '/'))
+      if (name.length > 0xFFFF) throw new Error(ZIP_NAME_ERROR)
       var data = entries[i].data instanceof Uint8Array ? entries[i].data : new Uint8Array(entries[i].data)
       if (data.length > ZIP32_MAX || offset > ZIP32_MAX) throw new Error('ARCHIVE TOO LARGE')
       var crc = await crc32(data)
@@ -941,9 +939,12 @@
       ])
     ]), { type: 'application/octet-stream' })
   }
+  function zipSegment (seg) {
+    return String(seg == null ? '' : seg).replace(/[\\/]+/g, '_').replace(/[\x00-\x1f\x7f-\x9f]/g, '').replace(/^[a-z]:/i, '_').replace(/[. ]+$/g, '') || '_'
+  }
   async function resolveZipPath (file, folderNames) {
     var parts = String(file.name == null ? '' : file.name).split('/')
-    var out = []
+    var out = file._zipFolder ? [file._zipFolder] : []
     for (var i = 0; i < parts.length; i++) {
       var seg = parts[i]
       if (i === parts.length - 1) {
@@ -962,8 +963,7 @@
           }
         }
       }
-      seg = String(seg == null ? '' : seg).replace(/[\\/]+/g, '_').replace(/[\x00-\x1f\x7f-\x9f]/g, '').replace(/^[a-z]:/i, '_').replace(/[. ]+$/g, '')
-      out.push(seg || '_')
+      out.push(zipSegment(seg))
     }
     return out.join('/')
   }
@@ -983,11 +983,12 @@
   var ZIP_POOL = 3
   var LIST_POOL = 4
   async function clientZip (files, zipName, ticket, subfolderId, folderNames) {
-    if (!files.length) { toast('NO DOWNLOADABLE FILES', 'error'); return }
+    if (!files.length) { toast('No downloadable files', 'error'); return }
     prog.open(zipName || 'download.zip')
     var entries = []
     var skipped = []
-    var usedNames = {}
+    var usedNames = Object.create(null)
+    var nameTooLong = false
     var zipOffset = 0
     var pending = [], started = 0
     function startNext () {
@@ -1017,6 +1018,11 @@
           continue
         }
         var nameLen = new TextEncoder().encode(String(zipPath).replace(/\\/g, '/')).length
+        if (nameLen > 0xFFFF) {
+          nameTooLong = true
+          skipped.push(zipPath + '  [' + ZIP_NAME_ERROR + ']')
+          continue
+        }
         if (zipOffset + 30 + nameLen + bytes.length > ZIP32_MAX) {
           skipped.push(zipPath + '  [ARCHIVE TOO LARGE: DOWNLOAD INDIVIDUALLY]')
           continue
@@ -1024,17 +1030,19 @@
         zipOffset += 30 + nameLen + bytes.length
         entries.push({ name: zipPath, data: bytes })
       }
+      if (!entries.length) {
+        prog.fail(nameTooLong ? ZIP_NAME_ERROR : 'No files could be decrypted')
+        toast(nameTooLong ? ZIP_NAME_ERROR : 'No decryptable files', 'error')
+        return
+      }
       if (skipped.length) {
         var manifestName = uniqueZipName('_DOWNLOAD_ERRORS.txt', usedNames)
         var manifest = 'THE FOLLOWING FILES COULD NOT BE INCLUDED AND ARE MISSING FROM THIS ARCHIVE:\n\n' + skipped.join('\n') + '\n'
         entries.push({ name: manifestName, data: new TextEncoder().encode(manifest) })
       }
-      if (!entries.length || (skipped.length && entries.length === 1)) {
-        prog.fail('No files could be decrypted'); toast('NO DECRYPTABLE FILES', 'error'); return
-      }
       prog.set(95, 'Building archive…')
       saveBlob(await storeZip(entries), (zipName || 'download') + '.zip')
-      if (skipped.length) toast('ARCHIVE INCOMPLETE: SEE _DOWNLOAD_ERRORS.TXT', 'error')
+      if (skipped.length) toast('Archive incomplete: see ' + manifestName, 'error')
       prog.done()
       // One ticket per enumerated folder, each redeemed for its own folder id.
       var tickets = Array.isArray(ticket) ? ticket : (ticket ? [{ ticket: ticket, subfolderId: subfolderId }] : [])
@@ -1050,7 +1058,7 @@
     } catch (e) {
       console.error('[BROWSE] client zip failed', e)
       prog.fail(e.message || 'Failed')
-      toast('DOWNLOAD FAILED', 'error')
+      toast('Download failed', 'error')
     }
   }
   function postServerZip (fileIds, folderIds) {
@@ -1078,6 +1086,7 @@
       else folderIds.push(parts.slice(1).join(':'))
     })
     var selectedFiles = S.files.filter(function (f) { return fileIds.indexOf(String(f.id)) >= 0 })
+    var folders = S.folders
     var hasE2e = selectedFiles.some(function (f) { return f.is_e2e })
     // Folders are listed LIST_POOL at a time; listings keep selection order.
     var listings = new Array(folderIds.length)
@@ -1103,12 +1112,16 @@
     if (!hasE2e) { postServerZip(fileIds, folderIds); return }
     // The client-side ZIP only contains what was listed: a folder that could not
     // be listed would be missing from an archive reported as complete.
-    if (listFailed) { toast('COULD NOT LIST A SELECTED FOLDER. DOWNLOAD CANCELLED', 'error'); return }
+    if (listFailed) { toast('Could not list a selected folder. Download cancelled', 'error'); return }
     var files = selectedFiles.slice()
     var folderNames = []
     var tickets = []
     listings.forEach(function (ld) {
-      files = files.concat(ld.files || [])
+      // Listings are relative to the selected folder. Its display name has
+      // already been decrypted and must stay a single path component.
+      var folder = byId(folders, ld._folderId)
+      var prefix = zipSegment(folder ? folder.name : ld._folderId)
+      ;(ld.files || []).forEach(function (f) { f._zipFolder = prefix; files.push(f) })
       if (ld.folder_names) folderNames = folderNames.concat(ld.folder_names)
       if (ld.download_ticket) tickets.push({ ticket: ld.download_ticket, subfolderId: ld._folderId })
     })
@@ -1126,7 +1139,7 @@
       }
       await clientZip(files, data.folder_name || 'folder', data.download_ticket, null, data.folder_names || [])
     } catch (e) {
-      toast('DOWNLOAD FAILED', 'error')
+      toast('Download failed', 'error')
     }
   }
 
@@ -1227,7 +1240,7 @@
       paintSearch()
     } catch (e) {
       if (!hasRequestAuthority(epoch)) return
-      toast('SEARCH FAILED', 'error')
+      toast('Search failed', 'error')
     }
   }
   function paintSearch () {
@@ -1247,14 +1260,14 @@
     var rows = folders.map(function (fd) {
       return '<div class="bw-item is-folder folder-row" data-folder-id="' + fd.id + '" data-folder-name="' + esc(fd.name) + '">' +
         '<span class="bw-item-thumb">' + ICO.folder + '</span>' +
-        '<span class="bw-item-name folder-name" title="' + esc(fd.name) + '">' + esc(fd.name) + '</span>' +
+        '<button type="button" class="bw-item-name folder-name" title="' + esc(fd.name) + '">' + esc(fd.name) + '</button>' +
         '<span class="bw-item-meta"></span><span class="bw-item-size"></span>' +
         '<span class="bw-item-date">' + esc(fd.path != null ? fd.path : searchFolderPath(fd)) + '</span>' +
         '<span class="bw-item-actions"></span></div>'
     }).join('') + files.map(function (f) {
       return '<div class="bw-item is-file file-row" data-file-id="' + esc(f.id) + '" data-file-name="' + esc(f.name) + '" data-search-file="' + esc(f.id) + '">' +
         '<span class="bw-item-thumb">' + docIcon(f.name) + '</span>' +
-        '<span class="bw-item-name file-name" title="' + esc(f.name) + '">' + esc(f.name) + '</span>' +
+        '<button type="button" class="bw-item-name file-name" title="' + esc(f.name) + '">' + esc(f.name) + '</button>' +
         '<span class="bw-item-meta">' + (f.is_e2e ? E2E_BADGE : '') + '</span>' +
         '<span class="bw-item-size">' + esc(typeof f.size === 'number' ? fmtBytes(f.size) : (f.size || '')) + '</span>' +
         '<span class="bw-item-date">' + esc(f._dirs ? searchFilePath(f) : (f.folder_path || '')) + '</span>' +

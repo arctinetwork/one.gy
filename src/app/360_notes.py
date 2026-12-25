@@ -230,11 +230,11 @@ def _notes_normalize_system_key(system_key):
 def _notes_is_system_notebook(notebook):
     return bool(notebook and notebook.system_key == NOTES_SHARED_INBOX_KEY)
 
-def _notes_etag(content_version, content_checksum, is_trashed, notebook_id):
+def _notes_etag(content_version, content_checksum, is_trashed, notebook_id, position):
     """Validator for GET /notes/api/notes/<id> (bare tag; sent weak). Every content,
-    title, key, tag, pin or colour change bumps content_version; trash, restore and
-    notebook moves made outside a PUT do not, so they are in it too."""
-    raw = f'{int(content_version or 1)}:{content_checksum or ""}:{1 if is_trashed else 0}:{notebook_id or ""}'
+    title, key, tag, pin or colour change bumps content_version; trash, restore,
+    reorder and notebook moves made outside a PUT do not, so they are in it too."""
+    raw = f'{int(content_version or 1)}:{content_checksum or ""}:{1 if is_trashed else 0}:{notebook_id or ""}:{position or 0}'
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]
 
 def _notes_etag_header(tag):
@@ -261,8 +261,8 @@ def _notes_view_query(user_id):
 
 def _notes_snapshot_version(n, force=False):
     """Add the note's CURRENT content to the session as a NoteVersion (caller
-    commits it with the save that replaces it). Never raises: history must not
-    block a save."""
+    commits it with the save that replaces it). Only a restore requires a
+    successful snapshot; ordinary saves can proceed without history."""
     try:
         old_size = int(n.size or 0)
         if old_size <= 0 or old_size > NOTES_VERSION_MAX_BYTES:
@@ -284,6 +284,7 @@ def _notes_snapshot_version(n, force=False):
             stale = NoteVersion.query.with_entities(NoteVersion.id).filter_by(note_id=note_id).order_by(NoteVersion.id.desc()).offset(NOTES_VERSION_KEEP).all()
             if stale:
                 NoteVersion.query.filter(NoteVersion.id.in_([row[0] for row in stale])).delete(synchronize_session=False)
+        return True
     except Exception as e:
         print(f'[NOTES] Warning: could not snapshot note {n.id} before save: {e}')
 
@@ -388,7 +389,16 @@ def notes_create_notebook():
                 db.session.commit()
                 print(f'[NOTES] User {user_id} restored system notebook {existing.id} ({system_key})')
             return jsonify({'id': existing.id, 'position': existing.position, 'system_key': existing.system_key}), 200
-    max_pos = db.session.query(db.func.max(Notebook.position)).filter_by(user_id=user_id, is_trashed=False).scalar() or 0
+    live = Notebook.query.filter_by(user_id=user_id, is_trashed=False)
+    max_pos = live.with_entities(db.func.max(Notebook.position)).scalar() or 0
+    if max_pos >= _NOTES_DB_INT_MAX:
+        # Compact in list order, under row locks and in the same commit as the append.
+        from sqlalchemy.orm import load_only
+        ordered = live.options(load_only(Notebook.position)).order_by(
+            Notebook.position, Notebook.created_at, Notebook.id).with_for_update().all()
+        for i, existing in enumerate(ordered, 1):
+            existing.position = i
+        max_pos = len(ordered)
     nb = Notebook(
         user_id=user_id,
         encrypted_name=data['encrypted_name'],
@@ -610,7 +620,7 @@ def notes_get_note(note_id):
     # notes.js keeps opened notes in memory and sends the tag back: a copy that is
     # still current costs no lock, no read, no hash and no transfer. Unlocked is
     # fine: a row committed ahead of its payload has a new tag and reads below.
-    tag = _notes_etag(n.content_version, n.content_checksum, n.is_trashed, n.notebook_id)
+    tag = _notes_etag(n.content_version, n.content_checksum, n.is_trashed, n.notebook_id, n.position)
     if request.if_none_match.contains_weak(tag):
         resp = app.response_class(status=304)
         resp.set_etag(tag, weak=True)
@@ -643,7 +653,7 @@ def _notes_get_note_locked(note_id, user_id):
     if n.received_from and not n.is_read:
         n.is_read = True
         db.session.commit()
-    tag = _notes_etag(n.content_version, n.content_checksum, n.is_trashed, n.notebook_id)
+    tag = _notes_etag(n.content_version, n.content_checksum, n.is_trashed, n.notebook_id, n.position)
     resp = jsonify({
         'id': n.id,
         'notebook_id': n.notebook_id,
@@ -778,7 +788,7 @@ def notes_create_note():
             raise
         print(f'[NOTES] User {user_id} created note {n.id} (type={note_type}, size={content_size})')
         return jsonify({'id': n.id, 'note_type': note_type, 'created_at': _utc_aware(n.created_at).isoformat(), 'updated_at': _utc_aware(n.updated_at).isoformat(), 'size': n.size or 0, 'content_version': int(n.content_version or 1),
-                        'etag': _notes_etag_header(_notes_etag(1, content_checksum, False, notebook_id))}), 201
+                        'etag': _notes_etag_header(_notes_etag(1, content_checksum, False, notebook_id, position))}), 201
     except Exception:
         if created_id and not committed:
             try:
@@ -901,9 +911,15 @@ def notes_update_note(note_id):
                 return jsonify({'error': 'STORAGE LIMIT EXCEEDED'}), 413
 
             # The old payload is still on disk here (the staged one replaces it after the commit).
-            # History counts toward quota and is skipped when it would not fit.
-            if not user or storage_used + content_size <= storage_limit:
-                _notes_snapshot_version(n, force=bool(data.get('force_version')))
+            # History counts toward quota. A restore promises to keep the outgoing content.
+            force = bool(data.get('force_version'))
+            fits = not user or storage_used + content_size <= storage_limit
+            saved_version = fits and _notes_snapshot_version(n, force=force)
+            if force and not saved_version:
+                storage.rollback_staged_note(note_id, staging_id=staging_id)
+                if not fits:
+                    return jsonify({'error': 'NOT ENOUGH SPACE TO KEEP THE CURRENT VERSION'}), 413
+                return jsonify({'error': 'COULD NOT KEEP THE CURRENT VERSION. NOTE NOT RESTORED'}), 422
 
             new_version = expected_version + 1
             now = datetime.now(timezone.utc)
@@ -934,8 +950,9 @@ def notes_update_note(note_id):
             update_values[Note.search_text_nonce] = data.get('search_text_nonce') or None
             if parsed_position is not None:
                 update_values[Note.position] = parsed_position
+            position = parsed_position if parsed_position is not None else n.position or 0
             etag = _notes_etag(new_version, content_checksum, False,
-                               notebook_id if 'notebook_id' in data else n.notebook_id)
+                               notebook_id if 'notebook_id' in data else n.notebook_id, position)
 
             # Startup recovery keeps a staged .new only when this .meta matches the
             # committed row; committing without it would lose the edit on a crash.
@@ -1005,7 +1022,7 @@ def notes_update_note(note_id):
             _release_user_quota_lock(quota_lock)
             _release_note_rewrite_lock(note_lock)
         return jsonify({'success': True, 'updated_at': now.isoformat(), 'size': content_size, 'content_version': new_version,
-                        'etag': _notes_etag_header(etag)})
+                        'position': position, 'etag': _notes_etag_header(etag)})
 
     # AUDIT FIX M4: optimistic-concurrency control for metadata-only PUTs.
     # Previously the metadata branch (title/key/notebook/pin/color/tags) did a
@@ -1056,8 +1073,9 @@ def notes_update_note(note_id):
     new_metadata_version = current_version + 1
     metadata_updates[Note.content_version] = new_metadata_version
     # The content is unchanged: the conditional UPDATE below only lands on this version.
+    position = parsed_position if parsed_position is not None else n.position or 0
     etag = _notes_etag(new_metadata_version, n.content_checksum, False,
-                       notebook_id if 'notebook_id' in data else n.notebook_id)
+                       notebook_id if 'notebook_id' in data else n.notebook_id, position)
 
     lifecycle_lock = None
     try:
@@ -1102,7 +1120,7 @@ def notes_update_note(note_id):
     finally:
         _release_lifecycle_lock(lifecycle_lock)
     return jsonify({'success': True, 'updated_at': now_ts.isoformat(), 'size': content_size, 'content_version': new_metadata_version,
-                    'etag': _notes_etag_header(etag)})
+                    'position': position, 'etag': _notes_etag_header(etag)})
 
 _NOTES_REORDER_MAX_ITEMS = 5000
 

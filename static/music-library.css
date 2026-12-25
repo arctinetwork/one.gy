@@ -422,7 +422,9 @@ body:has(.rd-cmenu.is-open, .rd-modal.rd-open) .mu-spot-seg > i{ animation-play-
 /* End-of-list marker: music.js adds the next chunk when it comes near */
 .mu-rest{ grid-column:1 / -1; height:1px; }
 .mu-card:hover{ background:var(--hover); }
+.mu-card-open{ position:absolute; inset:0; z-index:1; border:0; border-radius:inherit; background:none; cursor:pointer; }
 .mu-card:focus-visible{ outline-offset:0; }
+.mu-card-open:focus-visible{ outline-offset:-2px; }
 .mu-card-art{
   position:relative; display:block; aspect-ratio:1; margin-bottom:8px; overflow:hidden; border-radius:6px;
   background:var(--surface); box-shadow:0 10px 26px -12px rgba(0,0,0,.55);
@@ -436,10 +438,12 @@ body:has(.rd-cmenu.is-open, .rd-modal.rd-open) .mu-spot-seg > i{ animation-play-
   border-radius:50%; background:var(--accent); color:var(--accent-contrast); box-shadow:0 8px 18px -4px rgba(0,0,0,.5);
   opacity:0; transform:translateY(8px); transition:opacity .18s, transform .2s cubic-bezier(.2,.8,.2,1);
 }
+button.mu-card-play{ z-index:2; border:0; padding:0; cursor:pointer; }
+.ui-v2 button.mu-card-play:focus-visible{ border-radius:50%; outline-color:var(--text); }
 .mu-card-play svg{ width:18px; height:18px; }
 .mu-card-play .mu-pp-play{ margin-left:2px; }
 /* The playing album keeps its button (showing pause) */
-.mu-card:hover .mu-card-play, .mu-card:focus-visible .mu-card-play, .mu-card-play.is-playing{ opacity:1; transform:none; }
+.mu-card:hover .mu-card-play, .mu-card:focus-within .mu-card-play, .mu-card-play.is-playing{ opacity:1; transform:none; }
 .mu-card .mu-card-play:hover{ transform:scale(1.07); }
 .mu-card-name{ font-size:.9rem; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .mu-card-sub{ font-size:.8rem; color:var(--text-dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-variant-numeric:tabular-nums; }
@@ -709,7 +713,7 @@ body:has(.rd-cmenu.is-open, .rd-modal.rd-open) .mu-spot-seg > i{ animation-play-
   .mu-h2{ font-size:1.2rem; }
   .mu-private{ width:32px; height:32px; margin-right:0; padding:0; justify-content:center; }
   .mu-private span{ display:none; }
-  .mu-card-play{ display:none; }
+  .mu-cat-card{ display:none; }
   .mu-hero{ flex-direction:column; align-items:flex-start; gap:18px; padding:12px 2px 18px; }
   .mu-hero-art{ align-self:center; width:min(58vw,232px); }
   .mu-hero-title, .mu-hero-title.is-long{ font-size:clamp(1.6rem,7vw,2.2rem); letter-spacing:-.03em; }
@@ -734,6 +738,7 @@ body:has(.rd-cmenu.is-open, .rd-modal.rd-open) .mu-spot-seg > i{ animation-play-
   .mu-track:active{ background:var(--hover); }
   .mu-card:hover{ background:none; }
   .mu-card:active{ background:var(--hover); }
+  button.mu-card-play{ opacity:1; transform:none; }
   .mu-quick-play:not(.is-playing){ display:none; }
   .mu-lib-row:not(.is-active):hover{ background:none; }
   .mu-lib-row:active{ background:var(--hover); }

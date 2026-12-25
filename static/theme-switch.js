@@ -34,6 +34,14 @@
   }
 
   apply(get())
+  var chrome = document.querySelector('meta[name="theme-color"]')
+  function syncChrome () {
+    chrome.content = getComputedStyle(document.body).getPropertyValue('--bg').trim()
+  }
+  if (chrome) {
+    syncChrome()
+    new MutationObserver(syncChrome).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+  }
   window.OneGyTheme = { get: get, set: set, list: THEMES }
 
   document.addEventListener('click', function (e) {

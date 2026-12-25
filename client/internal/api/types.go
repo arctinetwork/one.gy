@@ -35,6 +35,9 @@ type Node struct {
 	UploadedAt        string  `json:"uploaded_at"`
 	TrashedByDeviceID *string `json:"trashed_by_device_id"`
 
+	// guest | size | pending | backed_up | failed | unavailable; upload answers only.
+	BackupStatus string `json:"backup_status,omitempty"`
+
 	FolderLinkShareToken *string `json:"folder_link_share_token,omitempty"` // links.go
 	NeedsFolderLinkKey   bool    `json:"needs_folder_link_key,omitempty"`
 
@@ -202,6 +205,11 @@ type Capabilities struct {
 	Versioning           bool   `json:"versioning"`
 	Backups              bool   `json:"backups"`
 	MinClientVersion     string `json:"min_client_version"`
+	// DeferredSHA256: cipher_sha256 may be sent at complete (streamed uploads).
+	DeferredSHA256 bool `json:"deferred_sha256,omitempty"`
+	// RemoteBackupMaxBytes: files with more plaintext bytes stay on the server
+	// without a remote copy (nil = the server does not say).
+	RemoteBackupMaxBytes *int64 `json:"remote_backup_max_bytes,omitempty"`
 }
 
 type Tombstone struct {
@@ -258,12 +266,54 @@ type RenameRequest struct {
 // values are omitted.
 type UploadFields map[string]string
 
-// Session is an upload session (create or status).
+// Session is an upload session (create, status or complete). Servers before
+// asynchronous completion send no State.
 type Session struct {
-	SessionID     string `json:"session_id"`
-	FileID        string `json:"file_id"`
-	PartsReceived []int  `json:"parts_received"`
-	ExpiresAt     string `json:"expires_at"`
+	SessionID     string        `json:"session_id"`
+	FileID        string        `json:"file_id"`
+	PartsReceived []int         `json:"parts_received"`
+	ExpiresAt     string        `json:"expires_at"`
+	State         string        `json:"state"`  // SessionOpen, ...
+	Error         *SessionError `json:"error"`  // why the last complete failed
+	Node          *Node         `json:"node"`   // committed device upload
+	Result        *GuestResult  `json:"result"` // committed guest upload
+}
+
+const (
+	SessionOpen       = "open"
+	SessionFinalizing = "finalizing"
+	SessionCommitted  = "committed"
+	SessionFailed     = "failed"
+)
+
+type SessionError struct {
+	Code    string `json:"code"`
+	Message string `json:"error"`
+	Missing []int  `json:"missing"`
+}
+
+// GuestResult is the file a guest upload created.
+type GuestResult struct {
+	FileID          string `json:"file_id"`
+	DownloadURL     string `json:"download_url"`
+	ManagementToken string `json:"management_token"`
+	ExpiresAt       string `json:"expires_at"`
+	BackupStatus    string `json:"backup_status"`
+}
+
+// UploadLimits is GET /upload/limits.
+type UploadLimits struct {
+	ChunkSize       int64 `json:"chunk_size"`
+	OneshotMaxBytes int64 `json:"oneshot_max_bytes"`
+	Guest           struct {
+		Enabled  bool  `json:"enabled"`
+		MaxBytes int64 `json:"max_bytes"`
+	} `json:"guest"`
+	Preflight *struct {
+		OK      bool   `json:"ok"`
+		Code    string `json:"code"`
+		Message string `json:"error"`
+	} `json:"preflight"`
 }
 
 // Versions is GET /apiv1/sync/files/<id>/versions.

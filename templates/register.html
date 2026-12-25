@@ -82,9 +82,9 @@ async function safeParseJSON(response) {
   }
   const text = await response.text()
   if (text.includes('CSRF')) {
-    throw new Error('SESSION EXPIRED. PLEASE REFRESH THE PAGE AND TRY AGAIN')
+    throw new Error('Session expired. Please refresh the page and try again')
   }
-  throw new Error(response.status === 429 ? 'TOO MANY ATTEMPTS. PLEASE WAIT' : 'REQUEST FAILED. PLEASE REFRESH THE PAGE')
+  throw new Error(response.status === 429 ? 'Too many attempts. Please wait' : 'Request failed. Please refresh the page')
 }
 
 document.getElementById('registerForm').addEventListener('submit', async function(e) {
@@ -103,12 +103,12 @@ document.getElementById('registerForm').addEventListener('submit', async functio
   if (email && document.getElementById('email').validity.typeMismatch) { setFieldError('email', 'Enter a valid email address'); return }
   if (password.length < 6) {
     setFieldError('password', 'Use at least 6 characters')
-    showFlash('PASSWORD MUST BE AT LEAST 6 CHARACTERS', 'error')
+    showFlash('Password must be at least 6 characters', 'error')
     return
   }
   if (password !== confirmPassword) {
     setFieldError('confirm_password', 'Passwords do not match')
-    showFlash('PASSWORDS DO NOT MATCH', 'error')
+    showFlash('Passwords do not match', 'error')
     return
   }
   
@@ -116,7 +116,7 @@ document.getElementById('registerForm').addEventListener('submit', async functio
   // The server-validated captcha below remains the hard gate.
   const signals = detectAutomation()
   if (signals.blocked) {
-    showFlash('AUTOMATED CLIENTS CANNOT REGISTER. PLEASE USE A STANDARD BROWSER', 'error')
+    showFlash('Automated clients cannot register. Please use a standard browser', 'error')
     return
   }
 
@@ -146,7 +146,7 @@ document.getElementById('registerForm').addEventListener('submit', async functio
       keys = await OneGyCrypto.setupUserKeys(password)
     } catch (cryptoErr) {
       console.warn('[REGISTER] E2EE key setup failed:', cryptoErr)
-      throw new Error('SECURE REGISTRATION REQUIRES A MODERN HTTPS BROWSER WITH WEBCRYPTO ENABLED')
+      throw new Error('Secure registration requires a modern HTTPS browser with Web Crypto enabled')
     }
     showStage('Creating account…')
 
@@ -187,13 +187,13 @@ document.getElementById('registerForm').addEventListener('submit', async functio
     const result = await safeParseJSON(response)
     
     if (!response.ok) {
-      throw new Error(result.error || 'REGISTRATION FAILED')
+      throw new Error(result.error || 'Registration failed')
     }
     accountCreated = true
     redirectUrl = typeof result.redirect === 'string' && result.redirect ? result.redirect : '{{ url_for("login") }}'
     
     {% if captcha_enabled %}closeCaptchaModal(){% endif %}
-    showFlash('ACCOUNT CREATED', 'success')
+    showFlash('Account created', 'success')
     
       await completeRegistrationRecovery(keys, redirectUrl)
 
@@ -204,7 +204,7 @@ document.getElementById('registerForm').addEventListener('submit', async functio
       showRegistrationRecoveryRetry(keys, redirectUrl)
       return
     }
-    showFlash(err.message || 'REGISTRATION FAILED', 'error')
+    showFlash(err.message || 'Registration failed', 'error')
     btn.disabled = false
     btn.textContent = 'Create account'
     const vbtn2 = document.getElementById('captchaVerifyBtn')
@@ -291,7 +291,7 @@ function _cancelCaptcha() {
 }
 document.getElementById('captchaVerifyBtn').addEventListener('click', function() {
   var v = (document.getElementById('captcha').value || '').trim()
-  if (!v) { showFlash('PLEASE SOLVE THE CAPTCHA', 'error'); return }
+  if (!v) { showFlash('Please solve the captcha', 'error'); return }
   if (_captchaResolve) { var r = _captchaResolve; _captchaResolve = _captchaReject = null; r(v) }
 })
 document.getElementById('captcha').addEventListener('keydown', function(e) {

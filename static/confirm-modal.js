@@ -83,18 +83,19 @@
     var div = document.createElement('div')
     div.innerHTML =
       '<div class="ucm-overlay" id="ucmOverlay">' +
-        '<div class="ucm-dialog" id="ucmDialog">' +
+        '<div class="ucm-dialog" id="ucmDialog" role="alertdialog" aria-modal="true" aria-labelledby="ucmTitle" aria-describedby="ucmMessage">' +
           '<div class="ucm-icon-wrap" id="ucmIconWrap"></div>' +
           '<h3 class="ucm-title" id="ucmTitle"></h3>' +
           '<p class="ucm-message" id="ucmMessage"></p>' +
           '<div class="ucm-actions">' +
             '<button class="ucm-btn ucm-btn-cancel" id="ucmCancelBtn">Cancel</button>' +
-            '<button class="ucm-btn ucm-btn-confirm" id="ucmConfirmBtn">DELETE</button>' +
+            '<button class="ucm-btn ucm-btn-confirm" id="ucmConfirmBtn">Delete</button>' +
           '</div>' +
         '</div>' +
       '</div>'
     _modal = div.firstChild
     document.body.appendChild(_modal)
+    window.OneGyRedesign.watchModal(_modal)
 
     // Event listeners
     document.getElementById('ucmCancelBtn').addEventListener('click', function() { _close(false) })
@@ -102,14 +103,7 @@
     _modal.addEventListener('click', function(e) {
       if (e.target === _modal) _close(false)
     })
-    // Window capture phase: runs before every document-level Escape handler, so
-    // stopPropagation keeps the dialog underneath (e.g. the manage modal) open.
-    window.addEventListener('keydown', function(e) {
-      if (e.key === 'Escape' && _modal && _modal.classList.contains('ucm-visible')) {
-        e.stopPropagation()
-        _close(false)
-      }
-    }, true)
+
   }
 
   // Pending close of the singleton modal, so a confirm opened during the 180ms
@@ -134,7 +128,7 @@
   }
 
   window.showConfirm = function(title, message, confirmText, icon, variant) {
-    confirmText = confirmText || 'DELETE'
+    confirmText = confirmText || 'Delete'
     icon = icon || '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
     variant = variant || null
 

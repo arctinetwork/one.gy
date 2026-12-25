@@ -1211,7 +1211,7 @@
 
   function _syncTransferFailed(err) {
     console.warn('[MUSIC PLAYER] Playback transfer failed:', err)
-    if (typeof showToast === 'function') showToast((err && err.message) || 'PLAYBACK TRANSFER FAILED', 'error')
+    if (typeof showToast === 'function') showToast((err && err.message) || 'Playback transfer failed', 'error')
   }
 
   // Hook into the audio play event to mark this device as active

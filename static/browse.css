@@ -153,6 +153,7 @@
 /* Text previews are rendered dark at upload; flip them on the light theme */
 :root:not([data-theme="frost-dark"]) .ui-v2 .bw-item-thumb[data-text] img{ filter:invert(1) hue-rotate(180deg) brightness(1.04); }
 .bw-item-name{ min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.84rem; font-weight:500; color:var(--text); }
+button.bw-item-name{ text-align:start; padding:0; }
 .bw-item-size, .bw-item-date{ min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.76rem; color:var(--text-dim); font-variant-numeric:tabular-nums; }
 .bw-item-meta{ display:flex; align-items:center; gap:4px; min-width:0; }
 .bw-item-actions{ display:flex; align-items:center; gap:1px; justify-self:end; }
@@ -192,18 +193,18 @@
 .bw-check:checked::after{ opacity:1; }
 .bw-check:focus-visible{ outline-offset:1px; border-radius:50%; }
 .bw-check:checked, .bw-item:has(:focus-visible) .bw-check, .bw-view.has-sel .bw-check{ opacity:1; pointer-events:auto; }
-.bw-view[data-view="list"] .bw-item:has(:focus-visible) .bw-item-thumb, .bw-item.is-folder:has(:focus-visible) .bw-item-thumb{ opacity:0; }
+.bw-view[data-view="list"] .bw-item:has(> .bw-check):has(:focus-visible) .bw-item-thumb, .bw-item.is-folder:has(> .bw-check):has(:focus-visible) .bw-item-thumb{ opacity:0; }
 /* Rows and folder tiles: the tick takes the icon's place */
 .bw-view[data-view="list"] .bw-check, .bw-item.is-folder .bw-check{ top:50%; margin-top:-9px; border-color:var(--text-faint); background:var(--bg); box-shadow:none; }
 .bw-item.is-folder .bw-check:checked, .bw-view[data-view="list"] .bw-check:checked{ background:var(--accent); border-color:var(--accent); }
-.bw-view.has-sel :is(.bw-item.is-folder, [data-view="list"] .bw-item) .bw-item-thumb,
-.bw-view[data-view="list"].has-sel .bw-item .bw-item-thumb{ opacity:0; }
+.bw-view.has-sel .bw-item.is-folder:has(> .bw-check) .bw-item-thumb,
+.bw-view[data-view="list"].has-sel .bw-item:has(> .bw-check) .bw-item-thumb{ opacity:0; }
 
 @media (hover:hover){
   .bw-item:hover .bw-act{ opacity:1; }
   .bw-item:hover .bw-check{ opacity:1; pointer-events:auto; }
   .bw-check:hover{ transform:scale(1.08); }
-  .bw-view[data-view="list"] .bw-item:hover .bw-item-thumb, .bw-item.is-folder:hover .bw-item-thumb{ opacity:0; }
+  .bw-view[data-view="list"] .bw-item:hover:has(> .bw-check) .bw-item-thumb, .bw-item.is-folder:hover:has(> .bw-check) .bw-item-thumb{ opacity:0; }
 }
 
 /* ---- GRID -------------------------------------------------------------------- */

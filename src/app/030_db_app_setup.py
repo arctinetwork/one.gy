@@ -635,7 +635,7 @@ def _assign_csp_nonce():
 # Endpoints that legitimately take large bodies and bound them themselves
 # (_set_request_upload_cap, or the notes JSON limits in _load_notes_json_request).
 _LARGE_BODY_ENDPOINTS = frozenset({
-    'upload', 'apiv1_upload',
+    'upload', 'apiv1_upload', 'upload_session_part',
     'apiv1_sync_upload_file', 'apiv1_sync_upload_part',
     'make_file_public', 'make_file_private',
     'file_create_blank', 'file_save_content',

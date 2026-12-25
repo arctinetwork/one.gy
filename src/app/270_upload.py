@@ -241,9 +241,13 @@ def upload():
         print(f'[UPLOAD] Files saved to disk in {save_elapsed:.1f}s')
         set_upload_progress(progress_id, 'saving', 100)
         
+        account_limit = _account_oneshot_max_bytes(is_e2e)
+        if registered_user and total_size > account_limit:
+            clear_upload_progress(progress_id)
+            return jsonify({'error': f'File too large. The limit is {account_limit / 1024 ** 3:.1f} GB.'}), 413
         # Check temp upload size limit for guest/temp uploads (configurable via admin)
         if not registered_user:
-            temp_limit_gb = get_float_setting('temp_max_gb')
+            temp_limit_gb = _guest_oneshot_max_gb()
             temp_limit_bytes = int(temp_limit_gb * 1024 * 1024 * 1024)
             if total_size > temp_limit_bytes:
                 clear_upload_progress(progress_id)
@@ -465,7 +469,7 @@ def upload():
             return jsonify({
                 'error': f'Storage limit exceeded. You have {registered_user.get_storage_remaining_gb():.2f}GB remaining.'
             }), 413
-        _temp_limit_gb = get_float_setting('temp_max_gb')
+        _temp_limit_gb = _guest_oneshot_max_gb()
         return jsonify({
             'error': f'File too large. Maximum temp upload size is {_temp_limit_gb:.1f}GB.'
         }), 413
@@ -583,11 +587,14 @@ def _upload_admit_before_body():
         if _existing_upload:
             print(f'[UPLOAD] Admitting retry of committed upload for idempotency key: {_header_upload_id}')
             remaining_bytes += max(_existing_upload.size or 0, _existing_upload.disk_size or 0)
+        account_limit = _account_oneshot_max_bytes(True)
+        if _multipart_body_exceeds(account_limit):
+            return (jsonify({'error': f'File too large. The limit is {account_limit / 1024 ** 3:.1f} GB.'}), 413), registered_user, guest_temp_reserved, None
         if _multipart_body_exceeds(remaining_bytes):
             return (jsonify({'error': f'Storage limit exceeded. You have {registered_user.get_storage_remaining_gb():.2f}GB remaining.'}), 413), registered_user, guest_temp_reserved, None
         upload_cap_bytes = remaining_bytes
     else:
-        temp_limit_gb = get_float_setting('temp_max_gb')
+        temp_limit_gb = _guest_oneshot_max_gb()
         temp_limit_bytes = int(temp_limit_gb * 1024 * 1024 * 1024)
         if _multipart_body_exceeds(temp_limit_bytes):
             return (jsonify({'error': f'File too large. Maximum temp upload size is {temp_limit_gb:.1f}GB.'}), 413), registered_user, guest_temp_reserved, None
@@ -607,27 +614,32 @@ def _upload_admit_before_body():
         # and then all stream full bodies to disk (a transient K x temp_max_gb
         # spike). The reservation lock is held only for an O(1) counter
         # update — the slow body read runs WITHOUT it, preserving the C1 fix.
-        # NOTE: temp_total_max_gb defaults to 0 (disabled) = no aggregate guest
-        # cap; operators handling untrusted anonymous uploads should set it.
+        # Open guest upload sessions count in the same budget.
         _stream_cap_bytes = temp_limit_bytes
         try:
-            _temp_total_gb = get_float_setting('temp_total_max_gb')
-            if _temp_total_gb > 0:
-                _temp_total_bytes = int(_temp_total_gb * 1024 * 1024 * 1024)
-                # Reserve the client-declared size, or the per-file cap when no
-                # Content-Length is provided (e.g. chunked bodies).
-                _reserve = int(request.content_length or temp_limit_bytes)
-                # AUDIT FIX (upload/download integrity): the reservation is
-                # now a cross-process ledger entry identified by a token, so
-                # extra Gunicorn workers share one budget.
-                guest_temp_reserved = _reserve_guest_temp_inflight(_reserve, _temp_total_bytes)
-                if not guest_temp_reserved:
-                    return (jsonify({'error': 'Temp upload storage is full. Please try again later.'}), 507), registered_user, guest_temp_reserved, None
+            _temp_total_bytes = int(get_float_setting('temp_total_max_gb') * 1024 * 1024 * 1024)
+            # Reserve the client-declared size, or the per-file cap when no
+            # Content-Length is provided (e.g. chunked bodies).
+            _reserve = int(request.content_length or temp_limit_bytes)
+            # AUDIT FIX (upload/download integrity): the reservation is
+            # now a cross-process ledger entry identified by a token, so
+            # extra Gunicorn workers share one budget.
+            guest_temp_reserved = _reserve_guest_temp_inflight(
+                _reserve, max(_temp_total_bytes, 0), ip_hash=_upload_ip_hash())
+            if not guest_temp_reserved:
+                return (jsonify({'error': 'Temp upload storage is full. Please try again later.'}), 507), registered_user, guest_temp_reserved, None
+            # Spooled body, its saved copy and the at-rest payload can coexist.
+            _disk_error = _upload_disk_error(3 * _reserve, guest=True)
+            if _disk_error is not None:
+                return _disk_error, registered_user, guest_temp_reserved, None
+            if _temp_total_bytes > 0:
                 # Bound this request's actual on-disk write to whatever budget
                 # is left, so even a client that ignores its own Content-Length
                 # can't push committed+in-flight past the cap.
                 _remaining = _guest_temp_remaining_bytes(_temp_total_bytes) + _reserve
                 _stream_cap_bytes = max(min(temp_limit_bytes, _remaining), 0)
+        except _TooManyGuestUploads:
+            return _guest_uploads_error(), registered_user, guest_temp_reserved, None
         except Exception as _guest_err:
             print(f'[ERROR] [UPLOAD] Guest storage cap check failed; refusing the upload with 503: {_guest_err}')
             _resp = jsonify({'error': 'UPLOAD BUSY. PLEASE RETRY SHORTLY.'})
@@ -811,20 +823,7 @@ def _upload_zip_and_encrypt(saved_file_paths, total_files, temp_dir, temp_encryp
             for idx, (file_path, safe_name, orig_filename) in enumerate(saved_file_paths):
                 if safe_name:
                     base_arcname = safe_zip_entry_name(sanitize_plaintext_name(orig_filename) or safe_name)
-                    arcname = base_arcname
-                    if arcname in used_arcnames:
-                        head, slash, basename = base_arcname.rpartition('/')
-                        stem, dot, ext = basename.rpartition('.')
-                        suffix = 1
-                        while arcname in used_arcnames:
-                            if dot:
-                                arcname = f'{head}{slash}{stem}_{suffix}.{ext}'
-                            else:
-                                arcname = f'{base_arcname}_{suffix}'
-                            suffix += 1
-                        print(f'[UPLOAD] Duplicate ZIP entry name {_log_safe(base_arcname)!r}; storing it as {_log_safe(arcname)!r}')
-                    used_arcnames.add(arcname)
-                    zipf.write(file_path, arcname)
+                    zipf.write(file_path, _unique_zip_entry_name(base_arcname, used_arcnames))
                     set_upload_progress(progress_id, 'zipping', (idx + 1) * 100 // total_files)
 
     total_zip_size = os.path.getsize(temp_zip_path)
@@ -867,7 +866,7 @@ def _upload_guest_cap_finalize(upload_disk_size, progress_id):
             # this request's REPEATABLE READ snapshot predates a concurrent
             # upload's commit unless it is refreshed after acquiring it.
             _refresh_quota_snapshot()
-            _guest_used = _guest_temp_storage_used_bytes()
+            _guest_used = _guest_temp_storage_used_bytes() + _guest_upload_session_reserved_bytes()
             if int(_guest_used) + int(upload_disk_size) > _temp_total_bytes:
                 clear_upload_progress(progress_id)
                 print(f'[UPLOAD] Guest temp cap rejected finalized upload: used={_guest_used} new={upload_disk_size} cap={_temp_total_bytes}')

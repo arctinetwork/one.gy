@@ -95,6 +95,10 @@ def _compute_public_landing_stats():
             db.or_(File.expires_at.is_(None), File.expires_at >= now_utc)
         ]
 
+        # Mirroring is measured over the files that get remote copies at all;
+        # guest uploads and files above the size limit stay on local disk.
+        mirrored_file_filters = [*active_file_filters, _remote_backup_clause() == 1]
+
         display_node_ids = []
         total_display_file_bytes = 0
         for node in StorageNode.query.filter(
@@ -115,7 +119,7 @@ def _compute_public_landing_stats():
             display_node_ids.append(node.id)
 
         display_node_count = len(display_node_ids)
-        total_active_files = File.query.filter(*active_file_filters).count()
+        total_active_files = File.query.filter(*mirrored_file_filters).count()
 
         files_fully_synced = 0
         if display_node_count > 0:
@@ -127,7 +131,7 @@ def _compute_public_landing_stats():
                         FileReplica.status == 'synced',
                         FileReplica.node_id.in_(display_node_ids)
                     )
-                ).filter(*active_file_filters).group_by(File.id).having(
+                ).filter(*mirrored_file_filters).group_by(File.id).having(
                     db.func.count(db.distinct(FileReplica.node_id)) == display_node_count
                 ).subquery()
             ).scalar() or 0
@@ -192,10 +196,8 @@ def _round_datetime_floor(dt, bucket_delta):
     return datetime.fromtimestamp(rounded, tz=timezone.utc)
 
 def _format_admin_bucket_label(dt, window_key):
-    if window_key in ('30m', '6h'):
+    if window_key in ('30m', '6h', '1d'):
         return dt.strftime('%H:%M')
-    if window_key == '1d':
-        return dt.strftime('%H:00')
     if window_key == '7d':
         return dt.strftime('%d %b %H:%M').upper()
     return dt.strftime('%d %b').upper()
@@ -344,7 +346,7 @@ def _build_admin_live_stats(use_cache=True):
     e2e_file_count = File.query.filter_by(is_e2e_encrypted=True).count()
     total_folders = Folder.query.filter_by(is_trashed=False).count()
 
-    total_downloads = int(db.session.query(db.func.coalesce(db.func.sum(File.download_count), 0)).scalar() or 0)
+    total_downloads = db.session.query(DownloadTotal.completed).filter_by(id=1).scalar() or 0
     total_file_size = int(db.session.query(db.func.coalesce(db.func.sum(File.size), 0)).scalar() or 0)
     registered_file_payload_bytes = int((db.session.query(db.func.coalesce(db.func.sum(File.size), 0)).filter(
         File.is_temp_upload == False
@@ -541,13 +543,14 @@ def latest_system_metrics_snapshot_at():
 
 def build_admin_stats_history(window_key):
     cfg = ADMIN_STATS_WINDOWS.get(window_key) or ADMIN_STATS_WINDOWS['1d']
-    now = datetime.now(timezone.utc)
     latest_system_metrics_snapshot_at()
+    now = datetime.now(timezone.utc)
     start = now - cfg['delta']
     aligned_start = _round_datetime_floor(start, cfg['bucket'])
     query_start = aligned_start - cfg['bucket']
     snapshots = SystemMetricSnapshot.query.filter(
-        SystemMetricSnapshot.captured_at >= query_start
+        SystemMetricSnapshot.captured_at >= query_start,
+        SystemMetricSnapshot.captured_at <= now,
     ).order_by(SystemMetricSnapshot.captured_at.asc()).all()
 
     series = []
@@ -587,7 +590,7 @@ def build_admin_stats_history(window_key):
 
         series.append({
             'ts': point_ts.isoformat(),
-            'label': _format_admin_bucket_label(point_time, window_key),
+            'label': _format_admin_bucket_label(point_ts, window_key),
             'files': files_value,
             'bytes': bytes_value,
             'downloads': downloads_value,

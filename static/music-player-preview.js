@@ -20,7 +20,7 @@
     ;[mp.playBtn, mp.miniPlayBtn].forEach(function(b) {
       if (!b) return
       b.innerHTML = playing ? PAUSE : PLAY
-      b.title = playing ? 'PAUSE' : 'PLAY'
+      b.title = playing ? 'Pause' : 'Play'
     })
   }
 

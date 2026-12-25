@@ -10,6 +10,8 @@
 # idempotency key (File.upload_idempotency_key, unique per user) and every write
 # for one key runs under the upload-key locks. Lock order: upload key -> file
 # rewrite -> quota -> lifecycle -> user row -> file row. E2EE names are never logged.
+# Part storage, disk admission and the off-request finalizer are shared with the
+# website/guest sessions: 275_upload_sessions.py.
 
 _SYNC_SESSIONS_DIRNAME = '.sync-sessions'
 _SYNC_UPLOAD_ID_RE = re.compile(r'[\x21-\x7e]{1,64}')
@@ -56,8 +58,13 @@ def _sync_busy(message='Server busy, try again later'):
     return resp
 
 
+def _sync_uploaded_node(file):
+    """The node an upload answers with: plus where its remote copy stands."""
+    return {**_sync_file_node(file), 'backup_status': _file_backup_status(file)}
+
+
 def _sync_existing_response(file):
-    return jsonify({'existing': True, 'node': _sync_file_node(file)})
+    return jsonify({'existing': True, 'node': _sync_uploaded_node(file)})
 
 
 def _sync_is_uuid4(value):
@@ -178,7 +185,7 @@ def _sync_check_target(spec):
         return _sync_error(status, 'not_found' if status == 404 else 'bad_request', resp.get_json()['error'])
     if _backup_read_only(folder_id):
         return _backup_read_only_error()
-    if spec['file_id'] and _sync_file_id_ever_used(spec['file_id']):
+    if spec['file_id'] and _sync_file_id_taken(spec['file_id'], spec.get('session_id'), spec.get('disk_size')):
         return _sync_error(409, 'conflict', 'file_id is already taken', field='file_id')
     return None
 
@@ -197,6 +204,72 @@ def _sync_file_id_ever_used(file_id):
         or db.session.query(ThumbnailReplica.id).filter(ThumbnailReplica.file_id == file_id).first()
         or db.session.query(PendingRemoteDelete.id).filter(PendingRemoteDelete.file_id.in_(storage_keys)).first()
         or os.path.lexists(_local_payload_path(f'{file_id}.enc')))
+
+
+def _sync_file_id_taken(file_id, session_id=None, disk_size=None):
+    """_sync_file_id_ever_used(), except for what a crashed or failed publish of this
+    very session left under the id it had claimed. The claim (file_id_claimed_at) was
+    committed under the file's rewrite lock when nothing had used the id, and keeps
+    every other upload off it, so a payload of the right size, or a tombstone newer
+    than the claim and queued with no live row, can only be its own. Rows, retired
+    ids, replicas and anything older stay proof of another file."""
+    import stat as stat_mod
+    claims = SyncUploadSession.query.filter(
+        SyncUploadSession.file_id == file_id, SyncUploadSession.state == 'open',
+        SyncUploadSession.file_id_claimed_at.isnot(None)).all()
+    if any(claim.id != session_id for claim in claims):
+        return True
+    if not claims:
+        return _sync_file_id_ever_used(file_id)
+    if (db.session.query(File.id).filter(File.id == file_id).first()
+            or db.session.query(RetiredFileId.id).filter(RetiredFileId.id == file_id).first()
+            or db.session.query(FileReplica.id).filter(FileReplica.file_id == file_id).first()
+            or db.session.query(ThumbnailReplica.id).filter(ThumbnailReplica.file_id == file_id).first()):
+        return True
+    claimed_at = _sync_aware(claims[0].file_id_claimed_at)
+    for tombstone in PendingRemoteDelete.query.filter(PendingRemoteDelete.file_id.in_(
+            (file_id, f'{file_id}.enc', f'{file_id}.jpg', f'{file_id}.e2e'))):
+        if tombstone.generation or not tombstone.created_at or _sync_aware(tombstone.created_at) < claimed_at:
+            return True
+    try:
+        payload = os.lstat(_local_payload_path(f'{file_id}.enc'))
+    except FileNotFoundError:
+        return False
+    return not stat_mod.S_ISREG(payload.st_mode) or payload.st_size != disk_size
+
+
+def _sync_upload_key_file(upload_id):
+    """The user's File holding this upload key in any state (trashed and website temp
+    files too): the unique index covers them all."""
+    return File.query.filter_by(registered_user_id=g.api_user.id, upload_idempotency_key=upload_id).options(
+        db.defer(File.thumbnail_data), db.defer(File.encrypted_thumbnail_data)).populate_existing().first()
+
+
+def _sync_made_file(session, file):
+    """A client can propose the same file_id twice. Only the claim recorded
+    under the rewrite lock before publishing ties the id to this session."""
+    return not file.is_temp_upload and session.file_id_claimed_at is not None and file.id == session.file_id
+
+
+def _sync_settle_by_key(session):
+    """A File already holds a create session's upload key: answer with it when the
+    session made it (live or trashed), else give the session up, since its file could
+    never be committed. None when the key is free. Replaces never take the key."""
+    file = _sync_upload_key_file(session.upload_id) if not session.replace_file_id else None
+    if file is None:
+        return None
+    if session.state == 'aborted':
+        return _sync_upload_key_taken()  # abort released any file_id claim
+    if _sync_made_file(session, file):
+        # Committed before the session row was updated (crash, lost response).
+        _sync_mark_session(session, 'committed', file.id)
+        return _sync_committed_session_response(session)
+    _sync_mark_session(session, 'aborted')
+    return _sync_upload_key_taken()
+
+
+def _sync_upload_key_taken():
+    return _sync_error(409, 'conflict', 'upload_id was already used by another upload', field='upload_id')
 
 
 def _sync_find_existing(upload_id):
@@ -229,32 +302,30 @@ def _sync_record_oneshot_replace(spec, file):
 # ─── Commit (create or replace) ──────────────────────────────────────────────
 
 def _sync_commit_upload(spec, staged_path, work_dir, thumbnail_part=None, thumbnail_nonce=None,
-                        payload_sha256=None, record_replace=None, plain_sums=None):
-    """Validate and commit a staged upload. staged_path is the container (E2EE)
-    or the plaintext (standard) and is consumed. A standard upload the caller
-    already encrypted into work_dir/payload.enc passes plain_sums=(size,
-    plaintext sha256, payload checksum) instead. The caller holds the upload-key
-    locks and found no existing upload for spec['upload_id']. record_replace(file)
-    records a replace inside its commit (see _sync_replace_file).
-    Returns (response, committed file id or None)."""
-    is_e2e = spec['mode'] == 'e2ee'
-    if is_e2e:
+                        record_replace=None):
+    """Validate and commit a one-shot upload. staged_path is the container (E2EE) or
+    the plaintext (standard) and is consumed. See _sync_commit_payload."""
+    if spec['mode'] == 'e2ee':
         ok, reason = validate_e2ee_container(staged_path)
         if not ok:
             print(f'[SYNC-UPLOAD] Rejected container for upload {spec["upload_id"]}: {reason}')
             return _sync_error(400, 'bad_request', f'Not a valid encrypted container: {reason}', field='file'), None
         payload_path = staged_path
-        size = disk_size = os.path.getsize(staged_path)
-        content_hash = payload_checksum = payload_sha256 or _sha256_file(staged_path)
+        size = os.path.getsize(staged_path)
+        content_hash = payload_checksum = _sha256_file(staged_path)
     else:
         payload_path = os.path.join(work_dir, 'payload.enc')
-        if plain_sums:
-            size, content_hash, payload_checksum = plain_sums
-        else:
-            size = os.path.getsize(staged_path)
-            content_hash, payload_checksum = encrypt_file_chunked(staged_path, payload_path)
-        disk_size = os.path.getsize(payload_path)
-    sums = (size, disk_size, content_hash, payload_checksum)
+        size = os.path.getsize(staged_path)
+        content_hash, payload_checksum = encrypt_file_chunked(staged_path, payload_path)
+    sums = (size, os.path.getsize(payload_path), content_hash, payload_checksum)
+    return _sync_commit_payload(spec, payload_path, sums, thumbnail_part, thumbnail_nonce, record_replace)
+
+
+def _sync_commit_payload(spec, payload_path, sums, thumbnail_part=None, thumbnail_nonce=None, record_replace=None):
+    """Commit a payload ready to store; sums is (size, disk size, content hash,
+    payload checksum). The caller holds the upload-key locks and found no existing
+    upload for spec['upload_id']. record_replace(file) records a replace inside its
+    commit (see _sync_replace_file). Returns (response, committed file id or None)."""
     if spec['replace_file_id']:
         return _sync_replace_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce, record_replace)
     return _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
@@ -265,6 +336,7 @@ def _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
     uid = g.api_user.id
     is_e2e = spec['mode'] == 'e2ee'
     file_id = spec['file_id'] or str(uuid.uuid4())
+    session_id = spec.get('session_id')
     # The payload is published as <file_id>.enc before the INSERT commits, so two
     # uploads proposing one file_id must never overlap: the loser would overwrite
     # and then clean up the winner's payload. The rewrite lock serializes them and
@@ -273,7 +345,7 @@ def _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
     quota_lock = None
     try:
         db.session.rollback()
-        error = _sync_check_target(spec)
+        error = _sync_check_target({**spec, 'disk_size': disk_size})
         if error:
             return error, None
         quota_lock = _acquire_finalize_quota_lock(uid)
@@ -281,6 +353,11 @@ def _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
             return _sync_busy(), None
         if not db.session.get(User, uid).has_storage_available(disk_size):
             return _sync_error(413, 'quota_exceeded', 'Storage limit exceeded'), None
+        if session_id:
+            # From here a crash can leave traces under file_id; see _sync_file_id_taken().
+            SyncUploadSession.query.filter_by(id=session_id, state='open', file_id_claimed_at=None).update(
+                {'file_id_claimed_at': datetime.now(timezone.utc)}, synchronize_session=False)
+            db.session.commit()
         file_record = File(
             id=file_id,
             orig_name=f'encrypted_{file_id[:8]}{spec["stored_extension"] or ""}' if is_e2e else spec['name'],
@@ -326,13 +403,15 @@ def _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
     if outcome in ('db_error', 'lock_lost'):
         return _sync_busy(), None
     if outcome == 'reused':
+        if row.is_temp_upload or (spec['file_id'] and row.id != spec['file_id']):
+            return _sync_upload_key_taken(), None
         return _sync_existing_response(row), row.id
     print(f'[SYNC-UPLOAD] Created file {file_id} ({spec["mode"]}, {disk_size} bytes) in folder '
           f'{spec["folder_id"]} (device {g.device.id})')
     if not is_e2e:
         _schedule_thumbnail_bg(file_id, log_prefix='SYNC-UPLOAD')
     check_storage()
-    resp = jsonify(_sync_file_node(row))
+    resp = jsonify(_sync_uploaded_node(row))
     resp.status_code = 201
     return resp, row.id
 
@@ -404,7 +483,7 @@ def _sync_replace_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce
     if not file.is_e2e_encrypted:
         _schedule_thumbnail_bg(file_id, log_prefix='SYNC-UPLOAD')
     check_storage()
-    return jsonify(_sync_file_node(file)), file_id
+    return jsonify(_sync_uploaded_node(file)), file_id
 
 
 def _sync_publish_replaced_thumbnail(file, thumbnail_part, thumbnail_nonce):
@@ -427,16 +506,7 @@ def _sync_publish_replaced_thumbnail(file, thumbnail_part, thumbnail_nonce):
 
 def _sync_with_upload_key(upload_id, work):
     """Run work() under the upload-key locks; 503 when they are busy."""
-    scope = _build_upload_idempotency_scope(upload_id, registered_user_id=g.api_user.id)
-    flock, db_lock, busy = _acquire_upload_key_locks(scope)
-    try:
-        if busy:
-            return _sync_busy()
-        db.session.rollback()  # fresh snapshot after the wait
-        return work()
-    finally:
-        _release_upload_idempotency_database_lock(db_lock)
-        _release_upload_idempotency_lock(flock)
+    return _upload_with_key(_build_upload_idempotency_scope(upload_id, registered_user_id=g.api_user.id), work)
 
 
 # ─── One-shot upload ─────────────────────────────────────────────────────────
@@ -472,6 +542,8 @@ def apiv1_sync_upload_file():
                                                      state='committed').first()
             if done is not None:
                 return _sync_committed_session_response(done)
+            if not spec['replace_file_id'] and _sync_upload_key_file(spec['upload_id']) is not None:
+                return _sync_upload_key_taken()
             error = _sync_check_target(spec)
             if error:
                 return error
@@ -512,6 +584,8 @@ def _sync_session_json(session):
         'file_id': session.file_id,
         'parts_received': sorted(_sync_parts(session)),
         'expires_at': _sync_iso(session.expires_at),
+        'state': session.state,
+        'error': json.loads(session.last_error) if session.last_error and session.state == 'open' else None,
     }
 
 
@@ -524,7 +598,7 @@ def _sync_session_spec(session):
     spec = dict(json.loads(session.meta_json or '{}'))
     spec.update(upload_id=session.upload_id, file_id=session.file_id, folder_id=session.folder_id,
                 mode=session.mode, replace_file_id=session.replace_file_id,
-                base_content_version=session.base_content_version)
+                base_content_version=session.base_content_version, session_id=session.id)
     return spec
 
 
@@ -557,14 +631,32 @@ def _sync_committed_session_response(session):
 def _sync_mark_session(session, state, file_id=None, commit=True):
     """Close a session (committed or aborted) and drop its staged parts.
     commit=False only sets the columns for the caller's transaction."""
+    if session is None:
+        return  # its account was deleted meanwhile
     session.state = state
     session.committed_file_id = file_id
     session.parts_received = '[]'
+    session.building = False
     session.updated_at = datetime.now(timezone.utc)
     if not commit:
         return
     db.session.commit()
     _sync_remove_dir(_sync_session_dir(session.id))
+
+
+def _sync_header_ok(header_b64, chunk_count):
+    """True for the base64 17-byte container header of chunk_count chunks."""
+    try:
+        header = base64.b64decode(header_b64, validate=True) if isinstance(header_b64, str) else b''
+    except ValueError:
+        return False
+    return (len(header) == _E2EE_HEADER_SIZE and header[0] in _E2EE_FILE_FORMAT_VERSIONS
+            and int.from_bytes(header[1:5], 'big') == chunk_count)
+
+
+def _sync_header_error():
+    return _sync_error(400, 'bad_request', 'header_b64 must be the 17-byte container header for chunk_count chunks',
+                       field='header_b64')
 
 
 @app.route('/apiv1/sync/uploads', methods=['POST'])
@@ -583,8 +675,11 @@ def apiv1_sync_upload_session_create():
         return error
     if not chunk_count:
         return _sync_error(400, 'bad_request', 'chunk_count must be at least 1', field='chunk_count')
+    # Streaming clients do not know the digest yet: they may send it with complete.
     cipher_sha256 = body.get('cipher_sha256')
-    if not isinstance(cipher_sha256, str) or not _SYNC_SHA256_RE.fullmatch(cipher_sha256.lower()):
+    if cipher_sha256 is None:
+        cipher_sha256 = ''
+    elif not isinstance(cipher_sha256, str) or not _SYNC_SHA256_RE.fullmatch(cipher_sha256.lower()):
         return _sync_error(400, 'bad_request', 'cipher_sha256 must be a SHA-256 hex digest', field='cipher_sha256')
     cipher_sha256 = cipher_sha256.lower()
     cipher_size, error = _sync_int_field(body, 'cipher_size')
@@ -593,14 +688,8 @@ def apiv1_sync_upload_session_create():
     header_b64 = None
     if spec['mode'] == 'e2ee':
         header_b64 = body.get('header_b64')
-        try:
-            header = base64.b64decode(header_b64, validate=True) if isinstance(header_b64, str) else b''
-        except ValueError:
-            header = b''
-        if (len(header) != _E2EE_HEADER_SIZE or header[0] not in _E2EE_FILE_FORMAT_VERSIONS
-                or int.from_bytes(header[1:5], 'big') != chunk_count):
-            return _sync_error(400, 'bad_request', 'header_b64 must be the 17-byte container header for chunk_count chunks',
-                               field='header_b64')
+        if not _sync_header_ok(header_b64, chunk_count):
+            return _sync_header_error()
         if cipher_size is None:
             return _sync_error(400, 'bad_request', 'cipher_size is required', field='cipher_size')
         low = _E2EE_HEADER_SIZE + chunk_count * (4 + _E2EE_GCM_TAG_SIZE)
@@ -617,7 +706,8 @@ def apiv1_sync_upload_session_create():
         cipher_size = plain_size
         if chunk_count < max(1, -(-plain_size // SYNC_CHUNK_SIZE)):
             return _sync_error(400, 'bad_request', 'chunk_count too small for chunk_size', field='chunk_count')
-    if cipher_size > app.config['MAX_CONTENT_LENGTH']:
+    plain_size = cipher_size - (_e2ee_container_overhead(chunk_count) if spec['mode'] == 'e2ee' else 0)
+    if plain_size > _upload_setting_bytes('account_upload_max_gb'):
         return _sync_error(400, 'bad_request', 'File exceeds max_upload', field='cipher_size')
     payload_size = cipher_size - (_E2EE_HEADER_SIZE if spec['mode'] == 'e2ee' else 0)
     if chunk_count > payload_size // _SYNC_MIN_PART_PAYLOAD + 1:
@@ -626,20 +716,33 @@ def apiv1_sync_upload_session_create():
     uid = g.api_user.id
 
     def work():
-        existing = _sync_find_existing(spec['upload_id'])
-        if existing:
-            return _sync_existing_response(existing)
         session = SyncUploadSession.query.filter_by(user_id=uid, upload_id=spec['upload_id']).first()
         if session is not None:
             if session.state == 'committed':
                 return _sync_committed_session_response(session)
+            # Check publication identity before returning any live file by key,
+            # even on a retry after a conflict aborted this session.
+            settled = _sync_settle_by_key(session)
+            if settled is not None:
+                return settled
             if _sync_session_open(session):
+                # Without a whole-file digest nothing later would catch parts of two encryptions.
+                if not session.cipher_sha256 and (
+                        session.header_b64, session.chunk_count, int(session.cipher_size)) != (
+                        header_b64, chunk_count, cipher_size):
+                    return _sync_error(409, 'conflict', 'This upload_id has an open session for different content')
                 return jsonify(_sync_session_json(session))
             # Aborted or expired: start over under the same upload_id.
             stale_id = session.id
             db.session.delete(session)
             db.session.commit()
             _sync_remove_dir(_sync_session_dir(stale_id))
+        else:
+            existing = _sync_find_existing(spec['upload_id'])
+            if existing:
+                return _sync_existing_response(existing)
+        if not spec['replace_file_id'] and _sync_upload_key_file(spec['upload_id']) is not None:
+            return _sync_upload_key_taken()
         error = _sync_check_target(spec)
         if error:
             return error
@@ -650,16 +753,21 @@ def apiv1_sync_upload_session_create():
         quota_lock = _acquire_finalize_quota_lock(uid)
         if quota_lock is None:
             return _sync_busy()
+        disk_lock = None
         try:
             user = db.session.get(User, uid)
-            needed = cipher_size
+            needed = _upload_stored_size(spec['mode'], cipher_size)
             if spec['replace_file_id']:
                 needed -= _quota_bytes_for_file(_sync_load_owned_file(spec['replace_file_id']))
-            in_flight = db.session.query(db.func.coalesce(db.func.sum(SyncUploadSession.cipher_size), 0)).filter(
-                SyncUploadSession.user_id == uid, SyncUploadSession.state == 'open',
-                SyncUploadSession.expires_at > datetime.now(timezone.utc)).scalar() or 0
-            if needed > 0 and not user.has_storage_available(int(in_flight) + needed):
+            in_flight = _upload_in_flight_bytes(uid)
+            if needed > 0 and not user.has_storage_available(in_flight + needed):
                 return _sync_error(413, 'quota_exceeded', 'Storage limit exceeded')
+            disk_lock = _acquire_upload_disk_lock()
+            if disk_lock is None:
+                return _sync_busy()
+            error = _upload_disk_error(cipher_size + _upload_stored_size(spec['mode'], cipher_size))
+            if error:
+                return error
 
             session = SyncUploadSession(
                 user_id=uid, device_id=g.device.id, upload_id=spec['upload_id'],
@@ -671,6 +779,7 @@ def apiv1_sync_upload_session_create():
             db.session.add(session)
             db.session.commit()
         finally:
+            _release_scoped_lock(disk_lock)
             _release_user_quota_lock(quota_lock)
         os.makedirs(_sync_session_dir(session.id), exist_ok=True)
         print(f'[SYNC-UPLOAD] Opened session {session.id} for file {session.file_id} ({spec["mode"]}, '
@@ -687,9 +796,18 @@ def apiv1_sync_upload_session_create():
 @device_auth_required
 def apiv1_sync_upload_session_status(session_id):
     session = _sync_load_session(session_id)
-    if session is None or session.state == 'aborted' or (session.state == 'open' and not _sync_session_open(session)):
-        return _sync_error(404, 'not_found', 'Upload session not found')
-    return jsonify(_sync_session_json(session))
+    if session is None or session.state == 'aborted' or (session.state == 'open' and not _upload_alive(session)):
+        # last_error: why an async complete gave the session up.
+        last_error = json.loads(session.last_error) if session is not None and session.last_error else None
+        return _sync_error(404, 'not_found', 'Upload session not found',
+                           **({'last_error': last_error} if last_error else {}))
+    data = _sync_session_json(session)
+    if _upload_finalizing(session):
+        data.update(state='finalizing', error=None)
+    elif session.state == 'committed':
+        file = _sync_load_owned_file(session.committed_file_id) if session.committed_file_id else None
+        data['node'] = _sync_uploaded_node(file) if file else None
+    return jsonify(data)
 
 
 @app.route('/apiv1/sync/uploads/<session_id>/parts/<int:index>', methods=['PUT'])
@@ -697,101 +815,25 @@ def apiv1_sync_upload_session_status(session_id):
 @limiter.limit(upload_rate_limit)
 @device_auth_required
 def apiv1_sync_upload_part(session_id, index):
-    """Store one part: written to a temp name, fsynced, hash-verified, renamed."""
-    session = _sync_load_session(session_id)
-    if not _sync_session_open(session):
-        return _sync_error(404, 'not_found', 'Upload session not found')
-    if not 0 <= index < session.chunk_count:
-        return _sync_error(400, 'bad_request', 'Part index out of range', field='index')
-    expected = (request.headers.get('X-Content-SHA256') or '').strip().lower()
-    if not _SYNC_SHA256_RE.fullmatch(expected):
-        return _sync_error(400, 'bad_request', 'X-Content-SHA256 must be a SHA-256 hex digest', field='X-Content-SHA256')
-    is_e2e = session.mode == 'e2ee'
-    length = request.content_length
-    max_part = _SYNC_MAX_E2EE_PART if is_e2e else SYNC_CHUNK_SIZE
-    min_part = 4 + _E2EE_GCM_TAG_SIZE if is_e2e else 0
-    if length is None:
-        return _sync_error(400, 'bad_request', 'Content-Length is required')
-    if not min_part <= length <= max_part:
-        return _sync_error(400, 'bad_request', f'Part size must be between {min_part} and {max_part} bytes')
-    _set_request_upload_cap(max_part)
-    parts = _sync_parts(session)
-    payload_size = _sync_session_payload_size(session)
-    if index in parts or sum(n for _sha, n in parts.values()) + length > payload_size:
-        # Read the (size-checked) body first: answering mid-upload resets the
-        # client's connection instead of delivering the answer.
-        while request.stream.read(1024 * 1024):
-            pass
-        if index not in parts:
-            return _sync_error(400, 'bad_request', 'Parts exceed the declared size')
-        if parts[index][0] != expected:
-            return _sync_error(409, 'conflict', 'A different part was already stored at this index')
-        return jsonify(_sync_session_json(session))
-    sid = session.id
-    part_dir = _sync_session_dir(sid)
-    os.makedirs(part_dir, exist_ok=True)
-    # No transaction or row lock is held across the body read.
-    db.session.rollback()
-    tmp_path = os.path.join(part_dir, f'{index}.tmp-{secrets.token_hex(4)}')
-    try:
-        hasher = hashlib.sha256()
-        written = 0
-        prefix = b''
-        with open(tmp_path, 'wb') as out:
-            while written < length:
-                chunk = request.stream.read(min(1024 * 1024, length - written))
-                if not chunk:
-                    break
-                if len(prefix) < 4:
-                    prefix += chunk[:4 - len(prefix)]
-                hasher.update(chunk)
-                out.write(chunk)
-                written += len(chunk)
-            out.flush()
-            os.fsync(out.fileno())
-        if written != length:
-            return _sync_error(400, 'bad_request', 'Body shorter than Content-Length')
-        if hasher.hexdigest() != expected:
-            return _sync_error(400, 'bad_request', 'Part does not match X-Content-SHA256', field='X-Content-SHA256')
-        if is_e2e and int.from_bytes(prefix, 'big') != length - 4:
-            return _sync_error(400, 'bad_request', 'Chunk length prefix does not match the part size')
-
-        # Publish under the session row lock so concurrent parts never lose an entry.
-        session = _sync_load_session(sid, for_update=True)
-        if not _sync_session_open(session):
-            return _sync_error(404, 'not_found', 'Upload session not found')
-        parts = _sync_parts(session)
-        if index in parts:
-            if parts[index][0] != expected:
-                return _sync_error(409, 'conflict', 'A different part was already stored at this index')
-            return jsonify(_sync_session_json(session))
-        if sum(n for _sha, n in parts.values()) + length > payload_size:
-            return _sync_error(400, 'bad_request', 'Parts exceed the declared size')
-        os.replace(tmp_path, os.path.join(part_dir, str(index)))
-        tmp_path = None
-        _fsync_path(part_dir, kind='dir')
-        parts[index] = (expected, length)
-        session.parts_received = json.dumps(sorted([i, sha, n] for i, (sha, n) in parts.items()))
-        session.updated_at = datetime.now(timezone.utc)
-        session.expires_at = _sync_session_expiry()
-        db.session.commit()
-        return jsonify(_sync_session_json(session))
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    return _upload_receive_part(
+        _sync_load_session(session_id), index, lambda: _sync_load_session(session_id, for_update=True),
+        lambda session: jsonify(_sync_session_json(session)), lambda _session: _sync_session_expiry())
 
 
 class _SyncPartsReader:
     """A standard-mode session's parts read in order as one stream for
     encrypt_file_chunked: read(n) returns n bytes until the end, so the payload's
     chunking is the same as from one assembled file. Each part is checked against
-    its recorded size, like _sync_assemble; size counts the bytes read."""
+    its recorded size (with verify_parts also its hash), like _sync_assemble; size
+    counts the bytes read."""
 
-    def __init__(self, session, parts):
+    def __init__(self, session, parts, verify_parts=False):
         part_dir = _sync_session_dir(session.id)
         self._session_id = session.id
         self._paths = [os.path.join(part_dir, str(index)) for index in range(session.chunk_count)]
         self._sizes = [parts[index][1] for index in range(session.chunk_count)]
+        self._hashes = [parts[index][0] for index in range(session.chunk_count)] if verify_parts else None
+        self._hasher = None
         self._index = 0
         self._part = None
         self.size = 0
@@ -803,8 +845,13 @@ class _SyncPartsReader:
                 self._part = open(self._paths[self._index], 'rb')
                 if os.fstat(self._part.fileno()).st_size != self._sizes[self._index]:
                     raise ValueError(f'part {self._index} of session {self._session_id} changed size on disk')
+                self._hasher = hashlib.sha256() if self._hashes else None
             data = self._part.read(n)
+            if self._hasher:
+                self._hasher.update(data)
             if not data:
+                if self._hasher and self._hasher.hexdigest() != self._hashes[self._index]:
+                    raise ValueError(f'part {self._index} of session {self._session_id} changed on disk')
                 self.close()
                 self._index += 1
                 continue
@@ -820,8 +867,9 @@ class _SyncPartsReader:
             self._part = None
 
 
-def _sync_assemble(session, parts, out_path):
-    """Header (E2EE) + parts in order into out_path, streamed. Returns (sha256, size)."""
+def _sync_assemble(session, parts, out_path, verify_parts=False):
+    """Header (E2EE) + parts in order into out_path, streamed. verify_parts re-hashes
+    each part against its receipt. Returns (sha256, size)."""
     part_dir = _sync_session_dir(session.id)
     hasher = hashlib.sha256()
     size = 0
@@ -835,13 +883,18 @@ def _sync_assemble(session, parts, out_path):
             with open(os.path.join(part_dir, str(index)), 'rb') as part:
                 if os.fstat(part.fileno()).st_size != parts[index][1]:
                     raise ValueError(f'part {index} of session {session.id} changed size on disk')
+                part_hasher = hashlib.sha256() if verify_parts else None
                 while True:
                     chunk = part.read(1024 * 1024)
                     if not chunk:
                         break
                     out.write(chunk)
                     hasher.update(chunk)
+                    if part_hasher:
+                        part_hasher.update(chunk)
                     size += len(chunk)
+                if part_hasher and part_hasher.hexdigest() != parts[index][0]:
+                    raise ValueError(f'part {index} of session {session.id} changed on disk')
         if session.mode == 'e2ee':
             # The container is the payload that gets stored.
             out.flush()
@@ -859,17 +912,9 @@ def apiv1_sync_upload_complete(session_id):
         if request.get_data(cache=True):
             return _sync_error(400, 'bad_request', 'JSON object body required')
         body = {}
-    thumb_part = None
-    thumb_nonce = body.get('thumbnail_nonce')
-    thumb_b64 = body.get('encrypted_thumbnail_b64')
-    if thumb_b64 is not None or thumb_nonce is not None:
-        if not isinstance(thumb_b64, str) or not isinstance(thumb_nonce, str):
-            return _sync_error(400, 'bad_request', 'encrypted_thumbnail_b64 and thumbnail_nonce must be strings',
-                               field='encrypted_thumbnail_b64')
-        try:
-            thumb_part = io.BytesIO(base64.b64decode(thumb_b64, validate=True))
-        except ValueError:
-            return _sync_error(400, 'bad_request', 'Invalid encrypted_thumbnail_b64', field='encrypted_thumbnail_b64')
+    thumb_part, thumb_nonce, digest, error = _upload_complete_fields(body)
+    if error:
+        return error
     session = _sync_load_session(session_id)
     if session is None or session.state == 'aborted':
         return _sync_error(404, 'not_found', 'Upload session not found')
@@ -887,59 +932,34 @@ def apiv1_sync_upload_complete(session_id):
         session = _sync_load_session(session_id, for_update=True)
         if not _sync_session_open(session):
             return _sync_error(404, 'not_found', 'Upload session not found')
+        error = _upload_set_digest(session, digest)
+        if error:
+            db.session.rollback()
+            return error
         session.expires_at = _sync_session_expiry()
+        session.last_error = None
         db.session.commit()
-        existing = _sync_find_existing(session.upload_id)
-        if existing:
-            # Committed before the session row was updated (crash, lost response).
-            _sync_mark_session(session, 'committed', existing.id)
-            return _sync_existing_response(existing)
+        settled = _sync_settle_by_key(session)
+        if settled is not None:
+            return settled
         parts = _sync_parts(session)
         missing = [i for i in range(session.chunk_count) if i not in parts]
         if missing:
             return _sync_error(400, 'bad_request', 'Parts are missing', missing=missing[:1000])
-        part_dir = _sync_session_dir(session.id)
-        assembled = os.path.join(part_dir, 'assembled')
-        plain_sums = None
+        # Keeps the reservation when building outlasts expires_at.
+        session.building = True
+        db.session.commit()
+        _upload_detach(session)
+        sid = session.id
         try:
             try:
-                if session.mode == 'e2ee':
-                    digest, size = _sync_assemble(session, parts, assembled)
-                else:
-                    # Encrypt straight from the parts (no assembled plaintext
-                    # copy); the plaintext sha256 and size checked below come
-                    # out of the same pass.
-                    reader = _SyncPartsReader(session, parts)
-                    try:
-                        digest, payload_checksum = encrypt_file_chunked(
-                            reader, os.path.join(part_dir, 'payload.enc'), input_size=int(session.cipher_size))
-                    finally:
-                        reader.close()
-                    size = reader.size
-                    plain_sums = (size, digest, payload_checksum)
-            except (FileNotFoundError, ValueError) as e:
-                # A stored part is gone or damaged: no retry of this session can
-                # succeed, so close it and let the client start over.
-                print(f'[ERROR] [SYNC-UPLOAD] Session {session.id} has unusable stored parts ({e}); aborting it')
-                _sync_mark_session(session, 'aborted')
-                return _sync_error(400, 'bad_request', 'Stored parts are unusable; start the upload over')
-            if size != int(session.cipher_size) or digest != session.cipher_sha256:
-                print(f'[SYNC-UPLOAD] Session {session.id} assembled to a different size/sha256; aborting it')
-                _sync_mark_session(session, 'aborted')
-                return _sync_error(400, 'bad_request', 'Assembled upload does not match cipher_size/cipher_sha256',
-                                   field='cipher_sha256')
-            if session.mode == 'e2ee':
-                ok, reason = validate_e2ee_container(assembled)
-                if not ok:
-                    print(f'[SYNC-UPLOAD] Session {session.id} is not a valid container ({reason}); aborting it')
-                    _sync_mark_session(session, 'aborted')
-                    return _sync_error(400, 'bad_request', f'Not a valid encrypted container: {reason}')
-            sid = session.id
-            resp, file_id = _sync_commit_upload(
-                _sync_session_spec(session), assembled, part_dir, thumb_part, thumb_nonce,
-                payload_sha256=digest if session.mode == 'e2ee' else None,
-                record_replace=lambda file: _sync_mark_session(session, 'committed', file.id, commit=False),
-                plain_sums=plain_sums)
+                payload_path, sums = _upload_build_payload(session, parts)
+            except _UploadRejected as e:
+                _sync_mark_session(_sync_load_session(sid), 'aborted')
+                return e.response()
+            resp, file_id = _sync_commit_payload(
+                _sync_session_spec(session), payload_path, sums, thumb_part, thumb_nonce,
+                record_replace=lambda file: _sync_mark_session(_sync_load_session(sid), 'committed', file.id, commit=False))
             if file_id:
                 session = _sync_load_session(sid)
                 if session is not None:
@@ -952,11 +972,21 @@ def apiv1_sync_upload_complete(session_id):
                     _sync_mark_session(session, 'aborted')
             return resp
         finally:
-            for leftover in (assembled, os.path.join(part_dir, 'payload.enc')):
-                if os.path.exists(leftover):
-                    os.remove(leftover)
+            _upload_end_build(SyncUploadSession, sid)
 
-    return _sync_with_upload_key(session.upload_id, work)
+    if body.get('async') is not True:
+        return _sync_with_upload_key(session.upload_id, work)
+    resp = _upload_run_complete(SyncUploadSession, session.id, _upload_session_scope(session), work,
+                                user_id=g.api_user.id, device_id=g.device.id)
+    if resp is None:
+        session = _sync_load_session(session_id)
+        if session is None:
+            return _sync_error(404, 'not_found', 'Upload session not found')
+        if session.state == 'committed':
+            return _sync_committed_session_response(session)
+        resp = jsonify({**_sync_session_json(session), 'state': 'finalizing', 'error': None})
+        resp.status_code = 202
+    return resp
 
 
 @app.route('/apiv1/sync/uploads/<session_id>', methods=['DELETE'])
@@ -984,12 +1014,11 @@ def apiv1_sync_upload_session_delete(session_id):
 # ─── Cleanup (cleanup_job, 350_scheduler.py) ─────────────────────────────────
 
 def _cleanup_expired_sync_upload_sessions():
-    """Delete sessions idle past sync_upload_session_ttl with their parts, then
+    """Delete expired sessions (sync, website and guest) with their parts, then
     staging dirs no session row owns (one-shot work dirs, crash leftovers)."""
     try:
-        candidates = db.session.query(SyncUploadSession.id, SyncUploadSession.user_id,
-                                      SyncUploadSession.upload_id).filter(
-            SyncUploadSession.expires_at < datetime.now(timezone.utc)).all()
+        candidates = [(model, row.id, _upload_session_scope(row)) for model in (SyncUploadSession, UploadSession)
+                      for row in model.query.filter(model.expires_at < datetime.now(timezone.utc))]
         db.session.rollback()
     except Exception as e:
         db.session.rollback()
@@ -997,17 +1026,16 @@ def _cleanup_expired_sync_upload_sessions():
         return 0
     root = _sync_sessions_root()
     expired = []
-    for sid, uid, upload_id in candidates:
+    for model, sid, scope in candidates:
         # AUDIT FIX (U3): a held upload key means /complete (or another write of
         # this upload) is running; skip it, and re-check the expiry under the lock.
-        lock = _acquire_upload_idempotency_lock(
-            _build_upload_idempotency_scope(upload_id, registered_user_id=uid), timeout=0)
+        lock = _acquire_upload_idempotency_lock(scope, timeout=0)
         if lock is None:
             continue
         try:
-            deleted = SyncUploadSession.query.filter(
-                SyncUploadSession.id == sid,
-                SyncUploadSession.expires_at < datetime.now(timezone.utc)).delete(synchronize_session=False)
+            deleted = model.query.filter(
+                model.id == sid,
+                model.expires_at < datetime.now(timezone.utc)).delete(synchronize_session=False)
             db.session.commit()
             if deleted:
                 _sync_remove_dir(os.path.join(root, sid))
@@ -1018,7 +1046,7 @@ def _cleanup_expired_sync_upload_sessions():
         finally:
             _release_upload_idempotency_lock(lock)
     try:
-        live = {row[0] for row in db.session.query(SyncUploadSession.id).all()}
+        live = {row[0] for model in (SyncUploadSession, UploadSession) for row in db.session.query(model.id).all()}
         db.session.rollback()
     except Exception as e:
         db.session.rollback()

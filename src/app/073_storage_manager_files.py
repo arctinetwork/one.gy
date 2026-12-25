@@ -390,6 +390,7 @@ class _StorageManagerFiles:
         committed 'local replica synced' row pointing at a file that was already
         deleted."""
         fid = filename.replace('.enc', '') if filename.endswith('.enc') else filename
+        local_backend = self._require_local_backend()  # before the commit: no row without its payload
         # AUDIT FIX P0-2: queue the PendingRemoteDelete tombstone AND delete the
         # replica tracking rows in a SINGLE transaction so they are atomic. We
         # never erase the replica rows unless the remote-delete intent was
@@ -412,7 +413,7 @@ class _StorageManagerFiles:
         # Commit succeeded -- now remove the local disk copy. A failure here
         # only leaves a benign local orphan (tracking already gone) that
         # cleanup_orphaned_files reaps.
-        if not self._local_backend.delete('files', filename):
+        if not local_backend.delete('files', filename):
             print(f'[STORAGE] Local delete failed for files/{filename}; left as orphan for cleanup_orphaned_files')
         # Clean up any .cache_ temp copy
         cache_path = os.path.join(self._app.config['UPLOAD_FOLDER'], f'.cache_{filename}')
@@ -637,15 +638,26 @@ class _StorageManagerFiles:
         """Remove local disk payloads for keys staged by stage_payload_deletes(),
         AFTER the caller's transaction has committed. Best-effort: any local
         orphan left by a crash here is reaped by cleanup_orphaned_files."""
+        if not local_targets:
+            return
+        # A process that never ran init() (flask cleanup) has no backend yet.
+        try:
+            local_backend = self._require_local_backend()
+        except Exception as e:
+            local_backend = None
+            print(f'[ERROR] [STORAGE] Local storage is not ready; staged payloads are left for orphan cleanup: {e}')
         upload_dir = self._app.config['UPLOAD_FOLDER']
         cache_dirs = {'files': upload_dir, 'notes': NOTES_DIR, 'thumbnails': THUMBNAILS_DIR}
-        for category, object_id in local_targets or []:
+        for category, object_id in local_targets:
             try:
                 if category is None:
                     if object_id and os.path.exists(object_id):
                         os.remove(object_id)
                     continue
-                self._local_backend.delete(category, object_id)
+                if local_backend is None:
+                    continue
+                if not local_backend.delete(category, object_id):
+                    print(f'[STORAGE] Local delete failed for {category}/{object_id}; left for orphan cleanup')
                 cdir = cache_dirs.get(category)
                 if cdir:
                     cpath = os.path.join(cdir, f'.cache_{object_id}')
@@ -690,6 +702,9 @@ class _StorageManagerFiles:
     def rename_file(self, old_filename, new_filename):
         backends, local_backend, _local_node_id, _version = self._backend_state_snapshot()
         local_handled = False
+        file_obj = (db.session.get(File, new_filename.removesuffix('.enc'))
+                    or db.session.get(File, old_filename.removesuffix('.enc')))
+        remote_allowed = _remote_backup_exclusion(file_obj) is None
         for nid, backend in backends.items():
             try:
                 if isinstance(backend, _LocalBackend):
@@ -697,6 +712,10 @@ class _StorageManagerFiles:
                     if backend.exists('files', old_filename):
                         backend.rename('files', old_filename, new_filename)
                 else:
+                    if not remote_allowed:
+                        # A rename re-uploads the object under its new name.
+                        print(f'[STORAGE] Rename skipped on node {nid}: {new_filename} is kept on local disk only')
+                        continue
                     if backend.exists('files', old_filename):
                         tmp_fd, tmp = tempfile.mkstemp(prefix='rename_', dir=self._app.config['UPLOAD_FOLDER'])
                         os.close(tmp_fd)
@@ -836,6 +855,7 @@ class _StorageManagerFiles:
         remote_reset = 0
         local_marked = False
         local_verified_at = verified_at or datetime.now(timezone.utc)
+        local_only = _remote_backup_exclusion(file_obj) is not None
 
         for node in StorageNode.query.all():
             replica = FileReplica.query.filter_by(file_id=file_id, node_id=node.id).first()
@@ -861,6 +881,10 @@ class _StorageManagerFiles:
                     replica.checksum = None
                     replica.checksum_verified = None
                 local_marked = True
+                continue
+
+            if local_only and not self._is_local_node(node):
+                self._settle_local_only_replica(replica, file_obj)
                 continue
 
             if not replica:
@@ -898,13 +922,19 @@ class _StorageManagerFiles:
         }
 
     def _reset_remote_file_replicas_pending(self, file_id):
-        """Mark every non-local replica pending and wipe stale evidence. No commit."""
+        """Mark every non-local replica pending and wipe stale evidence. No commit.
+        A file the remote backup policy keeps local has its rows settled instead."""
         backends, _local_backend, local_node_id, _version = self._backend_state_snapshot()
+        file_obj = db.session.get(File, file_id)
+        local_only = _remote_backup_exclusion(file_obj) is not None
         reset = 0
         for node in StorageNode.query.all():
             if node.id == local_node_id and local_node_id in backends:
                 continue
             replica = FileReplica.query.filter_by(file_id=file_id, node_id=node.id).first()
+            if local_only and not self._is_local_node(node):
+                self._settle_local_only_replica(replica, file_obj)
+                continue
             if not replica:
                 if node.is_enabled:
                     db.session.add(FileReplica(file_id=file_id, node_id=node.id, status='pending'))

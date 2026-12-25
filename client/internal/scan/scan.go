@@ -1,7 +1,7 @@
 // Package scan owns the full walk of a sync root (plan 7.2): it builds the
 // LocalTree the reconciler compares, honouring .onegyignore files (loaded
 // top-down), staying on one mount, skipping .onegy/, and hashing a file only
-// when its size, mtime or identity differ from local_cache. Problems
+// when its size, timestamps or identity differ from local_cache. Problems
 // (symlinks, bad names, permissions, bad rules) become issues and stalled
 // paths instead of errors; Run fails only when the root itself is unusable.
 package scan
@@ -31,6 +31,7 @@ type Entry struct {
 	Kind         localfs.Kind
 	Size         int64
 	MtimeNs      int64
+	CtimeNs      int64
 	ID           localfs.FileID
 	Mode         uint32
 	SHA256       string
@@ -252,6 +253,7 @@ func (s *scanner) dir(rel string) error {
 			}
 			continue
 		}
+		e.CtimeNs = in.CtimeNs
 		if err := s.hash(child, e, in); err != nil {
 			return err
 		}
@@ -265,7 +267,8 @@ func (s *scanner) hash(rel string, e *Entry, in localfs.Info) error {
 	s.files++
 	s.progress()
 	same := func(c *state.LocalCacheRow) bool {
-		return c != nil && c.Size == e.Size && c.MtimeNs == e.MtimeNs && c.LocalFID == string(e.ID) && c.PlainSHA256 != "" && !racy(c)
+		return c != nil && c.Size == e.Size && c.MtimeNs == e.MtimeNs && c.CtimeNs == e.CtimeNs &&
+			c.LocalFID == string(e.ID) && c.PlainSHA256 != "" && !racy(c)
 	}
 	if c := s.cache[rel]; same(c) {
 		e.SHA256 = c.PlainSHA256
@@ -324,7 +327,7 @@ func (s *scanner) readHash(rel string, in localfs.Info) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if before.Size != in.Size || before.MtimeNs != in.MtimeNs || (in.ID != "" && before.ID != in.ID) {
+	if before.Size != in.Size || before.MtimeNs != in.MtimeNs || before.CtimeNs != in.CtimeNs || (in.ID != "" && before.ID != in.ID) {
 		return "", errChanged
 	}
 	h := sha256.New()
@@ -349,7 +352,7 @@ func (s *scanner) readHash(rel string, in localfs.Info) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if n != in.Size || after.Size != in.Size || after.MtimeNs != in.MtimeNs {
+	if n != in.Size || after.Size != in.Size || after.MtimeNs != in.MtimeNs || after.CtimeNs != in.CtimeNs {
 		return "", errChanged
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

@@ -95,7 +95,7 @@
   function togglePlay () { if (typeof MusicPlayer !== 'undefined' && MusicPlayer.togglePlay) MusicPlayer.togglePlay() }
   // index < 0: play from the first playable track ("Play" button). key: the list's ctxOn key.
   function playList (tracks, index, albumName, key) {
-    if (typeof MusicPlayer === 'undefined' || !MusicPlayer.playMusicLibrary) { toast('PLAYER NOT READY', 'error'); return }
+    if (typeof MusicPlayer === 'undefined' || !MusicPlayer.playMusicLibrary) { toast('Player not ready', 'error'); return }
     // Re-map index to the filtered array by position (ids may repeat)
     var playable = [], start = index < 0 ? 0 : -1
     tracks.forEach(function (t, i) {
@@ -104,8 +104,8 @@
       if (i === index) start = playable.length
       playable.push(toPlayable(t, albumName))
     })
-    if (!playable.length) { toast('NO PLAYABLE TRACKS', 'error'); return }
-    if (start < 0) { toast('TRACK UNAVAILABLE', 'error'); return }
+    if (!playable.length) { toast('No playable tracks', 'error'); return }
+    if (start < 0) { toast('Track unavailable', 'error'); return }
     MusicPlayer.playMusicLibrary(playable, start, { context: key })
     playing = { key: key || null, ids: playable.map(function (t) { return t.id }) }
     try { sessionStorage.setItem(SS_CTX, JSON.stringify(playing)) } catch (e) {}
@@ -123,7 +123,7 @@
       else if (kind === 'playlist') { var p = await jgetCached('/music/api/playlist/' + id); playList(p.songs || p.tracks || [], -1, '', key) }
       else if (kind === 'liked') { var l = await jgetCached('/music/api/liked-songs'); playList(Array.isArray(l) ? l : (l.songs || []), -1, '', key) }
       else if (kind === 'artist') { var ar = await jgetCached('/music/api/artist/' + id); playList(ar.songs || [], -1, '', key) }
-    } catch (e) { toast('COULD NOT START PLAYBACK', 'error') }
+    } catch (e) { toast('Could not start playback', 'error') }
   }
 
   // ---- Likes ---------------------------------------------------------------
@@ -168,7 +168,7 @@
         if (res.liked && CAT) CAT.watch(id)   // a catalog song: the server requested it
       } catch (e) {
         if (likeMutations[id] === mutation) setLiked(id, !want)
-        toast('COULD NOT UPDATE LIKE', 'error')
+        toast('Could not update like', 'error')
       }
     })
     likeMutations[id] = mutation
@@ -180,12 +180,12 @@
       var r = await fetch('/music/api/playlist/' + encodeURIComponent(playlistId) + '/songs', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf(), 'X-Requested-With': 'XMLHttpRequest' }, body: JSON.stringify({ action: 'add', song_id: songId }) })
       if (!r.ok) throw new Error('add')
       uncache('/music/api/playlist/' + encodeURIComponent(playlistId))
-      toast('ADDED TO PLAYLIST', 'success')
+      toast('Added to playlist', 'success')
       if (CAT) CAT.watch(songId)
-    } catch (e) { toast('COULD NOT ADD TO PLAYLIST', 'error') }
+    } catch (e) { toast('Could not add to playlist', 'error') }
   }
   function addToPlaylistMenu (songId, button) {
-    if (!S.playlists.length) { toast('CREATE A PLAYLIST FIRST', 'error'); return }
+    if (!S.playlists.length) { toast('Create a playlist first', 'error'); return }
     if (!window.RdMenu) return
     var rect = button && button.getBoundingClientRect ? button.getBoundingClientRect() : { left: 0, bottom: 0 }
     window.RdMenu.open(rect.left, rect.bottom, [{ header: 'Add to playlist' }].concat(S.playlists.map(function (p) {
@@ -223,7 +223,10 @@
     view.querySelectorAll('[data-ctx]').forEach(function (b) {
       var p = on && ctxOn(b.getAttribute('data-ctx'))
       b.classList.toggle('is-playing', p)
-      if (b.tagName === 'BUTTON') { b.setAttribute('aria-label', p ? 'Pause' : 'Play'); b.title = p ? 'Pause' : 'Play' }
+      if (b.tagName === 'BUTTON') {
+        b.title = p ? 'Pause' : 'Play'
+        b.setAttribute('aria-label', b.title + (b.dataset.albumName ? ' ' + b.dataset.albumName : ''))
+      }
     })
     // Library rows: the list playing from has an accent name, plus a speaker while it plays
     railEl.querySelectorAll('[data-lib-ctx]').forEach(function (r) {
@@ -473,11 +476,15 @@
   function albumCard (a, sub) {
     var cat = CAT && a.dz_id
     var line = (sub === 'type' ? [year(a), typeLabel(a.album_type)] : [year(a), (a.artists || []).map(function (x) { return x.name }).join(', ')]).concat(cat ? CAT.cardNote(a, 'album') : [])
-    return '<button type="button" class="mu-card" data-album="' + esc(a.id) + '" title="' + esc(a.name) + '">' +
-      '<span class="mu-card-art">' + cover(a.cover_path || a.cover_url, '', 320) + (cat ? CAT.cardAction(a, 'album')
-        : '<span class="mu-card-play' + ppClass('album:' + a.id) + '" data-play-ctx="album:' + esc(a.id) + '" data-ctx="album:' + esc(a.id) + '" aria-hidden="true">' + ICON_PP + '</span>') + '</span>' +
-      '<span class="mu-card-name">' + esc(a.name) + '</span>' +
-      '<span class="mu-card-sub">' + esc(line.filter(Boolean).join(' · ')) + '</span></button>'
+    var name = esc(a.name), attrs = ' data-album="' + esc(a.id) + '" title="' + name + '"'
+    var art = '<span class="mu-card-art">' + cover(a.cover_path || a.cover_url, '', 320)
+    var caption = '</span><span class="mu-card-name">' + name + '</span>' +
+      '<span class="mu-card-sub">' + esc(line.filter(Boolean).join(' · ')) + '</span>'
+    if (cat) return '<button type="button" class="mu-card"' + attrs + '>' + art + CAT.cardAction(a, 'album') + caption + '</button>'
+    var ctx = 'album:' + esc(a.id), p = ppClass('album:' + a.id), label = p ? 'Pause' : 'Play'
+    return '<div class="mu-card"><button type="button" class="mu-card-open"' + attrs + ' aria-label="Open ' + name + '"></button>' + art +
+      '<button type="button" class="mu-card-play' + p + '" data-play-ctx="' + ctx + '" data-ctx="' + ctx + '" data-album-name="' + name +
+      '" aria-label="' + label + ' ' + name + '" title="' + label + '">' + ICON_PP + '</button>' + caption + '</div>'
   }
   function albumCardType (a) { return albumCard(a, 'type') }
   function artistCard (a) {
@@ -1090,8 +1097,8 @@
     try {
       var r = await fetch('/music/api/playlists', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf(), 'X-Requested-With': 'XMLHttpRequest' }, body: JSON.stringify({ name: name, description: desc || '' }) })
       if (!r.ok) throw new Error()
-      toast('PLAYLIST CREATED', 'success'); loadPlaylists()
-    } catch (e) { toast('COULD NOT CREATE PLAYLIST', 'error') }
+      toast('Playlist created', 'success'); loadPlaylists()
+    } catch (e) { toast('Could not create playlist', 'error') }
   }
 
   // ---- Taste controls --------------------------------------------------------

@@ -1,6 +1,8 @@
 // Modal dialogs on the native <dialog> element (focus trap + Escape for free),
 // drawn with the site's modal classes (.rd-modal-panel, .rd-modal-foot).
-import { h, icon, field } from './dom.js';
+import {
+  h, icon, field, nextId,
+} from './dom.js';
 
 // actions: [{label, kind: 'primary'|'danger'|'ghost', run: async () => keepOpen?}]
 // A run() that throws shows the message in the dialog and keeps it open.
@@ -51,9 +53,10 @@ export function openDialog({ title, body, actions = [], wide = false, onClose })
 export function confirmDialog({ title, message, confirmLabel = 'Confirm', danger = false, requireText = null, extra = null }) {
   return new Promise((resolve) => {
     let result = false;
+    const messageId = nextId('msg');
     const input = requireText ? h('input', { class: 'form-input', autocomplete: 'off', spellcheck: 'false' }) : null;
     const body = [
-      h('p', null, message),
+      h('p', { id: messageId }, message),
       extra,
       input ? field(`Type "${requireText}" to confirm`, input) : null,
     ];
@@ -73,6 +76,7 @@ export function confirmDialog({ title, message, confirmLabel = 'Confirm', danger
         },
       ],
     });
+    dlg.el.setAttribute('aria-describedby', messageId);
     if (input) {
       const confirmBtn = dlg.buttons[1];
       confirmBtn.disabled = true;

@@ -31,6 +31,9 @@
       var isSelf = d.is_self
       html += '<div class="mp-device-item' + (isActive ? ' mp-device-active' : '') + '" data-device-id="' + mp._escMp(d.device_id) + '">'
 
+      var canTransfer = isSelf ? mp._syncPhantomMode || target : (isActive ? !mp._syncPhantomMode : d.device_id !== target)
+      if (canTransfer) html += '<button type="button" class="mp-device-transfer" aria-labelledby="mpDeviceInfo' + i + '"></button>'
+
       // Device icon
       html += '<div class="mp-device-icon">'
       if (/iPhone|Android/.test(d.device_name)) {
@@ -43,7 +46,7 @@
       html += '</div>'
 
       // Info
-      html += '<div class="mp-device-info">'
+      html += '<div class="mp-device-info" id="mpDeviceInfo' + i + '">'
       html += '<div class="mp-device-name">' + mp._escMp(d.device_name) + '</div>'
       var badge = ''
       if (isActive && isSelf) {
@@ -95,12 +98,10 @@
     }
 
     // Click on a device item to transfer playback to/from it
-    var deviceItems = mp.devicesList.querySelectorAll('.mp-device-item')
+    var deviceItems = mp.devicesList.querySelectorAll('.mp-device-transfer')
     for (var di = 0; di < deviceItems.length; di++) {
       deviceItems[di].addEventListener('click', function(e) {
-        // Don't trigger transfer if clicking action buttons
-        if (e.target.closest('.mp-device-action-btn') || e.target.closest('.mp-device-rename-input')) return
-        var item = e.currentTarget
+        var item = e.currentTarget.closest('.mp-device-item')
         var devId = item.dataset.deviceId
         if (!devId) return
         var dev = devices.filter(function(x) { return x.device_id === devId })[0]

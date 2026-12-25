@@ -129,7 +129,7 @@ def _refresh_quota_snapshot():
         print(f'[WARNING] Could not refresh the quota read snapshot: {e}')
         raise RuntimeError('Could not refresh quota transaction snapshot') from e
 
-def _acquire_file_rewrite_lock(file_id):
+def _acquire_file_rewrite_lock(file_id, timeout=None):
     """Serialize destructive rewrites of a SINGLE file across workers/threads.
 
     AUDIT FIX (5th audit, concurrent staged rewrites): the staged-replace
@@ -141,12 +141,14 @@ def _acquire_file_rewrite_lock(file_id):
     could overwrite each other's staged payload/metadata and finalize bytes that
     don't match the committed DB row. This exclusive flock (keyed by file id,
     held across stage -> commit -> finalize) makes same-file rewrites mutually
-    exclusive while leaving different files fully concurrent."""
+    exclusive while leaving different files fully concurrent.
+
+    With a timeout, None also means NOT acquired."""
     if not file_id:
         return None
     safe_id = secure_filename(str(file_id)) or 'unknown'
     lock_path = os.path.join(_advisory_lock_dir(), f'rewrite_file_{safe_id}.lock')
-    return _open_flock_exclusive(lock_path)
+    return _open_flock_exclusive(lock_path, timeout=timeout)
 
 def _release_file_rewrite_lock(lock_file):
     if not lock_file:
@@ -347,7 +349,7 @@ def _upload_db_lock_still_held(lock_handle):
 def _release_upload_idempotency_database_lock(lock_handle):
     if not lock_handle:
         return
-    if has_request_context() and g.get('upload_key_db_lock') is lock_handle:
+    if has_app_context() and g.get('upload_key_db_lock') is lock_handle:
         g.upload_key_db_lock = None
     connection, lock_name = lock_handle
     try:

@@ -126,7 +126,7 @@
       { method: 'POST', body: JSON.stringify(body) })
     // The page holds the old file key; reload so previews decrypt with the restored one.
     if (!v.same_key) { window.location.reload(); return }
-    toast('VERSION RESTORED', 'success')
+    toast('Version restored', 'success')
     await load()
   }
 
@@ -135,7 +135,7 @@
       'This version is deleted for good.', 'Delete')
     if (!ok) return
     await api('/file/' + encodeURIComponent(state.fileId) + '/versions/' + encodeURIComponent(v.version_id) + '/delete', { method: 'POST' })
-    toast('VERSION DELETED', 'success')
+    toast('Version deleted', 'success')
     await load()
   }
 
@@ -148,7 +148,7 @@
     var act = b.getAttribute('data-fv-act')
     b.disabled = true
     ;(act === 'download' ? download(v) : act === 'restore' ? restore(v) : remove(v))
-      .catch(function (err) { toast(String(err && err.message || err).toUpperCase(), 'error') })
+      .catch(function (err) { toast(String(err && err.message || err), 'error') })
       .finally(function () { b.disabled = false })
   })
 

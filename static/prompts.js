@@ -120,20 +120,13 @@
     }catch(e){}
   }
 
-  // Temporarily relabel a button. The original label is kept once, so a
-  // second click within the delay cannot capture "Copied" as the label.
-  function flashLabel(btn, text){
-    if(!btn.hasAttribute('data-label')) btn.setAttribute('data-label', btn.textContent)
-    btn.textContent = text
-    clearTimeout(btn._labelTimer)
-    btn._labelTimer = setTimeout(function(){ btn.textContent = btn.getAttribute('data-label') }, 1400)
-  }
+  var flashLabel = window.OneGyRedesign.flashCopied
 
   function copyPrompt(id, btn){
     var found = byId[id]
     if(!found || !window.PromptBuilder) return
     window.PromptBuilder.copyText(preparePrompt(found.prompt.body)).then(function(){
-      if(btn) flashLabel(btn, 'Copied')
+      if(btn) flashLabel(btn)
       else if(typeof showToast === 'function') showToast('Copied', 'success')
     }).catch(function(){
       if(typeof showToast === 'function') showToast('Copy failed', 'error')
@@ -300,10 +293,6 @@
     })
 
     document.addEventListener('keydown', function(e){
-      if(e.key === 'Escape'){
-        if($('prFbModal') && $('prFbModal').classList.contains('rd-open')) closeFeedback()
-        else closeModal()
-      }
       var row = e.target.closest && e.target.closest('.pr-row[data-id]')
       if(row && (e.key === 'Enter' || e.key === ' ') && !e.target.closest('[data-copy]')){
         e.preventDefault()
@@ -318,7 +307,7 @@
       if(!openId) return
       var url = location.origin + location.pathname + '#p/' + encodeURIComponent(openId)
       if(window.PromptBuilder) window.PromptBuilder.copyText(url).then(function(){
-        flashLabel(mLink, 'Copied')
+        flashLabel(mLink)
       }).catch(function(){
         if(typeof showToast === 'function') showToast('Copy failed', 'error')
       })

@@ -4,7 +4,46 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
+	"net/url"
+	"os"
 )
+
+const revokedKey = "device_revoked"
+
+// SetRevoked records that the server signed this device out (false: the user
+// signed in or out since).
+func (s *DB) SetRevoked(ctx context.Context, on bool) error { return s.PutJSON(ctx, revokedKey, on) }
+
+// Revoked reports the flag of SetRevoked.
+func (s *DB) Revoked(ctx context.Context) bool {
+	var on bool
+	s.GetJSON(ctx, revokedKey, &on)
+	return on
+}
+
+// SignedIn reads the sign-in state from the database at path without an
+// engine and without changing it: a missing database means never signed in,
+// any other failure is an error (the caller must not guess).
+func SignedIn(ctx context.Context, path string) (signedIn, revoked bool, err error) {
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return false, false, nil
+	}
+	db, err := sql.Open("sqlite", "file:"+(&url.URL{Path: path}).EscapedPath()+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(10000)")
+	if err != nil {
+		return false, false, err
+	}
+	defer db.Close()
+	err = db.QueryRowContext(ctx, `SELECT signed_in FROM account WHERE id = 1`).Scan(&signedIn)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	_, err = (&DB{DB: db}).GetJSON(ctx, revokedKey, &revoked)
+	return signedIn, revoked, err
+}
 
 // Account is the single signed-in (or last signed-in) account row.
 // SealedSecrets is AES-GCM ciphertext under the password-derived wrapping key;

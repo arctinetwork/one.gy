@@ -316,7 +316,15 @@ func (x *Executor) trashRemote(ctx context.Context, j *job) error {
 			if ierr != nil {
 				return ierr
 			}
-			n, err = c.TrashFolder(ctx, id, seq)
+			if o.RequireEmpty { // a staged merge cleanup may be resuming after a crash
+				children, readErr := x.env.DB.Children(ctx, &id)
+				if readErr != nil || len(children) != 0 {
+					return orSuperseded(readErr)
+				}
+				n, err = c.TrashEmptyFolder(ctx, id, seq)
+			} else {
+				n, err = c.TrashFolder(ctx, id, seq)
+			}
 		} else {
 			if o.RemoteID == "" {
 				return errors.New("no one.gy file id")

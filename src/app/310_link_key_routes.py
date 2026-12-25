@@ -137,8 +137,9 @@ def regenerate_file_link(file_id):
             )
             SyncUploadSession.query.filter_by(replace_file_id=old_id).update(
                 {'replace_file_id': new_id, 'file_id': new_id}, synchronize_session=False)
-            SyncUploadSession.query.filter_by(committed_file_id=old_id).update(
-                {'committed_file_id': new_id}, synchronize_session=False)
+            for upload_model in (SyncUploadSession, UploadSession):
+                upload_model.query.filter_by(committed_file_id=old_id).update(
+                    {'committed_file_id': new_id}, synchronize_session=False)
             # The old id served the old link: it may never come back as a new file.
             _retire_file_ids(db.session, [old_id])
             # Desktop sync: the old id is gone (tombstone) and a new node appears.

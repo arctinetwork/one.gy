@@ -75,7 +75,7 @@ func (s *DB) PutSync(ctx context.Context, r *SyncRow) error {
 		ON CONFLICT(id) DO UPDATE SET name = excluded.name, local_root = excluded.local_root, remote_root_id = excluded.remote_root_id,
 		remote_path = excluded.remote_path, type = excluded.type, encryption = excluded.encryption, config_json = excluded.config_json,
 		fs_kind = excluded.fs_kind, case_sensitive = excluded.case_sensitive, state = excluded.state, paused = excluded.paused,
-		last_synced_at = excluded.last_synced_at, created_at = excluded.created_at`,
+		last_synced_at = coalesce(nullif(excluded.last_synced_at, ''), sync.last_synced_at), created_at = excluded.created_at`,
 		r.ID, r.Name, r.LocalRoot, r.RemoteRootID, r.RemotePath, r.Type, r.Encryption, r.Config,
 		r.FSKind, r.CaseSensitive, r.State, r.Paused, r.LastSyncedAt, r.CreatedAt)
 	return err

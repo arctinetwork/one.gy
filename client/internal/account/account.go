@@ -96,6 +96,7 @@ type Status struct {
 	StorageUsed     int64   `json:"storage_used"`
 	StorageLimit    int64   `json:"storage_limit"`
 	Versioning      bool    `json:"versioning"`      // one.gy keeps previous versions on replace
+	Revoked         bool    `json:"revoked"`         // signed out because one.gy removed this device, not by the user
 	KeyStoreError   string  `json:"key_store_error"` // the last key store write failed: the secrets are in memory only ("" = saved)
 }
 
@@ -379,6 +380,9 @@ func (m *Manager) Authorize(ctx context.Context, p AuthorizeParams) error {
 	m.localKey, m.popKey, m.share, m.masterShare, m.poolKey, m.treeKeys, m.sec = local, pop, share, mshare, pool, map[int64][]byte{}, unlock.Security
 	m.mu.Unlock()
 	err = m.db.PutAccount(ctx, a)
+	if err == nil {
+		err = m.db.SetRevoked(ctx, false)
+	}
 	if err == nil {
 		err = m.sealPassword(ctx, wrappingKey)
 	}
@@ -1157,7 +1161,11 @@ func (m *Manager) SignOut(ctx context.Context, revoke bool) error {
 			revokeErr = err
 		}
 	}
-	if err := m.wipe(ctx); err != nil {
+	err := m.wipe(ctx)
+	if err == nil {
+		err = m.db.SetRevoked(ctx, false) // the user signs out: nothing left to warn about
+	}
+	if err != nil {
 		m.changed()
 		return err
 	}
@@ -1206,6 +1214,9 @@ func (m *Manager) revoked() {
 		return
 	}
 	slog.Warn("device was revoked on the server; keys wiped")
+	if err := m.db.SetRevoked(context.Background(), true); err != nil {
+		slog.Error("revocation not recorded", "err", err)
+	}
 	if err := m.wipe(context.Background()); err != nil {
 		slog.Error("wipe after revoke failed", "err", err)
 	}
@@ -1229,7 +1240,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 	a, client, open := m.acct, m.client, m.keysOpen
 	m.mu.Unlock()
 	if a == nil || !a.SignedIn {
-		st := Status{AppLocked: true}
+		st := Status{AppLocked: true, Revoked: m.db.Revoked(ctx)}
 		if a != nil {
 			st.Server, st.Username = a.ServerURL, a.Username
 		}

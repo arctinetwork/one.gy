@@ -128,7 +128,7 @@ function mountScreen(screen, params) {
   unmount = mount(els.screen, { ...params, username: store.panelUser }) || null;
   window.scrollTo(0, 0);
   els.content.parentElement.scrollTop = 0;
-  els.content.focus({ preventScroll: true });
+  if (!els.screen.contains(document.activeElement)) els.content.focus({ preventScroll: true });
   renderSide();
 }
 

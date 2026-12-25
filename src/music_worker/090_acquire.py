@@ -38,8 +38,8 @@ def build_card(payload):
     return card, album
 
 
-def _versions_match(title, version):
-    return classify(title) == version
+def _matches_track(title, card):
+    return classify(title) == card['version'] and identity_tags(title) == identity_tags(card['title'])
 
 
 def _score_album(hit, full, album):
@@ -102,20 +102,24 @@ def find_candidate(card, album, deny, alignment=None):
     duration = card['duration']
     mapping, album_score = alignment if alignment is not None else album_alignment(album)
     positions = [t.get('id') for t in (album.get('tracks') or {}).get('data') or []]
+    fallback = None
     if mapping and card['id'] in positions:
         pos = positions.index(card['id'])
         if pos < len(mapping):
             hit = mapping[pos]
             if hit['videoId'] and similarity(hit['title'], card['title']) >= 0.85 \
                     and abs(hit['duration'] - duration) <= DURATION_TOLERANCE_S \
-                    and _versions_match(hit['title'], card['version']):
+                    and _matches_track(hit['title'], card):
                 if hit['videoType'] == ATV and hit['videoId'] not in deny:
                     return hit['videoId'], album_score, False
                 if hit['videoType'] == OMV:
                     twin = ytm_counterpart(hit['videoId'])
                     if twin and twin['videoId'] not in deny \
+                            and (not twin.get('title') or _matches_track(twin['title'], card)) \
                             and abs((twin.get('duration_seconds') or duration) - duration) <= DURATION_TOLERANCE_S:
                         return twin['videoId'], album_score, False
+                    if hit['videoId'] not in deny and abs(hit['duration'] - duration) <= 1:
+                        fallback = hit['videoId']
     main_artist = fold(card['artist']['name'])
     for hit in ytm_search_songs(f'{card["artist"]["name"]} {card.get("title_short") or card["title"]}'):
         if hit.get('videoType') != ATV or not hit.get('videoId') or hit['videoId'] in deny:
@@ -124,17 +128,14 @@ def find_candidate(card, album, deny, alignment=None):
             continue
         if similarity(hit.get('title', ''), card['title']) < 0.9 \
                 or abs((hit.get('duration_seconds') or 0) - duration) > DURATION_TOLERANCE_S \
-                or not _versions_match(hit.get('title', ''), card['version']):
+                or not _matches_track(hit.get('title', ''), card):
             continue
         if 'isExplicit' in hit and bool(hit['isExplicit']) != bool(card.get('explicit_lyrics')):
             continue
         return hit['videoId'], 0.9, False
     # Last resort: the album's music-video stream, held to a 1 s duration match.
-    if mapping and card['id'] in positions and positions.index(card['id']) < len(mapping):
-        hit = mapping[positions.index(card['id'])]
-        if hit['videoType'] == OMV and hit['videoId'] not in deny \
-                and abs(hit['duration'] - duration) <= 1 and _versions_match(hit['title'], card['version']):
-            return hit['videoId'], album_score, True
+    if fallback:
+        return fallback, album_score, True
     raise AcquireError('no_ytm_track', f'{card["artist"]["name"]} - {card["title"]}')
 
 

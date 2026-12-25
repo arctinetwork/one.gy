@@ -42,7 +42,11 @@ class _StorageManagerNodes:
                 db.session.commit()
                 changes_since_commit = 0
 
-        all_file_ids = [fid for (fid,) in File.query.with_entities(File.id).all()]
+        # A remote node is only filled with files the remote backup policy allows.
+        files_query = File.query.with_entities(File.id)
+        if not is_local_node:
+            files_query = files_query.filter(_remote_backup_clause() == 1)
+        all_file_ids = [fid for (fid,) in files_query.all()]
         for fid in all_file_ids:
             if FileReplica.query.filter_by(file_id=fid, node_id=node.id).first():
                 continue

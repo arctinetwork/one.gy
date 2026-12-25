@@ -154,7 +154,7 @@
 
 <!-- Upload tray -->
 <div class="fx-uptray" id="fxUptray">
-  <div class="fx-uptray-head"><span class="fx-up-spin" id="fxUpSpin"></span><span id="fxUpTitle">Uploading</span><button type="button" id="fxUpClose" aria-label="Hide"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+  <div class="fx-uptray-head"><span class="fx-up-spin" id="fxUpSpin"></span><span id="fxUpTitle">Uploading</span><button type="button" id="fxUpClose" aria-label="Hide"><svg class="fx-up-fold" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><svg class="fx-up-hide" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
   <div class="fx-uptray-list" id="fxUpList"></div>
 </div>
 
@@ -164,7 +164,7 @@
 {% include 'partials/_preview_modal.html' %}
 
 <!-- New folder / rename modal -->
-<div class="rd-modal" id="fxNameModal" role="dialog" aria-modal="true" aria-hidden="true">
+<div class="rd-modal" id="fxNameModal" aria-labelledby="fxNameTitle" role="dialog" aria-modal="true" aria-hidden="true">
   <div class="rd-modal-overlay" data-rd-modal-close></div>
   <div class="rd-modal-panel">
     <div class="rd-modal-head"><h3 class="rd-h3" id="fxNameTitle">New folder</h3>
@@ -181,10 +181,10 @@
 </div>
 
 <!-- Move selection modal -->
-<div class="rd-modal" id="bulkMoveModal" role="dialog" aria-modal="true" aria-hidden="true">
+<div class="rd-modal" id="bulkMoveModal" aria-labelledby="fxMoveTitle" role="dialog" aria-modal="true" aria-hidden="true">
   <div class="rd-modal-overlay" data-move-close></div>
   <div class="rd-modal-panel">
-    <div class="rd-modal-head"><h3 class="rd-h3">Move selected items</h3>
+    <div class="rd-modal-head"><h3 class="rd-h3" id="fxMoveTitle">Move selected items</h3>
       <button class="rd-modal-close" type="button" data-move-close aria-label="Close"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
     </div>
     <div class="rd-modal-body">
@@ -200,6 +200,7 @@
 
 {% block scripts %}
 <script src="{{ versioned_static('crypto.js') }}" data-hljs="{{ versioned_static('vendor/highlight/highlight.min.js') }}" data-hljs-enhance="{{ versioned_static('vendor/highlight/hljs-enhance.js') }}" defer></script>
+<script src="{{ versioned_static('upload-session.js') }}" defer></script>
 <script src="{{ versioned_static('quick-unlock.js') }}" defer></script>
 <script src="{{ versioned_static('thumbnail-gen.js') }}" defer></script>
 <script src="{{ versioned_static('confirm-modal.js') }}" defer></script>

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -439,7 +440,10 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `onegy — End-to-end encrypted file sharing from the terminal
 
 Usage:
-  onegy upload <file>              Encrypt and upload a file
+  onegy upload [--guest | --account] [--to /Folder] <file>...
+                                   Encrypt and upload files: into your account when
+                                   signed in, else (or with --guest) as public links
+                                   that expire after 24 hours
   onegy download <url>             Download and decrypt from a share URL
   onegy version                    Print version info
   onegy daemon [flags]             Run the sync engine (ONE.GY Desktop, or a service;
@@ -455,6 +459,8 @@ Flags:
 
 Examples:
   onegy upload secret-doc.pdf
+  onegy upload --to /Backups/db dump.sql.gz
+  onegy upload --guest video.mp4
   onegy download "https://%s/f/abc123/file.pdf#passphrase=..."
   onegy download "https://%s/f/abc123/file.pdf#Ekfv1NU5di..."
 
@@ -553,13 +559,13 @@ func main() {
 
 	switch command {
 	case "upload":
-		if len(args) < 2 {
-			fmt.Fprintf(os.Stderr, "Error: missing file path\nUsage: onegy upload <file>\n")
-			os.Exit(1)
-		}
-		filePath := args[1]
-		if err := cmdUpload(filePath, insecure); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		if err := cmdUpload(args[1:], insecure); err != nil {
+			if !errors.Is(err, errUploadReported) {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			}
+			if errors.Is(err, errStopped) {
+				os.Exit(130)
+			}
 			os.Exit(1)
 		}
 

@@ -100,11 +100,89 @@ class _StorageManagerReplication:
                 f'replica synced-marking failed for {resource_type}/{resource_id} on node {node_id}: {e}'
             ) from e
 
+    def _is_local_node(self, node):
+        return node.node_type == 'local' or node.id == self._backend_state_snapshot()[2]
+
+    @staticmethod
+    def _settle_local_only_replica(replica, file_obj):
+        """Remote replica row of a file the remote backup policy keeps local: a
+        copy of the current content stays tracked for recovery, any other row is
+        dropped (never queued). The remote object itself is not touched; deleting
+        the file still targets every remote node. No commit."""
+        if replica is None:
+            return
+        if replica.status == 'synced' and file_obj is not None:
+            if isinstance(replica, FileReplica):
+                current = file_obj.payload_checksum
+            else:
+                current = file_obj.thumbnail_e2e_checksum if replica.thumb_type == 'e2e' else file_obj.thumbnail_checksum
+            if not replica.checksum or not current or replica.checksum == current:
+                return
+        db.session.delete(replica)
+
+    def _drop_local_only_replicas(self, max_bytes):
+        """_settle_local_only_replica for every file, so a file that became
+        local-only (limit lowered, guest rows from before the policy) leaves no
+        row that can never sync. Rows in transfer are settled by their result.
+        No commit; returns the number of rows dropped."""
+        node_ids = [n.id for n in StorageNode.query.all() if not self._is_local_node(n)]
+        if not node_ids:
+            return 0
+        dropped = 0
+        for model, current in (
+            (FileReplica, File.payload_checksum),
+            (ThumbnailReplica, db.case((ThumbnailReplica.thumb_type == 'e2e', File.thumbnail_e2e_checksum),
+                                       else_=File.thumbnail_checksum)),
+        ):
+            ids = [rid for (rid,) in db.session.query(model.id).join(File, File.id == model.file_id).filter(
+                model.node_id.in_(node_ids),
+                db.or_(
+                    model.status.in_(('pending', 'error', 'missing')),
+                    db.and_(model.status == 'synced', model.checksum != current),
+                ),
+                _remote_backup_clause(max_bytes) == 0,
+            ).all()]
+            for chunk in _in_chunks(ids):
+                dropped += model.query.filter(model.id.in_(chunk), model.status != 'syncing').delete(
+                    synchronize_session=False)
+        if dropped:
+            print(f'[REPLICATION] Dropped {dropped} remote replica row(s) of files kept on local disk only')
+        return dropped
+
+    def _remote_write_allowed(self, category, item_id, source_size=None):
+        """Remote backup policy, read in a fresh transaction right before a remote
+        write. source_size: actual bytes about to be sent, checked for E2EE
+        containers (File.size is not trusted alone there)."""
+        if category == 'notes':
+            return True
+        db.session.rollback()
+        file_obj = db.session.get(File, item_id.rsplit('.', 1)[0] if category == 'thumbnails' else item_id)
+        max_bytes = _remote_backup_max_bytes(fresh=True)
+        if _remote_backup_exclusion(file_obj, max_bytes):
+            return False
+        return not (category == 'files' and file_obj.is_e2e_encrypted and source_size is not None
+                    and source_size > _e2ee_container_size(max_bytes))
+
     def _mark_pending_replicas(self, resource_type, resource_id, exclude_node_id):
         try:
             nodes = StorageNode.query.all()
+            # An upload stores its payload before its File row exists: the policy
+            # cannot be decided yet, so the replication self-heal queues it.
+            file_obj = None
+            local_only = False
+            if resource_type != 'note':
+                file_obj = db.session.get(File, resource_id.split(':')[0].replace('.enc', ''))
+                local_only = _remote_backup_exclusion(file_obj) is not None
             for node in nodes:
                 if node.id == exclude_node_id:
+                    continue
+                if local_only and not self._is_local_node(node):
+                    if resource_type == 'file':
+                        query = FileReplica.query.filter_by(file_id=resource_id.replace('.enc', ''))
+                    else:
+                        fid, _, ttype = resource_id.partition(':')
+                        query = ThumbnailReplica.query.filter_by(file_id=fid, thumb_type=ttype or 'jpg')
+                    self._settle_local_only_replica(query.filter_by(node_id=node.id).first(), file_obj)
                     continue
                 if resource_type == 'file':
                     fid = resource_id.replace('.enc', '') if resource_id.endswith('.enc') else resource_id
@@ -187,6 +265,9 @@ class _StorageManagerReplication:
             ) from e
 
     def _all_remote_nodes_verified(self, category, item_id, remote_node_ids, thumb_type=None):
+        # Callers reclaim the local copy on True; a local-only file must keep it.
+        if category != 'notes' and _remote_backup_exclusion(db.session.get(File, item_id)):
+            return False
         backends, local_backend, _local_node_id, _version = self._backend_state_snapshot()
         expected_size = None
         expected_checksum = None
@@ -414,6 +495,8 @@ class _StorageManagerReplication:
             exhausted_error_thumbs = _sum('thumbnails', enabled_node_ids, lambda c: c['exhausted'])
             total_files = File.query.count()
             total_notes = Note.query.count()
+            backup_clause = _remote_backup_clause()
+            backup_files = File.query.filter(backup_clause == 1).count()
             # Count files that have data on at least one node (excludes files with missing data)
             # A 'missing' row only makes the object unreplicable when no other
             # replica of it is still synced.
@@ -422,6 +505,15 @@ class _StorageManagerReplication:
                 ~FileReplica.file_id.in_(db.session.query(FileReplica.file_id).filter(FileReplica.status == 'synced')),
             ).distinct().count()
             replicable_files = total_files - missing_f
+            # Remote nodes are only expected to hold files the remote backup policy
+            # allows, plus copies kept from before a file became local-only.
+            missing_backup_f = db.session.query(FileReplica.file_id).join(File, File.id == FileReplica.file_id).filter(
+                FileReplica.status == 'missing', backup_clause == 1,
+                ~FileReplica.file_id.in_(db.session.query(FileReplica.file_id).filter(FileReplica.status == 'synced')),
+            ).distinct().count()
+            retained_files = dict(db.session.query(FileReplica.node_id, db.func.count(FileReplica.id)).join(
+                File, File.id == FileReplica.file_id,
+            ).filter(FileReplica.status == 'synced', backup_clause == 0).group_by(FileReplica.node_id).all())
             missing_n = db.session.query(NoteReplica.note_id).filter(
                 NoteReplica.status == 'missing',
                 ~NoteReplica.note_id.in_(db.session.query(NoteReplica.note_id).filter(NoteReplica.status == 'synced')),
@@ -465,7 +557,9 @@ class _StorageManagerReplication:
                 per_node.append({
                     'node_id': node.id, 'name': node.name, 'type': node.node_type,
                     'status': node.status, 'sync_percent': round(pct, 1),
-                    'synced_files': synced_files, 'total_files': replicable_files,
+                    'synced_files': synced_files,
+                    'total_files': (replicable_files if self._is_local_node(node)
+                                    else backup_files - missing_backup_f + retained_files.get(node.id, 0)),
                     'pending_files': pending_f, 'error_files': error_f,
                     'missing_files': missing_files,
                     'synced_notes': synced_n, 'total_notes': replicable_notes,
@@ -569,7 +663,9 @@ class _StorageManagerReplication:
         surfaced this. `zero_copy_*` (no synced replica at all) is strictly worse
         and is broken out separately.
 
-        Only ENABLED nodes count, matching what replication will actually do."""
+        Only ENABLED nodes count, matching what replication will actually do.
+        Files the remote backup policy keeps on local disk have one copy by design
+        and are only reported when a tracked local node lost that copy too."""
         result = {
             'multi_node': False,
             'single_copy_files': 0, 'single_copy_notes': 0, 'single_copy_thumbnails': 0,
@@ -578,7 +674,8 @@ class _StorageManagerReplication:
             'single_copy_alert_after_seconds': self.SINGLE_COPY_ALERT_AFTER_SECONDS,
         }
         try:
-            enabled_node_ids = [n.id for n in StorageNode.query.filter_by(is_enabled=True).all()]
+            enabled_nodes = StorageNode.query.filter_by(is_enabled=True).all()
+            enabled_node_ids = [n.id for n in enabled_nodes]
             if len(enabled_node_ids) < 2:
                 # Single-node deployment: "one copy" is the configured topology,
                 # not a replication failure. Nothing to alert on.
@@ -592,8 +689,11 @@ class _StorageManagerReplication:
             result['single_copy_alert_after_seconds'] = alert_after
             cutoff = datetime.now(timezone.utc) - timedelta(seconds=int(alert_after))
 
+            backup_clause = _remote_backup_clause()
+            backup_file_ids = db.session.query(File.id).filter(backup_clause == 1)
             file_sub = db.session.query(FileReplica.file_id.label('rid')).filter(
                 FileReplica.status == 'synced',
+                FileReplica.file_id.in_(backup_file_ids),
                 FileReplica.node_id.in_(enabled_node_ids),
             ).group_by(FileReplica.file_id).having(
                 db.func.count(db.distinct(FileReplica.node_id)) < 2
@@ -604,7 +704,9 @@ class _StorageManagerReplication:
                 File.upload_time.isnot(None),
                 File.upload_time < cutoff,
             ).count()
+            local_tracked = any(self._is_local_node(n) for n in enabled_nodes)
             result['zero_copy_files'] = File.query.filter(
+                db.true() if local_tracked else backup_clause == 1,
                 ~File.id.in_(db.session.query(FileReplica.file_id).filter(
                     FileReplica.status == 'synced',
                     FileReplica.node_id.in_(enabled_node_ids),
@@ -634,6 +736,7 @@ class _StorageManagerReplication:
                 ThumbnailReplica.file_id, ThumbnailReplica.thumb_type
             ).filter(
                 ThumbnailReplica.status == 'synced',
+                ThumbnailReplica.file_id.in_(backup_file_ids),
                 ThumbnailReplica.node_id.in_(enabled_node_ids),
             ).group_by(ThumbnailReplica.file_id, ThumbnailReplica.thumb_type).having(
                 db.func.count(db.distinct(ThumbnailReplica.node_id)) < 2
@@ -865,6 +968,8 @@ class _StorageManagerReplication:
             if repair_hash == current:
                 try:
                     return repair_hash, True, bool(target_put(repair_path, repair_hash))
+                except _RemoteBackupIneligible:
+                    raise
                 except Exception as e:
                     print(f'[REPLICATION] Repair put failed for files/{item_id}: {e}')
         return put_checksum, False, None
@@ -891,7 +996,7 @@ class _StorageManagerReplication:
                                expected_version=None, expected_checksum=None):
         """Replicate a single file/note/thumbnail to a target node.
         Designed to be called from a thread pool for parallel replication.
-        Returns a dict with 'status' ('ok', 'error', 'missing'), 'node_id', and optional 'checksum'.
+        Returns a dict with 'status' ('ok', 'error', 'missing', 'ineligible', ...), 'node_id', and optional 'checksum'.
 
         When verify_checksum is True, the source file SHA-256 is computed locally and then
         passed to the target backend's put() for end-to-end verification:
@@ -926,6 +1031,11 @@ class _StorageManagerReplication:
                 return result
             expected_version, expected_checksum = _expected
 
+            remote_target = target_node_id != _local_node_id and not isinstance(target_backend, _LocalBackend)
+            # Checked before any hashing or download, and again right before each put.
+            if remote_target and not self._remote_write_allowed(category, item_id):
+                raise _RemoteBackupIneligible()
+
             # Determine the file identifier for disk operations
             if category == 'files':
                 disk_id = f'{item_id}.enc'
@@ -954,6 +1064,18 @@ class _StorageManagerReplication:
             # Returns True when the backend confirmed the object's checksum
             # end-to-end; False when the write was accepted on size-only.
             def _target_put(src_path, put_hash=None):
+                if not remote_target or category == 'notes':
+                    return _put_bytes(src_path, put_hash)
+                # Hold the source inode open and send exactly that one: a rewrite
+                # commits its File row before it swaps the payload in, so the row
+                # read after this open covers the bytes even if the path changes.
+                with open(src_path, 'rb') as pinned:
+                    if not self._remote_write_allowed(category, item_id, os.fstat(pinned.fileno()).st_size):
+                        raise _RemoteBackupIneligible()
+                    pinned_path = f'/proc/self/fd/{pinned.fileno()}'
+                    return _put_bytes(pinned_path if os.path.exists(pinned_path) else src_path, put_hash)
+
+            def _put_bytes(src_path, put_hash):
                 # put_hash: hash of the bytes in src_path when they differ from
                 # the cycle's source (the stale-put repair re-uploads newer bytes).
                 expected_hash = put_hash if put_hash is not None else source_checksum
@@ -1158,6 +1280,8 @@ class _StorageManagerReplication:
                     result['size_bytes'] = os.path.getsize(source_path) if source_path and os.path.isfile(source_path) else (os.path.getsize(tmp_path) if tmp_path and os.path.isfile(tmp_path) else None)
                     result['status'] = 'ok'
                     return result
+                except _RemoteBackupIneligible:
+                    raise
                 except Exception as src_err:
                     import errno as _errno
                     if isinstance(src_err, OSError) and src_err.errno == _errno.ENOENT:
@@ -1179,6 +1303,10 @@ class _StorageManagerReplication:
 
             # All sources failed
             result['status'] = 'error'
+            return result
+        except _RemoteBackupIneligible:
+            result['status'] = 'ineligible'
+            result['error'] = f'KEPT ON LOCAL DISK ONLY BY THE REMOTE BACKUP POLICY: {category}/{item_id}'
             return result
         except Exception as e:
             result['error'] = str(e)

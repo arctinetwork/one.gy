@@ -3,7 +3,7 @@
 // screenshots: load mock-core.js, then this file, before src/ui/index.html
 // (or src/ui/popover.html: window.onegyTray opens it like the tray does).
 // URL hash flags (comma separated): signed-out (sign-in / setup flow), static
-// (no live ticks), busy (a sync uploading hundreds of small files, fast), light (light theme), empty (no syncs yet), user=<name> (website user the panel
+// (no live ticks), busy (a sync uploading hundreds of small files, fast), light (light theme), empty (no syncs yet), large (the picked files include some too large for remote backup), user=<name> (website user the panel
 // opens for, default alice; user= for none, as when the app opens it),
 // screen=<syncs|transfers|issues|settings|general|account|security|updates|about>.
 (function () {
@@ -63,7 +63,7 @@
     },
     probeServer: (url) => ok({ ok: true, origin: url, message: 'Server supports desktop sync.' }),
     pickFolder: () => ok('/srv/alice/Projects'),
-    pickFiles: () => ok(['/srv/alice/Desktop/slides.pdf']),
+    pickFiles: () => ok(['/srv/alice/Desktop/slides.pdf', ...(flags.has('large') ? ['/srv/alice/disk.iso', '/srv/alice/other.iso'] : [])]),
     openPath: () => ok(true),
     openExternal: () => ok(true),
     openSite: (p) => { window.OnegyStubLog.push(['openSite', p]); return ok(true); },

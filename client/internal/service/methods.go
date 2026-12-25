@@ -269,7 +269,10 @@ func (s *Service) register() {
 	h("issues.resolve", unlocked(s.issuesResolve))
 	h("issues.resolveAll", unlocked(s.issuesResolveAll))
 
+	h("manual.check", unlocked(s.manualCheck))
 	h("manual.upload", unlocked(s.manualUpload))
+	h("manual.ack", s.manualAck)
+	h("manual.discard", unlocked(s.manualDiscard))
 	h("manual.download", unlocked(s.manualDownload))
 	h("activity.recent", s.activityRecent)
 	// File manager extensions call files.status without ipc.hello (read-only).

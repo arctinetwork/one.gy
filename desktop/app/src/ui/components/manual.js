@@ -1,9 +1,26 @@
 // Manual (non-sync) uploads and downloads, started from the tray or the
 // Transfers screen. Settings > Folders can preset the one.gy folder for tray
 // uploads and the local folder for downloads.
+import { h } from './dom.js';
+import { confirmDialog } from './dialog.js';
+import { localOnlyNote } from './format.js';
 import { pickRemote } from './tree-picker.js';
 import { toast, toastError } from './toast.js';
 import { rpc, bridge, store } from '../store.js';
+
+// Files too large for the server's remote backup are uploaded only after a yes.
+// The engine knows the limit and which files are over it (manual.check).
+async function confirmLocalOnly(paths) {
+  const check = await rpc('manual.check', { paths });
+  const local = check.files.filter((f) => f.local_only);
+  if (!local.length) return true;
+  return confirmDialog({
+    title: local.length === 1 ? local[0].name : `${local.length} files`,
+    message: localOnlyNote(check.remote_backup_max_bytes),
+    confirmLabel: 'Upload anyway',
+    extra: local.length > 1 ? h('ul', { class: 'dk-confirm-list', tabindex: '0', 'aria-label': 'Local only files' }, local.map((f) => h('li', null, f.name))) : null,
+  });
+}
 
 // useDefault: take Settings > Folders' upload folder when one is set (tray).
 export async function manualUpload(paths, { useDefault = false } = {}) {
@@ -13,6 +30,7 @@ export async function manualUpload(paths, { useDefault = false } = {}) {
     const preset = useDefault && store.app && store.app.default_upload_folder;
     const target = preset || await pickRemote({ title: `Upload ${files.length === 1 ? '1 file' : `${files.length} files`} to…`, confirmLabel: 'Upload here' });
     if (!target) return;
+    if (!await confirmLocalOnly(files)) return;
     const res = await rpc('manual.upload', { paths: files, remote_folder_id: target.id });
     const n = res.transfer_ids.length;
     toast(`${n} upload${n === 1 ? '' : 's'} queued${preset ? ` to one.gy${target.path === '/' ? '' : target.path}` : ''}`, 'success');

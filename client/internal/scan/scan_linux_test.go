@@ -126,18 +126,34 @@ func TestScanHashCache(t *testing.T) {
 	if opened["a"] != 1 || opened["b"] != 1 {
 		t.Fatalf("unchanged files re-hashed: %v", opened)
 	}
-	os.Rename(filepath.Join(root, "d", "b"), filepath.Join(root, "c"))
+	// Moving the containing folder preserves the file's ctime, so its
+	// cached hash is still reusable by file ID under the new path.
+	if err := os.Rename(filepath.Join(root, "d"), filepath.Join(root, "e")); err != nil {
+		t.Fatal(err)
+	}
 	write(t, root, "a", "changed")
 	tr := scan()
-	if opened["a"] != 2 || opened["c"] != 0 {
+	if opened["a"] != 2 || opened["b"] != 1 {
 		t.Fatalf("changed file not re-hashed or moved file re-hashed: %v", opened)
 	}
-	if tr.Entries["c"].SHA256 != sum("two") || tr.Entries["a"].SHA256 != sum("changed") {
+	if tr.Entries["e/b"].SHA256 != sum("two") || tr.Entries["a"].SHA256 != sum("changed") {
 		t.Fatal("hashes")
 	}
 	c, _ := db.LoadLocalCache(ctx, "s")
-	if c["d/b"] != nil || c["c"] == nil || len(c) != 2 {
+	if c["d/b"] != nil || c["e/b"] == nil || len(c) != 2 {
 		t.Fatalf("cache rows %v", c)
+	}
+	// A direct rename can change ctime, unlike moving the parent directory.
+	if err := os.Rename(filepath.Join(root, "e", "b"), filepath.Join(root, "c")); err != nil {
+		t.Fatal(err)
+	}
+	moved := scan().Entries["c"]
+	if moved == nil || moved.SHA256 != sum("two") || (opened["c"] == 1) != (moved.CtimeNs != c["e/b"].CtimeNs) {
+		t.Fatalf("direct rename: %+v, opened %v", moved, opened)
+	}
+	c, _ = db.LoadLocalCache(ctx, "s")
+	if c["e/b"] != nil || c["c"] == nil || len(c) != 2 {
+		t.Fatalf("cache rows after rename %v", c)
 	}
 	// Rewritten with the same size and mtime right after it was hashed:
 	// the cache entry is racy and the file is hashed again.

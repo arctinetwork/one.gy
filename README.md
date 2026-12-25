@@ -77,8 +77,8 @@ Encrypted on your machine.
 <td valign="top">
 
 **⌨️ CLI and API**<br>
-`onegy` encrypts locally, uploads and decrypts share links. A REST API with
-per-user keys covers the rest.
+`onegy` encrypts locally, uploads to your account or a public link, and
+decrypts share links. A REST API with per-user keys covers the rest.
 
 </td>
 </tr>
@@ -86,8 +86,8 @@ per-user keys covers the rest.
 <td valign="top">
 
 **🛟 Replication**<br>
-Mirror every file to S3-compatible or SSH storage nodes, checksum-verified
-and scrubbed for integrity.
+Mirror account files up to 5 GiB to S3-compatible or SSH storage nodes,
+checksum-verified and scrubbed for integrity.
 
 </td>
 <td valign="top">
@@ -138,6 +138,7 @@ split in two: one half signs you in, the other unlocks your keys.
 <img src=".github/assets/quickshare.png" alt="Quick share page: a drop zone with Short link and End-to-end toggles" width="100%">
 
 - **Quick share**: drop a file, get an expiring link. No account needed.
+  Guest files stay on your server and are never copied to a storage node.
 - **Share links** for any file or folder in your drive, with optional expiry,
   download limit and password.
 - The decryption key lives in the link fragment (`#…`), which browsers never
@@ -185,7 +186,19 @@ computer in sync, encrypted with the same keys as the website.
 
 The **`onegy` CLI** for Linux and macOS is served by your own instance. It
 encrypts before it uploads, decrypts any share link it downloads, and installs
-only updates signed with your instance's release key. See `/docs` on your server.
+only updates signed with your instance's release key.
+
+| Command | Result |
+|---|---|
+| `onegy upload <file>` | Signed in: a private file in `/CLI uploads`. Signed out: a public link that expires after 1 day. |
+| `onegy upload --guest <file>` | Always a temporary public link. Use this in scripts that need a link. |
+| `onegy upload --account <file>` | Your account, or an error when signed out. |
+| `onegy upload --to /Folder <file>` | That folder in your account; missing folders are created. |
+
+Account uploads and folder sync need the sync engine (`onegy daemon`), which
+runs on Linux and Windows; the Windows binary comes with the desktop app. There
+is no engine for macOS yet, so the macOS CLI makes public links and downloads
+only. See `/docs` on your server.
 
 <br clear="right">
 
@@ -196,7 +209,9 @@ only updates signed with your instance's release key. See `/docs` on your server
 - An admin console for accounts, storage, notifications, feedback and
   statistics.
 - Storage nodes on **S3-compatible** services (Backblaze B2, AWS, MinIO…) or
-  over **SSH**, with background replication and integrity scrubs.
+  over **SSH**, with background replication and integrity scrubs. Account files
+  over 5 GiB, or over a lower limit you set (0 turns copies off), stay on the
+  server's own disk only.
 - Feature flags and limits change at runtime, no restart needed.
 - Light and dark themes.
 
@@ -250,6 +265,8 @@ Open `https://<your-domain>/register` and register immediately after setup. **Th
 - `.env` holds secrets and per-deployment settings. Every variable is documented in `.env.example`.
 - Feature flags and tunables can be changed at runtime in the admin UI. These DB settings override the `.env` defaults.
 - Behind a reverse proxy, set `TRUSTED_PROXY_HOPS` to the number of proxies and `TRUSTED_PROXY_IPS` to their addresses or CIDRs (comma-separated). `X-Forwarded-*` headers are then honoured only from those peers. Bind to `127.0.0.1` when the proxy runs on the same machine; otherwise firewall `WEB_PORT` so clients cannot bypass the proxy and forge `X-Forwarded-For`.
+- Upload limits: the admin settings cap one file for accounts and for guests separately, up to 100 GiB of original size each. Files that large are sent in parts. `MAX_SIZE_GB` (default 10) limits only a single request, such as a `curl` upload or the API; guests never get more than 10 GiB in one request. Storage allowances per account, a total for guest files and a free-disk reserve apply on top.
+- Files kept on the server only (guest files, and account files over the remote copy limit) are not on any storage node. Plan disk space and your own backup for them.
 - Music library: set `MUSIC_LIBRARY_PATH` (default `<home>/music`). Keep it outside the app folder.
 - User data lives in `uploads/`, `thumbnails/` and `notes/` in the app folder. Storage nodes are added in the admin UI.
 

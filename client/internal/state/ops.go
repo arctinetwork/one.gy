@@ -346,22 +346,30 @@ func SyncedAt(tx *sql.Tx, syncID, relPath string) (*SyncedRow, error) {
 	return &r, nil
 }
 
+// SubtreeEntry holds the synced file attributes and the last scan's change time.
+type SubtreeEntry struct {
+	Kind                   string
+	Size, MtimeNs, CtimeNs int64
+}
+
 // SyncedSubtree returns the rows at and below relPath, keyed by path.
-func (s *DB) SyncedSubtree(ctx context.Context, syncID, relPath string) (map[string]*SyncedRow, error) {
-	rows, err := s.QueryContext(ctx, `SELECT `+syncedCols+` FROM synced WHERE sync_id = ? AND (rel_path = ? OR `+below+`)`,
+func (s *DB) SyncedSubtree(ctx context.Context, syncID, relPath string) (map[string]*SubtreeEntry, error) {
+	rows, err := s.QueryContext(ctx, `SELECT rel_path, kind, size, mtime_ns,
+		coalesce((SELECT ctime_ns FROM local_cache WHERE sync_id = synced.sync_id AND rel_path = synced.rel_path), 0)
+		FROM synced WHERE sync_id = ? AND (rel_path = ? OR `+below+`)`,
 		syncID, relPath, relPath, relPath)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]*SyncedRow{}
+	out := map[string]*SubtreeEntry{}
 	for rows.Next() {
-		var r SyncedRow
-		if err := rows.Scan(&r.SyncID, &r.RelPath, &r.Kind, &r.RemoteID, &r.LocalFID, &r.Size, &r.MtimeNs, &r.PlainSHA256,
-			&r.RemoteContentVersion, &r.RemoteChangeSeq, &r.Mode, &r.RemoteName, &r.E2EE); err != nil {
+		var path string
+		var r SubtreeEntry
+		if err := rows.Scan(&path, &r.Kind, &r.Size, &r.MtimeNs, &r.CtimeNs); err != nil {
 			return nil, err
 		}
-		out[r.RelPath] = &r
+		out[path] = &r
 	}
 	return out, rows.Err()
 }

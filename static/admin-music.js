@@ -628,13 +628,13 @@
       d.pending.forEach(function (x) { open[x.id] = true })
       Object.keys(req.picked).forEach(function (id) { if (!open[id]) delete req.picked[id] })
       paintRequests()
-    }).catch(function (err) { toast(err.message || 'COULD NOT LOAD REQUESTS', 'error') })
+    }).catch(function (err) { toast(err.message || 'Could not load requests', 'error') })
       .then(function () { req.loading = false })
   }
   function reqSave (input, url, body) {
     busy(input, true)
-    send('POST', url, body).then(function () { toast('SAVED', 'success') })
-      .catch(function (err) { toast(err.message || 'COULD NOT SAVE', 'error') })
+    send('POST', url, body).then(function () { toast('Saved', 'success') })
+      .catch(function (err) { toast(err.message || 'Could not save', 'error') })
       .then(function () { busy(input, false); loadRequests(true) })
   }
   function reqDecide (btn, ids, action) {
@@ -644,7 +644,7 @@
       if (!d.left) req.note = ''
       toast(H.num(d.done) + (action === 'approve' ? ' approved' : ' turned down') +
         (d.left ? ' · ' + H.num(d.left) + ' still waiting: the catalog is busy, try again in a minute' : ''), d.left ? 'error' : 'success')
-    }).catch(function (err) { toast(err.message || 'COULD NOT SAVE', 'error') })
+    }).catch(function (err) { toast(err.message || 'Could not save', 'error') })
       .then(function () { busy(btn, false); loadRequests(true) })
   }
   var wired = false
@@ -656,14 +656,14 @@
       if (!t || !t.closest('.mu-adm')) return
       if (t.hasAttribute('data-mr-override-add')) {
         var name = document.getElementById('muReqUser'), level = document.getElementById('muReqUserLevel')
-        if (!name || !name.value.trim()) { toast('ENTER A USERNAME', 'error'); return }
+        if (!name || !name.value.trim()) { toast('Enter a username', 'error'); return }
         reqSave(t, '/admin/api/music/users/request-level', { username: name.value.trim(), level: level.value })
         return
       }
       var action = t.getAttribute('data-mr-decide') || t.getAttribute('data-mr-bulk')
       var ids = t.hasAttribute('data-mr-decide') ? [Number(t.getAttribute('data-id'))]
         : Object.keys(req.picked).filter(function (id) { return req.picked[id] }).map(Number)
-      if (!ids.length) { toast('SELECT AT LEAST ONE REQUEST', 'error'); return }
+      if (!ids.length) { toast('Select at least one request', 'error'); return }
       reqDecide(t, ids, action)
     })
     document.addEventListener('change', function (e) {

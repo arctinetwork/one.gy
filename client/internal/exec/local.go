@@ -81,7 +81,12 @@ func (x *Executor) moveLocal(ctx context.Context, j *job) error {
 			return err
 		}
 		if !srcOK {
-			if done, err := x.matches(o.Path, o.Local); err != nil || !done {
+			if o.Local == nil {
+				return ErrSuperseded
+			}
+			moved := *o.Local
+			moved.CtimeNs = 0 // our own rename changes ctime before the journal is updated
+			if done, err := x.matches(o.Path, &moved); err != nil || !done {
 				return orSuperseded(err)
 			}
 		} else {
@@ -234,7 +239,8 @@ func (x *Executor) subtreeSynced(ctx context.Context, o reconcile.Op) error {
 		if (r.Kind == "folder") != (in.Kind == localfs.KindDir) {
 			return ErrSuperseded
 		}
-		if in.Kind == localfs.KindFile && (in.Size != r.Size || !localfs.SameMtime(in.MtimeNs, r.MtimeNs, x.s.FSKind)) {
+		if in.Kind == localfs.KindFile && (in.Size != r.Size || (r.CtimeNs != 0 && in.CtimeNs != r.CtimeNs) ||
+			!localfs.SameMtime(in.MtimeNs, r.MtimeNs, x.s.FSKind)) {
 			return ErrSuperseded
 		}
 		return nil

@@ -282,6 +282,19 @@ def rollback_reserved_download(file_id, reservation=None):
         db.session.rollback()
         print(f'[DOWNLOAD] Failed to roll back reserved download for {file_id}: {e}')
 
+def _record_completed_downloads(count):
+    """Count delivery, not reservations: an aborted stream can cross a snapshot boundary."""
+    try:
+        updated = DownloadTotal.query.filter_by(id=1).update(
+            {DownloadTotal.completed: DownloadTotal.completed + count}, synchronize_session=False)
+        if not updated:  # Fresh database created by the DEV purge command.
+            db.session.add(DownloadTotal(id=1, completed=count))
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        print(f'[DOWNLOAD] Failed to record {count} completed download(s): {e}')
+
+
 def finalize_reserved_download(file_id, completed):
     """Finalize a download slot reserved by check_and_increment_download when a
     streaming response closes.
@@ -297,6 +310,8 @@ def finalize_reserved_download(file_id, completed):
 
     Pre-delivery/server-side exclusions must use rollback_reserved_download()
     instead so they never consume a limited link."""
+    if completed:
+        _record_completed_downloads(1)
     try:
         file = db.session.get(File, file_id)
         if not file:

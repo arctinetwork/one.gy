@@ -334,7 +334,7 @@
       _autoplaySaving = false
       _autoplaySeq++
       _applyAutoplay(!sent)
-      if (typeof showToast === 'function') showToast('COULD NOT SAVE AUTOPLAY', 'error')
+      if (typeof showToast === 'function') showToast('Could not save autoplay', 'error')
     })
   }
 

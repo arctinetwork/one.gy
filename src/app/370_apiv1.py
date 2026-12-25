@@ -247,6 +247,9 @@ def apiv1_upload():
                 return jsonify(_api_upload_payload(_existing_upload)), 200
 
         remaining_bytes = max(int(user.storage_limit_gb * 1024 * 1024 * 1024) - user.get_storage_used(), 0)
+        account_limit = _account_oneshot_max_bytes(False)
+        if _multipart_body_exceeds(account_limit):
+            return jsonify({'error': f'File too large. The limit is {account_limit / 1024 ** 3:.1f} GB.'}), 413
         if _multipart_body_exceeds(remaining_bytes):
             return jsonify({'error': f'Storage limit exceeded. You have {user.get_storage_remaining_gb():.2f}GB remaining.'}), 413
         # AUDIT FIX S2: bound the multipart parser to the user's remaining quota
@@ -334,6 +337,8 @@ def apiv1_upload():
 
         if total_files == 0:
             return jsonify({'error': 'No valid files'}), 400
+        if total_size > account_limit:
+            return jsonify({'error': f'File too large. The limit is {account_limit / 1024 ** 3:.1f} GB.'}), 413
 
         # --- I/O OUTSIDE the quota lock: ZIP, Fernet encrypt, publish to storage ---
         # No quota check yet: the body was capped to the remaining quota before

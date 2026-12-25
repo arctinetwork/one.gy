@@ -417,7 +417,7 @@ func (r *Runner) applyActions(ctx context.Context, x *exec.Executor, in *reconci
 }
 
 func expectOf(e *scan.Entry) *reconcile.Expect {
-	x := &reconcile.Expect{Kind: e.Kind, ID: e.ID, Size: e.Size, MtimeNs: e.MtimeNs}
+	x := &reconcile.Expect{Kind: e.Kind, ID: e.ID, Size: e.Size, MtimeNs: e.MtimeNs, CtimeNs: e.CtimeNs}
 	if e.Kind == localfs.KindDir {
 		x.Size, x.MtimeNs = 0, 0
 	}

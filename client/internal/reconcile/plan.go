@@ -17,7 +17,7 @@ type run struct {
 	k     caps
 	names localfs.Names
 	local *scan.Tree
-	first bool // no base rows yet: Config.Initial applies
+	first bool // Config.Initial still applies
 
 	base       []*state.SyncedRow
 	baseByID   map[string]*state.SyncedRow
@@ -122,7 +122,7 @@ func kindOf(s string) localfs.Kind {
 }
 
 func expect(e *scan.Entry) *Expect {
-	x := &Expect{Kind: e.Kind, ID: e.ID, Size: e.Size, MtimeNs: e.MtimeNs}
+	x := &Expect{Kind: e.Kind, ID: e.ID, Size: e.Size, MtimeNs: e.MtimeNs, CtimeNs: e.CtimeNs}
 	if e.Kind == localfs.KindDir {
 		x.Size, x.MtimeNs = 0, 0 // folders: kind and id only
 	}
@@ -153,7 +153,7 @@ func Reconcile(in *Input) *Plan {
 	case len(in.Local.Entries) == 0 && len(in.Local.Stalled) == 0 && len(in.Base) > cfg.MassDeleteCount:
 		return &Plan{Issues: []Issue{{Kind: "root_missing", Message: "The local folder is empty although it was synced. Is the drive connected?", Actions: []string{"retry", "remove_sync"}}}}
 	}
-	r := &run{cfg: &cfg, k: capsOf(&cfg), names: localfs.NamesFor(cfg.FSKind), local: in.Local, first: len(in.Base) == 0,
+	r := &run{cfg: &cfg, k: capsOf(&cfg), names: localfs.NamesFor(cfg.FSKind), local: in.Local, first: !cfg.Initialized && len(in.Base) == 0,
 		trashed: in.Remote.Trashed, goneLocal: map[string]bool{}, base: in.Base, baseByID: map[string]*state.SyncedRow{}, baseByPath: map[string]*state.SyncedRow{},
 		kids: map[string][]*RemoteNode{}, remote: map[string]*rnode{}, remoteStalled: map[string]bool{}, roPaths: map[string]bool{},
 		localKeys: map[string][]string{}, claimedLocal: map[string]bool{}, claimedRemote: map[string]bool{},

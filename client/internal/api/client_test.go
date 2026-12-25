@@ -345,7 +345,7 @@ func TestUploads(t *testing.T) {
 	if st, err := c.SessionStatus(ctx, "s1"); err != nil || len(st.PartsReceived) != 1 {
 		t.Fatal(st, err)
 	}
-	if n, existing, err := c.CompleteSession(ctx, "s1", "", ""); err != nil || existing || n.IDString() != "u10" {
+	if s, err := c.CompleteSession(ctx, "s1", nil); err != nil || s.State != SessionCommitted || s.Node.IDString() != "u10" {
 		t.Fatal(n, err)
 	}
 	if err := c.AbortSession(ctx, "s1"); err != nil {

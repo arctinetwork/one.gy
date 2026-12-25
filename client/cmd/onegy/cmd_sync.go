@@ -13,9 +13,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/tifuck/one.gy/client/internal/config"
@@ -56,43 +56,8 @@ func readLine(prompt string) (string, error) {
 	return strings.TrimRight(line, "\r\n"), nil
 }
 
-type cliArgs struct {
-	pos   []string
-	flags map[string]string
-}
-
-// parseArgs takes --name value / --name=value (valued) and --name (bools)
-// anywhere among the positional arguments.
-func parseArgs(args []string, valued, bools []string) (cliArgs, error) {
-	a := cliArgs{flags: map[string]string{}}
-	valued = append(valued, "state-dir", "socket")
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if !strings.HasPrefix(arg, "--") {
-			a.pos = append(a.pos, arg)
-			continue
-		}
-		name, val, has := strings.Cut(arg[2:], "=")
-		switch {
-		case slices.Contains(bools, name) && !has:
-			a.flags[name] = "1"
-		case slices.Contains(valued, name):
-			if !has {
-				if i+1 >= len(args) {
-					return a, fmt.Errorf("--%s needs a value", name)
-				}
-				i++
-				val = args[i]
-			}
-			a.flags[name] = val
-		default:
-			return a, fmt.Errorf("unknown flag --%s", name)
-		}
-	}
-	return a, nil
-}
-
 type engineError struct {
+	Code    int    `json:"code"`
 	Message string `json:"message"`
 	Data    struct {
 		Code   string `json:"code"`
@@ -124,13 +89,9 @@ func errCode(err error) string {
 type engine struct{ socket, key string }
 
 func openEngine(a cliArgs) (engine, error) {
-	dir := a.flags["state-dir"]
-	if dir == "" {
-		d, err := config.DefaultStateDir()
-		if err != nil {
-			return engine{}, err
-		}
-		dir = d
+	dir, err := stateDir(a)
+	if err != nil {
+		return engine{}, err
 	}
 	e := engine{socket: a.flags["socket"], key: config.HelloKey(dir)}
 	if e.socket == "" {
@@ -139,19 +100,39 @@ func openEngine(a cliArgs) (engine, error) {
 	return e, nil
 }
 
-// call runs one IPC method and decodes its result into out (nil = ignore).
-func (e engine) call(method string, params, out any) error {
+// engineConn is one verified connection to the engine.
+type engineConn struct {
+	c net.Conn
+	r *bufio.Reader
+}
+
+func (e engine) open() (*engineConn, error) {
 	c, r, err := ipc.DialEngine(e.socket, e.key)
 	if err != nil {
-		return fmt.Errorf("the sync engine is not running or could not be verified (%v); start it with `onegy daemon --secrets-file` or its service", err)
+		return nil, fmt.Errorf("the sync engine is not running or could not be verified (%v); start it with `onegy daemon --secrets-file` or its service", err)
 	}
-	defer c.Close()
-	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-	if _, err := c.Write(append(req, '\n')); err != nil {
+	return &engineConn{c, r}, nil
+}
+
+func (e *engineConn) close() { e.c.Close() }
+
+// call runs one IPC method and decodes its result into out (nil = ignore).
+func (e engine) call(method string, params, out any) error {
+	c, err := e.open()
+	if err != nil {
 		return err
 	}
+	defer c.close()
+	return c.call(method, params, out)
+}
+
+func (e *engineConn) call(method string, params, out any) error {
+	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	if _, err := e.c.Write(append(req, '\n')); err != nil {
+		return fmt.Errorf("the sync engine closed the connection: %w", err)
+	}
 	for {
-		line, err := r.ReadBytes('\n')
+		line, err := e.r.ReadBytes('\n')
 		if err != nil {
 			return fmt.Errorf("the sync engine closed the connection: %w", err)
 		}
@@ -178,6 +159,8 @@ type accountStatus struct {
 	Locked       bool   `json:"locked"`
 	FullKeys     bool   `json:"full_keys"`
 	AppLocked    bool   `json:"app_locked"`
+	LockEnabled  bool   `json:"lock_enabled"`
+	Revoked      bool   `json:"revoked"`
 	Server       string `json:"server"`
 	Username     string `json:"username"`
 	DeviceName   string `json:"device_name"`
@@ -308,6 +291,9 @@ func cmdStatus(e engine) error {
 		return err
 	}
 	if !st.SignedIn {
+		if st.Revoked {
+			fmt.Println("This computer was removed from the account on one.gy.")
+		}
 		fmt.Println("Not signed in. Run `onegy login`.")
 		return nil
 	}

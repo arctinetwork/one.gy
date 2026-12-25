@@ -69,6 +69,13 @@
       addTransfer({ id: 't_6', sync_id: 's_work', direction: 'down', path: 'budget.xlsx', size: 88064, done: 0, bps: 0, state: 'failed', error: 'The file changed on one.gy while downloading. It will be retried.' });
     }
 
+    if (o.signedIn) {
+      ['size', 'pending', 'backed_up', 'failed', 'unavailable'].forEach((status, i) => addTransfer({
+        id: `t_${10 + i}`, sync_id: null, direction: 'up', path: `upload-${status}.zip`, size: 5e6, done: 5e6, bps: 0, state: 'done', manual: true, finished_at: iso(300000 + i * 60000),
+        result: { file_id: `f-${10 + i}`, folder_id: null, path: `/upload-${status}.zip`, backup_status: status },
+      }));
+    }
+
     const issues = new Map();
     const addIssue = (i) => issues.set(i.id, Object.assign({ created_at: iso(600000), local: null, remote: null }, i));
     if (o.signedIn) {
@@ -156,6 +163,10 @@
       if (!s) fail('not_found', 'No such sync.');
       return s;
     }
+    // Uploads have no real files: an .iso is just over the backup limit, a .img exactly at it.
+    const BACKUP_MAX = o.backupMax === undefined ? 5 * 1024 ** 3 : o.backupMax;
+    const baseOf = (path) => String(path).split(/[\\/]/).pop();
+    const mockSize = (path) => (/\.iso$/.test(path) ? 5 * 1024 ** 3 + 1 : /\.img$/.test(path) ? 5 * 1024 ** 3 : 5e6);
     const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => k in obj).map((k) => [k, obj[k]]));
 
     const methods = {
@@ -371,11 +382,20 @@
         }
         return JSON.parse(JSON.stringify(settings));
       },
+      'manual.check': (p) => {
+        needSignedIn();
+        return {
+          files: (p.paths || []).map((path) => ({
+            path, name: baseOf(path), size: mockSize(path), local_only: mockSize(path) > BACKUP_MAX,
+          })),
+          remote_backup_max_bytes: BACKUP_MAX,
+        };
+      },
       'manual.upload': (p) => {
         needSignedIn();
         const ids = (p.paths || []).map((path) => {
           const id = `t_${nextId++}`;
-          addTransfer({ id, sync_id: null, direction: 'up', path: String(path).split(/[\\/]/).pop(), size: 5e6, done: 0, bps: 0, state: 'queued', manual: true });
+          addTransfer({ id, sync_id: null, direction: 'up', path: baseOf(path), size: mockSize(path), done: 0, bps: 0, state: 'queued', manual: true });
           emit('transfer', transfers.get(id));
           return id;
         });
@@ -409,6 +429,9 @@
           t.phase = '';
           t.bps = 0;
           t.finished_at = iso(0);
+          if (t.manual && t.direction === 'up') {
+            t.result = { file_id: `f-${t.id}`, folder_id: null, path: `/${t.path}`, backup_status: t.size > BACKUP_MAX ? 'size' : 'pending' };
+          }
           emit('activity', { at: t.finished_at, sync_id: t.sync_id, action: t.direction === 'up' ? 'Uploaded' : 'Downloaded', path: t.path });
           if (t.size > 50e6) emit('notify', { title: 'Transfer finished', body: t.path, kind: 'transfer' });
         } else {

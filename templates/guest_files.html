@@ -16,7 +16,7 @@
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" id="csrf_token"/>
   <header class="rd-page-head">
     <h1 class="rd-page-title">Your uploads</h1>
-    <p class="rd-page-sub">Temporary uploads from this browser session. They are removed when they expire.</p>
+    <p class="rd-page-sub">Temporary uploads from this browser session. They are removed when they expire and are never backed up: keep your own copy.</p>
     {% if allow_temp_uploads %}
     <div class="rd-page-actions">
       <a href="{{ url_for('share') }}" class="rd-btn rd-btn-primary">

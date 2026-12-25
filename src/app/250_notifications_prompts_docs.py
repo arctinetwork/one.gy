@@ -226,8 +226,13 @@ def api_notifications_dismiss(notif_id):
 
 @app.route('/docs')
 def docs():
-    temp_max = get_float_setting('temp_max_gb')
-    return render_template('docs.html', domain=domain, max_size_gb=max_gb, temp_max_gb=temp_max)
+    # One request body (multipart) and one file sent in parts have separate caps.
+    account_max = _upload_setting_gb('account_upload_max_gb')
+    return render_template('docs.html', domain=domain,
+                           account_request_gb=min(max_gb, account_max), guest_request_gb=_guest_oneshot_max_gb(),
+                           account_max_gb=account_max, guest_max_gb=_upload_setting_gb('temp_max_gb'),
+                           remote_backup_gb=_remote_backup_max_bytes() / 1024 ** 3,
+                           allow_desktop_sync=get_setting('allow_desktop_sync'))
 
 @app.route('/prompts')
 def prompts_page():

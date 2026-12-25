@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"path"
 	"sort"
@@ -28,8 +29,9 @@ type session struct {
 	sha          string
 	header       []byte
 	parts        map[int][]byte
-	state        string // open | committed | aborted
+	state        string // open | finalizing | committed | aborted
 	fileID       string
+	polls        int // status requests until a finalizing session commits
 }
 
 func (s *Server) syncRoute(w http.ResponseWriter, r *http.Request) {
@@ -51,14 +53,35 @@ func (s *Server) syncRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		switch {
 		case len(parts) == 2 && r.Method == "GET":
-			writeJSON(w, 200, sess.body())
+			if sess.state == "finalizing" {
+				if sess.polls--; sess.polls <= 0 {
+					s.finalize(&lostWriter{h: http.Header{}}, sess)
+				}
+			}
+			b := sess.body()
+			if sess.state == "committed" && !s.OldUploads {
+				b["node"] = s.withBackup(s.files[sess.fileID])
+			}
+			writeJSON(w, 200, b)
 		case len(parts) == 2 && r.Method == "DELETE":
 			delete(s.sessions, sess.id)
 			w.WriteHeader(204)
 		case len(parts) == 4 && parts[2] == "parts" && r.Method == "PUT":
 			s.putPart(w, r, sess, parts[3])
 		case len(parts) == 3 && parts[2] == "complete" && r.Method == "POST":
-			s.complete(w, sess)
+			var in map[string]any
+			json.NewDecoder(r.Body).Decode(&in)
+			if sha, ok := in["cipher_sha256"].(string); ok && sess.sha == "" {
+				sess.sha = sha
+			}
+			if s.FinalizePolls > 0 && in["async"] == true && sess.state == "open" && len(sess.parts) == sess.chunks {
+				sess.state, sess.polls = "finalizing", s.FinalizePolls
+			}
+			if sess.state == "finalizing" {
+				writeJSON(w, 202, sess.body())
+				return
+			}
+			s.finalize(w, sess)
 		default:
 			fail(w, 404, "not_found")
 		}
@@ -73,7 +96,19 @@ func (sess *session) body() map[string]any {
 		got = append(got, i)
 	}
 	sort.Ints(got)
-	return map[string]any{"session_id": sess.id, "file_id": sess.fileID, "parts_received": got, "expires_at": "2099-01-01T00:00:00Z"}
+	return map[string]any{"session_id": sess.id, "file_id": sess.fileID, "parts_received": got, "expires_at": "2099-01-01T00:00:00Z", "state": sess.state, "error": nil}
+}
+
+func (s *Server) withBackup(n *api.Node) *api.Node {
+	if n == nil || s.OldUploads {
+		return n
+	}
+	c := *n
+	c.BackupStatus = "pending"
+	if remote := c.Size - e2ee.HeaderSize; remote > s.RemoteBackupMax+e2ee.FrameOverhead*int64(e2ee.ChunkCount(remote)) {
+		c.BackupStatus = "size"
+	}
+	return &c
 }
 
 func (s *Server) content(w http.ResponseWriter, r *http.Request, id string) {
@@ -154,10 +189,10 @@ func (s *Server) parseSpec(w http.ResponseWriter, f map[string]string) *spec {
 // existing answers a repeated upload_id.
 func (s *Server) existing(w http.ResponseWriter, uploadID string) bool {
 	id, ok := s.uploadIDs[uploadID]
-	if !ok || s.files[id] == nil {
+	if !ok || s.files[id] == nil || s.files[id].IsTrashed { // like the server: live files only
 		return false
 	}
-	writeJSON(w, 200, map[string]any{"existing": true, "node": s.files[id]})
+	writeJSON(w, 200, map[string]any{"existing": true, "node": s.withBackup(s.files[id])})
 	return true
 }
 
@@ -216,6 +251,10 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if f["cipher_sha256"] == "" && s.OldUploads {
+		fail(w, 400, "bad_request")
+		return
+	}
 	if s.parseSpec(w, f) == nil {
 		return
 	}
@@ -262,9 +301,9 @@ func (s *Server) putPart(w http.ResponseWriter, r *http.Request, sess *session, 
 	writeJSON(w, 200, sess.body())
 }
 
-func (s *Server) complete(w http.ResponseWriter, sess *session) {
+func (s *Server) finalize(w http.ResponseWriter, sess *session) {
 	if sess.state == "committed" {
-		writeJSON(w, 200, map[string]any{"existing": true, "node": s.files[sess.fileID]})
+		writeJSON(w, 200, map[string]any{"existing": true, "node": s.withBackup(s.files[sess.fileID])})
 		return
 	}
 	if s.existing(w, sess.uploadID) {
@@ -285,7 +324,7 @@ func (s *Server) complete(w http.ResponseWriter, sess *session) {
 		return
 	}
 	sum := sha256.Sum256(blob)
-	if int64(len(blob)) != sess.size || hex.EncodeToString(sum[:]) != sess.sha {
+	if int64(len(blob)) != sess.size || sess.sha != "" && hex.EncodeToString(sum[:]) != sess.sha {
 		sess.state = "aborted"
 		fail(w, 400, "bad_request")
 		return
@@ -349,7 +388,7 @@ func (s *Server) commit(w http.ResponseWriter, sp *spec, blob []byte) *api.Node 
 	s.blobs[n.IDString()] = blob
 	s.uploadIDs[f["upload_id"]] = n.IDString()
 	s.refreshLinks()
-	writeJSON(w, status, n)
+	writeJSON(w, status, s.withBackup(n))
 	return n
 }
 
@@ -364,6 +403,40 @@ func (s *Server) trackNonce(key, blob []byte) {
 		s.violations = append(s.violations, "base nonce reused under one file key")
 	}
 	s.nonces[k] = hex.EncodeToString(sum[:])
+}
+
+// OpenSessions returns the received part indexes of each open upload session.
+func (s *Server) OpenSessions() [][]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := [][]int{}
+	for _, sess := range s.sessions {
+		if sess.state == "open" || sess.state == "finalizing" {
+			out = append(out, sess.body()["parts_received"].([]int))
+		}
+	}
+	return out
+}
+
+// RequestCounts returns a copy of Requests.
+func (s *Server) RequestCounts() map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.Requests)
+}
+
+// HasMeta reports whether a file has encrypted meta.
+func (s *Server) HasMeta(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.files[id] != nil && s.files[id].EncryptedMeta != nil
+}
+
+// DropSessions expires every open session.
+func (s *Server) DropSessions() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions = map[string]*session{}
 }
 
 // NonceViolations lists (key, nonce) reuses seen in committed containers.
@@ -427,6 +500,21 @@ func (s *Server) mutate(w http.ResponseWriter, r *http.Request, kind, id, action
 			n.Name = str("name")
 		}
 	case "trash":
+		if kind == "folder" && in["if_empty"] == true {
+			fid, _ := strconv.ParseInt(id, 10, 64)
+			for _, child := range s.folders {
+				if !child.IsTrashed && child.ParentID != nil && *child.ParentID == fid {
+					failCurrent(w, 412, "precondition_failed", n)
+					return
+				}
+			}
+			for _, child := range s.files {
+				if !child.IsTrashed && child.FolderID != nil && *child.FolderID == fid {
+					failCurrent(w, 412, "precondition_failed", n)
+					return
+				}
+			}
+		}
 		s.setTrashed(kind, id, true, s.seq+1)
 		s.nextSeq()
 		s.refreshLinks()

@@ -2,8 +2,6 @@ package exec
 
 import (
 	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
 	"image"
 	"image/color"
 	_ "image/gif"
@@ -33,29 +31,28 @@ var thumbExts = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".gif
 // writeThumbnail stores the encrypted thumbnail of src at dst and returns
 // its nonce (b64), or "" when src is not a usable image. Best effort.
 func writeThumbnail(src string, size int64, key []byte, dst string) string {
-	if !thumbExts[strings.ToLower(filepath.Ext(src))] || size > thumbMaxSource || size == 0 {
+	thumb, nonce := sealThumbnail(src, size, key)
+	if thumb == nil || os.WriteFile(dst, thumb, 0o600) != nil || localfs.SyncFile(dst) != nil {
 		return ""
+	}
+	return nonce
+}
+
+// sealThumbnail returns the encrypted thumbnail of src and its nonce (b64),
+// or nil when src is not a usable image.
+func sealThumbnail(src string, size int64, key []byte) ([]byte, string) {
+	if !thumbExts[strings.ToLower(filepath.Ext(src))] || size > thumbMaxSource || size == 0 {
+		return nil, ""
 	}
 	jpg := makeThumbnail(src)
 	if jpg == nil {
-		return ""
+		return nil, ""
 	}
-	block, err := aes.NewCipher(key)
+	sealed, nonce, err := e2ee.WrapKey(jpg, key) // the same AES-GCM seal, no AAD
 	if err != nil {
-		return ""
+		return nil, ""
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return ""
-	}
-	nonce, err := e2ee.RandomBytes(e2ee.NonceSize)
-	if err != nil {
-		return ""
-	}
-	if os.WriteFile(dst, gcm.Seal(nil, nonce, jpg, nil), 0o600) != nil || localfs.SyncFile(dst) != nil {
-		return ""
-	}
-	return e2ee.EncodeBase64(nonce)
+	return sealed, e2ee.EncodeBase64(nonce)
 }
 
 func makeThumbnail(src string) []byte {

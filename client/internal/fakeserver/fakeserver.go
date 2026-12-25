@@ -32,6 +32,16 @@ type Server struct {
 	// Capabilities sent to clients; tests may lower the limits before use.
 	SmallUploadMax int64
 	ChunkSize      int64
+	MaxUpload      int64 // container bytes
+	StorageLimit   int64
+	// OldUploads: a server that wants cipher_sha256 at create and completes
+	// synchronously.
+	OldUploads bool
+	// RemoteBackupMax is remote_backup_max_bytes.
+	RemoteBackupMax int64
+	// FinalizePolls: complete answers 202 and this many status requests see
+	// "finalizing" before the file is there.
+	FinalizePolls int
 	// WithMeta makes the website helpers (AddFile, EditFile) send encrypted
 	// meta like current browsers; off = legacy uploads without it.
 	WithMeta bool
@@ -71,7 +81,7 @@ func New(t testing.TB, username, password string) *Server {
 	s := &Server{Username: username, folders: map[int64]*api.Node{}, files: map[string]*api.Node{}, blobs: map[string][]byte{},
 		uploadIDs: map[string]string{}, sessions: map[string]*session{}, nonces: map[string]string{},
 		devices: map[string]bool{}, dedupe: map[string]int64{}, shares: map[int64]string{}, wraps: map[string]linkWrap{}, Requests: map[string]int{}, nextFolder: 10,
-		SmallUploadMax: 8 << 20, ChunkSize: e2ee.ChunkSize}
+		SmallUploadMax: 8 << 20, ChunkSize: e2ee.ChunkSize, MaxUpload: 10 << 30, StorageLimit: 1000, RemoteBackupMax: 5 << 30}
 	s.masterKey, _ = e2ee.RandomBytes(e2ee.KeySize)
 	saltBytes, _ := e2ee.RandomBytes(32)
 	s.salt = e2ee.EncodeBase64(saltBytes)
@@ -87,6 +97,13 @@ func New(t testing.TB, username, password string) *Server {
 	s.Server = httptest.NewTLSServer(http.HandlerFunc(s.handle))
 	t.Cleanup(s.Close)
 	return s
+}
+
+// Configure changes the exported settings while clients are connected.
+func (s *Server) Configure(fn func(*Server)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn(s)
 }
 
 // MasterKey returns the account master key.
@@ -302,14 +319,18 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	case p == "/apiv1/devices/keys":
 		writeJSON(w, 200, s.keys)
 	case p == "/apiv1/me":
-		writeJSON(w, 200, map[string]any{"user_id": 1, "username": s.Username, "storage_used": 100, "storage_limit": 1000, "has_e2ee_keys": true,
+		writeJSON(w, 200, map[string]any{"user_id": 1, "username": s.Username, "storage_used": 100, "storage_limit": s.StorageLimit, "has_e2ee_keys": true,
 			"device": sec.json()})
 	case p == "/apiv1/devices/self" && r.Method == "DELETE":
 		delete(s.devices, hex.EncodeToString(sum[:]))
 		w.WriteHeader(204)
 	case p == "/apiv1/sync/capabilities":
-		writeJSON(w, 200, api.Capabilities{Protocol: 1, ChunkSize: s.ChunkSize, SmallUploadMax: s.SmallUploadMax, MaxUpload: 10 << 30,
-			MaxParallelTransfers: 2, PollMinSeconds: 5, MinClientVersion: "0.1.0"})
+		caps := api.Capabilities{Protocol: 1, ChunkSize: s.ChunkSize, SmallUploadMax: s.SmallUploadMax, MaxUpload: s.MaxUpload,
+			MaxParallelTransfers: 2, PollMinSeconds: 5, MinClientVersion: "0.1.0"}
+		if !s.OldUploads {
+			caps.DeferredSHA256, caps.RemoteBackupMaxBytes = true, &s.RemoteBackupMax
+		}
+		writeJSON(w, 200, caps)
 	case p == "/apiv1/sync/cursor":
 		etag := fmt.Sprintf(`"seq-%d"`, s.seq)
 		if r.Header.Get("If-None-Match") == etag {

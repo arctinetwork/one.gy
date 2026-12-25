@@ -66,6 +66,8 @@ type TransferView struct {
 	StartedAt  *string `json:"started_at"`
 	FinishedAt *string `json:"finished_at"`
 	Manual     bool    `json:"manual"`
+	// Result: what a finished manual upload created.
+	Result *UploadResult `json:"result,omitempty"`
 }
 
 // Transfer is one upload or download moving through the pool.
@@ -94,6 +96,8 @@ type Transfer struct {
 	err       string
 	paused    bool
 	cancelReq bool
+	keep      bool // cancelReq: what was sent stays to be continued (Pool.Stop)
+	result    *UploadResult
 	prep      bool // active in Prepare: holds a preparing place, not a transfer slot
 	slot      bool // holds a transfer slot (Start until Release or Finish)
 	started   time.Time
@@ -355,6 +359,17 @@ func (t *Transfer) Prep(n int) {
 	p.emit(t, force)
 }
 
+// Alive: the server answered that it is still working on what was sent.
+func (t *Transfer) Alive() {
+	p := t.pool
+	p.mu.Lock()
+	changed := t.livenLocked(PFinishing)
+	p.mu.Unlock()
+	if changed {
+		p.emit(t, true)
+	}
+}
+
 // Span maps the request body sent next onto done: it covers n bytes from
 // base; last = the transfer is complete once it is sent.
 func (t *Transfer) Span(base, n int64, last bool) {
@@ -527,6 +542,26 @@ func (t *Transfer) Finish(err error) {
 	}
 }
 
+// discarded: the user cancelled the transfer for good.
+func (t *Transfer) discarded() bool {
+	t.pool.mu.Lock()
+	defer t.pool.mu.Unlock()
+	return t.cancelReq && !t.keep
+}
+
+// stopping: the user cancelled or stopped the transfer.
+func (t *Transfer) stopping() bool {
+	t.pool.mu.Lock()
+	defer t.pool.mu.Unlock()
+	return t.cancelReq
+}
+
+func (t *Transfer) setResult(r *UploadResult) {
+	t.pool.mu.Lock()
+	t.result = r
+	t.pool.mu.Unlock()
+}
+
 // ID is the transfer id.
 func (t *Transfer) ID() string { return t.id }
 
@@ -562,7 +597,7 @@ func iso(tm time.Time) *string {
 
 func (t *Transfer) viewLocked() TransferView {
 	v := TransferView{ID: t.id, Direction: t.dir, Path: t.path, Size: t.size, Done: max(min(t.done, t.size), 0), Bps: t.bps, State: t.state,
-		Phase: t.phase, Stalled: t.stalled, StartedAt: iso(t.started), FinishedAt: iso(t.finished), Manual: t.manual}
+		Phase: t.phase, Stalled: t.stalled, StartedAt: iso(t.started), FinishedAt: iso(t.finished), Manual: t.manual, Result: t.result}
 	if t.note != "" {
 		n := t.note
 		v.Note = &n
@@ -670,14 +705,20 @@ func (p *Pool) SetPaused(id, dir string, pause bool) bool {
 	return true
 }
 
-// Cancel stops a manual transfer. It reports false for unknown ids and sync
-// transfers (those stop by pausing the sync).
-func (p *Pool) Cancel(id string) bool {
+// Cancel stops a manual transfer; an upload also drops what was sent. It
+// reports false for unknown ids and sync transfers (those stop by pausing the
+// sync).
+func (p *Pool) Cancel(id string) bool { return p.stop(id, false) }
+
+// Stop is Cancel, but uploading the same file again continues where it stopped.
+func (p *Pool) Stop(id string) bool { return p.stop(id, true) }
+
+func (p *Pool) stop(id string, keep bool) bool {
 	p.mu.Lock()
 	t := p.all[id]
 	ok := t != nil && t.manual
 	if ok && t.state != TDone && t.state != TFailed && t.state != TCancelled {
-		t.cancelReq = true
+		t.cancelReq, t.keep = true, keep
 	}
 	p.mu.Unlock()
 	if ok {

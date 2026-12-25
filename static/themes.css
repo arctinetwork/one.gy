@@ -55,15 +55,28 @@
    --pane (sidebars) · --raise (menus, dialogs) · --panel (.rd-panel fill) · --line / --line-strong
    (hairlines) · --hover / --press (row states) · --sel (selection fill) ·
    --shadow-pop (floating layers) · --kind-* (file-type colours). */
+:root{
+  --frost-bg:#ffffff; --frost-text:#111418; --frost-accent:#0a6aa0;
+  --frost-dark-bg:#08080a; --frost-dark-text:#ececef; --frost-dark-accent:#37b6ff;
+}
+[data-swatch="frost"]{ --sw-bg:var(--frost-bg); --sw-ink:var(--frost-text); --sw-accent:var(--frost-accent); }
+[data-swatch="frost-dark"]{ --sw-bg:var(--frost-dark-bg); --sw-ink:var(--frost-dark-text); --sw-accent:var(--frost-dark-accent); }
 .ui-v2{
+  --tab-gap:2px;
+  --tab-padding:3px;
+  --tab-radius:9px;
+  --tab-item-radius:7px;
+  --tab-height:28px;
+  --tab-size:.82rem;
+  --tab-shadow:0 1px 2px rgba(0,0,0,.18), 0 0 0 1px var(--line);
   --font-display:'Inter','Inter Fallback','Inter Fallback Roboto',system-ui,sans-serif;
   --radius:8px; --radius-lg:14px; --radius-pill:999px;
-  --nav-h:52px;
-  --bg:#ffffff; --pane:#f6f7f9; --surface:#f3f4f6; --surface-2:#eceef1; --raise:#ffffff; --panel:#ffffff;
-  --text:#111418; --text-dim:#5f6873; --text-faint:#636c77;
+  --nav-base:52px; --nav-h:var(--nav-base);
+  --bg:var(--frost-bg); --pane:#f6f7f9; --surface:#f3f4f6; --surface-2:#eceef1; --raise:#ffffff; --panel:#ffffff;
+  --text:var(--frost-text); --text-dim:#5f6873; --text-faint:#636c77;
   --border:rgba(15,23,32,.12); --line:rgba(15,23,32,.08); --line-strong:rgba(15,23,32,.14);
   --hover:rgba(15,23,32,.045); --press:rgba(15,23,32,.08);
-  --accent:#0a6aa0; --accent-contrast:#ffffff; --accent-soft:rgba(10,106,160,.12); --accent-rgb:10,106,160;
+  --accent:var(--frost-accent); --accent-contrast:#ffffff; --accent-soft:rgba(10,106,160,.12); --accent-rgb:10,106,160;
   --sel:rgba(10,106,160,.13); --bad-soft:rgba(196,30,23,.1);
   /* Text-safe status colours: >= 4.5:1 on --bg/--surface (the :root trio is for fills) */
   --good:#17804a; --warn:#9a5300; --bad:#c41e17; --on-bad:#ffffff;
@@ -77,11 +90,11 @@
   --kind-sheet:#30a46c; --kind-doc:#3e8ef7; --kind-code:#8e7cf0; --kind-media:#e54d9a; --kind-file:#8b95a1;
 }
 [data-theme="frost-dark"] .ui-v2{
-  --bg:#08080a; --pane:#0e0e11; --surface:#141417; --surface-2:#1b1b1f; --raise:#1a1a1e; --panel:#0e0e11;
-  --text:#ececef; --text-dim:#96969e; --text-faint:#86868e;
+  --bg:var(--frost-dark-bg); --pane:#0e0e11; --surface:#141417; --surface-2:#1b1b1f; --raise:#1a1a1e; --panel:#0e0e11;
+  --text:var(--frost-dark-text); --text-dim:#96969e; --text-faint:#86868e;
   --border:rgba(255,255,255,.1); --line:rgba(255,255,255,.07); --line-strong:rgba(255,255,255,.12);
   --hover:rgba(255,255,255,.05); --press:rgba(255,255,255,.085);
-  --accent:#37b6ff; --accent-contrast:#04121c; --accent-soft:rgba(55,182,255,.14); --accent-rgb:55,182,255;
+  --accent:var(--frost-dark-accent); --accent-contrast:#04121c; --accent-soft:rgba(55,182,255,.14); --accent-rgb:55,182,255;
   --sel:rgba(55,182,255,.15); --bad-soft:rgba(255,93,85,.12);
   --good:#3fce7e; --warn:#f0b45a; --bad:#ff5d55; --on-bad:#1c0605; /* white on #ff5d55 is 3:1 */
   --shadow-2:0 0 0 1px rgba(255,255,255,.07),0 24px 60px -12px rgba(0,0,0,.8);
@@ -92,3 +105,14 @@
   --kind-sheet:#4cc38a; --kind-doc:#5b9dff; --kind-code:#a593ff; --kind-media:#f26bb0; --kind-file:#8e8e96;
 }
 
+/* Slipstream canvas gradients use six-digit colors for alpha stops. */
+.ui-v2 .fh-stream{
+  --stream-left:#a2dafa; --stream-right:#cabafc; --stream-core:#497ee8; --stream-end:#694ae0;
+  --stream-blue:#188ed4; --stream-ice:#59d8ff; --stream-violet:#8052ee;
+  --stream-clear:#102e55; --stream-dim:#124b7a; --stream-cipher:#33207a; --stream-code:#4b3684;
+}
+[data-theme="frost-dark"] .ui-v2 .fh-stream{
+  --stream-left:#09458e; --stream-right:#392290; --stream-core:#197aff; --stream-end:#5472ff;
+  --stream-blue:#24b7ff; --stream-ice:#a5f6ff; --stream-violet:#8874ff;
+  --stream-clear:#e1f6ff; --stream-dim:#9bd8ff; --stream-cipher:#d9d9ff; --stream-code:#b4aaff;
+}

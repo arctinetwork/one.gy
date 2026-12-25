@@ -798,34 +798,43 @@ def cleanup_orphaned_files():
         if _orphan_reap_refused('file', len(orphans), listed):
             orphans = []
         for filename in orphans:
-            # AUDIT FIX D2: db_filenames was snapshotted BEFORE the (possibly
-            # multi-minute, paginated remote) storage listing above. A file
-            # committed after that snapshot would look like an orphan here.
-            # Re-check against a fresh snapshot immediately before deleting.
-            if not _file_filename_still_orphaned(filename):
-                print(f'[CLEANUP] Skipping {filename}: a File row now references it (committed during the scan)')
+            # Held by an upload from publish to commit; a retried sync upload publishes
+            # under the id of its crashed attempt, i.e. under a name listed here.
+            rewrite_lock = _acquire_file_rewrite_lock(filename.removesuffix('.enc'), timeout=0)
+            if rewrite_lock is None:
+                print(f'[CLEANUP] Skipping {filename}: being written')
                 continue
-            # AUDIT FIX (residual delete race): even after the fresh DB
-            # re-check, an in-flight reader/writer that opened the payload
-            # a moment ago would have its file pulled out from under it.
-            # 'Held open' is the liveness signal the re-check cannot give,
-            # and taking it INSIDE the storage lock makes the probe and the
-            # unlink one critical section against every in-process storage
-            # writer that uses the same lock; cross-process writers are
-            # covered by their own flock/atomic-replace.
             try:
-                with storage._state_lock:
-                    if _path_held_open_by_any_process(_local_payload_path(filename)):
-                        print(f'[CLEANUP] Skipping orphaned file {filename}: still open by a live reader/writer')
-                        continue
-                    deleted = storage.delete_file(filename)
-                if deleted:
-                    print(f'[CLEANUP] Deleted orphaned file: {filename}')
-                    count += 1
-                else:
-                    print(f'[CLEANUP] Could not durably schedule deletion for orphaned file: {filename}')
-            except Exception as e:
-                print(f'[CLEANUP] Failed to delete orphaned file {filename}: {e}')
+                # AUDIT FIX D2: db_filenames was snapshotted BEFORE the (possibly
+                # multi-minute, paginated remote) storage listing above. A file
+                # committed after that snapshot would look like an orphan here.
+                # Re-check against a fresh snapshot immediately before deleting.
+                if not _file_filename_still_orphaned(filename):
+                    print(f'[CLEANUP] Skipping {filename}: a File row now references it (committed during the scan)')
+                    continue
+                # AUDIT FIX (residual delete race): even after the fresh DB
+                # re-check, an in-flight reader/writer that opened the payload
+                # a moment ago would have its file pulled out from under it.
+                # 'Held open' is the liveness signal the re-check cannot give,
+                # and taking it INSIDE the storage lock makes the probe and the
+                # unlink one critical section against every in-process storage
+                # writer that uses the same lock; cross-process writers are
+                # covered by their own flock/atomic-replace.
+                try:
+                    with storage._state_lock:
+                        if _path_held_open_by_any_process(_local_payload_path(filename)):
+                            print(f'[CLEANUP] Skipping orphaned file {filename}: still open by a live reader/writer')
+                            continue
+                        deleted = storage.delete_file(filename)
+                    if deleted:
+                        print(f'[CLEANUP] Deleted orphaned file: {filename}')
+                        count += 1
+                    else:
+                        print(f'[CLEANUP] Could not durably schedule deletion for orphaned file: {filename}')
+                except Exception as e:
+                    print(f'[CLEANUP] Failed to delete orphaned file {filename}: {e}')
+            finally:
+                _release_file_rewrite_lock(rewrite_lock)
     except Exception as e:
         print(f'[CLEANUP] Error listing files for orphan cleanup: {e}')
     
@@ -856,21 +865,30 @@ def cleanup_orphaned_files():
         if _orphan_reap_refused('thumbnail', len(thumb_orphans), thumb_listed):
             thumb_orphans = []
         for filename, file_id_part in thumb_orphans:
-            # AUDIT FIX D2: re-check the DB right before deleting -- the id
-            # set was snapshotted before the storage listing ran.
-            if not _file_id_still_orphaned(file_id_part):
-                print(f'[CLEANUP] Skipping thumbnail {filename}: its File row now exists (committed during the scan)')
+            # Held by an upload from publish to commit; a retried sync upload publishes
+            # under the id of its crashed attempt, i.e. under a name listed here.
+            rewrite_lock = _acquire_file_rewrite_lock(file_id_part, timeout=0)
+            if rewrite_lock is None:
+                print(f'[CLEANUP] Skipping thumbnail {filename}: being written')
                 continue
             try:
-                with storage._state_lock:
-                    deleted = storage._delete_thumbnail_by_basename(filename)
-                if deleted:
-                    print(f'[CLEANUP] Deleted orphaned thumbnail: {filename}')
-                    thumb_count += 1
-                else:
-                    print(f'[CLEANUP] Could not durably schedule deletion for orphaned thumbnail: {filename}')
-            except Exception as e:
-                print(f'[CLEANUP] Failed to delete orphaned thumbnail {filename}: {e}')
+                # AUDIT FIX D2: re-check the DB right before deleting -- the id
+                # set was snapshotted before the storage listing ran.
+                if not _file_id_still_orphaned(file_id_part):
+                    print(f'[CLEANUP] Skipping thumbnail {filename}: its File row now exists (committed during the scan)')
+                    continue
+                try:
+                    with storage._state_lock:
+                        deleted = storage._delete_thumbnail_by_basename(filename)
+                    if deleted:
+                        print(f'[CLEANUP] Deleted orphaned thumbnail: {filename}')
+                        thumb_count += 1
+                    else:
+                        print(f'[CLEANUP] Could not durably schedule deletion for orphaned thumbnail: {filename}')
+                except Exception as e:
+                    print(f'[CLEANUP] Failed to delete orphaned thumbnail {filename}: {e}')
+            finally:
+                _release_file_rewrite_lock(rewrite_lock)
     except Exception as e:
         print(f'[CLEANUP] Error listing thumbnails for orphan cleanup: {e}')
     

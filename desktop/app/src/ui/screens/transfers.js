@@ -12,7 +12,7 @@ import { toastError } from '../components/toast.js';
 import { openMenu } from '../components/menu.js';
 import { manualUpload, manualDownload } from '../components/manual.js';
 import {
-  bytes, count, percent, speed, basename, ago, transferStatus, transferWaits, keepSlots,
+  bytes, count, percent, speed, basename, ago, transferStatus, transferWaits, keepSlots, backupInfo,
 } from '../components/format.js';
 import {
   rpc, store, on, loadTransfers, plannedWork,
@@ -46,7 +46,10 @@ const dirIcon = (direction) => icon(direction === 'up' ? 'upload' : 'download', 
 
 function statusOf(t) {
   if (t.state === 'failed') return t.error || 'Failed';
-  if (t.state === 'done') return `${t.direction === 'up' ? 'Uploaded' : 'Downloaded'} · ${ago(t.finished_at)}`;
+  if (t.state === 'done') {
+    const backup = backupInfo(t);
+    return [t.direction === 'up' ? 'Uploaded' : 'Downloaded', backup && backup.label, ago(t.finished_at)].filter(Boolean).join(' · ');
+  }
   if (t.state === 'cancelled') return t.manual ? 'Cancelled' : 'Stopped, the sync will retry';
   return transferStatus(t);
 }
@@ -120,7 +123,10 @@ function transferRow(t, wake, settled) {
       if (shown.text !== null && !clicked && now - since < HOLD) wake(HOLD - (now - since));
       else {
         set(r.status, text);
-        r.status.title = v.state === 'failed' ? text : '';
+        // The engine has the status from when the upload finished, not a live one.
+        const backup = backupInfo(v);
+        r.status.title = v.state === 'failed' ? text : backup ? `Remote backup when the upload finished: ${backup.text}` : '';
+        r.el.dataset.backup = backup ? backup.status : '';
         r.el.dataset.state = v.state;
         r.el.classList.toggle('is-waiting', transferWaits(v));
         shown = { text, state: v.state, at: now };

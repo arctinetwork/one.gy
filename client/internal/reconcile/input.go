@@ -29,7 +29,8 @@ type Config struct {
 	FSKind        string // detectFS kind: name rules, FAT size limit
 	Device        string // this computer's name, for conflict copies
 	Now           time.Time
-	Initial       string // merge | local_source | remote_source; used while Base is empty
+	Initial       string // merge | local_source | remote_source
+	Initialized   bool   // a previous pass converged, even if it synced no items
 	RootMissing   bool   // root gone, marker missing/mismatched or volume changed (caller checks)
 }
 

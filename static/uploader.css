@@ -45,6 +45,22 @@
   font-size:.78rem; color:var(--text-faint); text-align:center; }
 .ui-v2 .rd-uploader-trust svg{ width:12px; height:12px; flex:none; }
 
+.ui-v2 .rd-uploader-keep{ margin-top:4px; font-size:.78rem; color:var(--text-dim); text-align:center; }
+
+/* ---- Lists: unfinished uploads, results of a split upload ----------------- */
+.ui-v2 .upload-pending{ margin-top:16px; padding:12px 14px 6px; border:1px solid var(--line); border-radius:12px; background:var(--panel); }
+.ui-v2 .upload-pending-title{ font-size:.84rem; font-weight:600; color:var(--text); }
+.ui-v2 .upload-list{ display:flex; flex-direction:column; margin:0; padding:0; list-style:none; }
+.ui-v2 .upload-list-row{ display:flex; align-items:center; gap:12px; min-width:0; padding:9px 0; }
+.ui-v2 .upload-list-row + .upload-list-row{ border-top:1px solid var(--line); }
+.ui-v2 .upload-list-text{ flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:2px; }
+.ui-v2 .upload-list-name{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.84rem; font-weight:500; color:var(--text); }
+.ui-v2 .upload-list-note{ font-size:.76rem; line-height:1.4; color:var(--text-dim); font-variant-numeric:tabular-nums; }
+.ui-v2 .upload-list-row.is-bad .upload-list-note{ color:var(--bad); }
+.ui-v2 .upload-list-side{ flex:none; display:flex; gap:6px; }
+.ui-v2 .upload-results{ gap:14px; }
+.ui-v2 .upload-results .upload-list{ max-height:300px; overflow-y:auto; }
+
 /* ---- Progress card (script.js swaps it in; the height stays locked) ------- */
 .ui-v2 .drop-zone.uploading{ cursor:default; }
 .ui-v2 .upload-progress-card{ flex:1 1 auto; display:flex; flex-direction:column; justify-content:center; gap:20px; min-width:0; padding:24px; }
@@ -93,10 +109,13 @@
   .ui-v2 .upload-card-stats{ gap:8px; }
   .ui-v2 .upload-card-stat-value{ font-size:.84rem; }
   .ui-v2 .upload-card-actions .rd-btn{ flex:1 1 auto; }
+  .ui-v2 .upload-list-row{ flex-wrap:wrap; }
+  .ui-v2 .upload-list-text{ flex-basis:100%; }
 }
 @media (pointer:coarse){
   .ui-v2 .drop-zone-toggle{ min-height:44px; }
   .ui-v2 .upload-card-close{ width:40px; height:40px; }
+  .ui-v2 .upload-list-side .rd-btn{ min-height:40px; }
 }
 @media (prefers-reduced-motion:reduce){
   .ui-v2 .drop-zone, .ui-v2 .drop-zone-body, .ui-v2 .drop-zone-icon, .ui-v2 .upload-card-fill{ transition:none; }

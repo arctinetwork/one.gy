@@ -110,7 +110,7 @@
 
 /* Admin banners keep their colour but lose the hard rule */
 .ui-v2 .rd-notif{ border-bottom:0; }
-.ui-v2 .rd-notif-msg{ font-family:var(--font-body); font-weight:600; font-size:.84em; letter-spacing:.01em; }
+.ui-v2 .rd-notif-msg{ font-family:var(--font-body); font-weight:600; font-size:.875rem; letter-spacing:.01em; }
 .ui-v2 .rd-notif-x{ width:28px; height:28px; border:0; border-radius:7px; background:rgba(255,255,255,.16); }
 
 /* ---- App sidebar (rd-side*, app-shell.css) ------------------------------ */
@@ -267,9 +267,6 @@
 .ui-v2 .manage-modal-copy-name{ border:0; border-radius:6px; }
 .ui-v2 .file-badge{ display:inline-flex; align-items:center; height:20px; padding:0 8px; border-radius:999px; background:var(--accent-soft); color:var(--accent); font-size:.72rem; font-weight:500; }
 .ui-v2 .manage-modal-copy-name:hover{ background:var(--press); color:var(--text); }
-.ui-v2 .manage-modal-tabs{ border:0; padding:3px; gap:2px; border-radius:9px; background:var(--surface); margin-bottom:16px; }
-.ui-v2 .manage-modal-tab{ border:0; border-radius:7px; padding:.4rem; font-family:var(--font-body); font-size:.82rem; font-weight:500; letter-spacing:0; text-transform:none; }
-.ui-v2 .manage-modal-tab.manage-modal-tab-active{ background:var(--raise); color:var(--text); box-shadow:0 1px 2px rgba(0,0,0,.2), 0 0 0 1px var(--line); }
 .ui-v2 .manage-modal-detail{ border-top:1px solid var(--line); padding:.6rem 0; align-items:baseline; }
 .ui-v2 .manage-modal-detail-label, .ui-v2 .manage-modal-label{ font-family:var(--font-body); font-size:.82rem; font-weight:500; letter-spacing:0; text-transform:none; color:var(--text-dim); }
 .ui-v2 .manage-modal-detail-label strong{ font-weight:500; }
@@ -299,9 +296,6 @@
 .ui-v2 .toggle-checkbox:focus-visible + .toggle-slider{ outline:2px solid var(--accent); outline-offset:2px; }
 .ui-v2 .manage-expiry-item:hover{ background:var(--press); color:var(--text); }
 .ui-v2 .manage-modal-share-input{ border:1px solid var(--line-strong); border-radius:8px; background:var(--surface); color:var(--text); }
-.ui-v2 .manage-modal-share-copy, .ui-v2 .manage-modal-regenerate-btn{ border:0; border-radius:8px; font-family:var(--font-body); font-size:.8rem; font-weight:500; letter-spacing:0; text-transform:none; color:var(--text); }
-.ui-v2 .manage-modal-share-copy{ background:var(--accent); color:var(--accent-contrast); }
-.ui-v2 .manage-modal-regenerate-btn{ background:var(--press); }
 .ui-v2 .manage-modal-btn{ height:36px; padding:0 1rem; border:0; border-radius:8px; font-family:var(--font-body); font-size:.86rem; font-weight:500; letter-spacing:0; text-transform:none; }
 .ui-v2 .manage-modal-btn-download{ background:var(--accent); color:var(--accent-contrast); }
 .ui-v2 .manage-modal-btn-download:hover{ background:var(--accent); box-shadow:inset 0 0 0 100px rgba(255,255,255,.1); }
@@ -506,15 +500,15 @@
 .ui-v2 .rd-switch:disabled{ opacity:.5; cursor:not-allowed; }
 .ui-v2 .rd-switch:focus-visible{ border-radius:10px; }
 
-.ui-v2 .rd-tabs{ display:inline-flex; gap:2px; max-width:100%; padding:3px; border-radius:9px; background:var(--surface); overflow-x:auto; scrollbar-width:none; }
+.ui-v2 .rd-tabs{ display:inline-flex; gap:var(--tab-gap); max-width:100%; padding:var(--tab-padding); border-radius:var(--tab-radius); background:var(--surface); overflow-x:auto; scrollbar-width:none; }
 .ui-v2 .rd-tabs::-webkit-scrollbar{ display:none; }
-.ui-v2 .rd-tab{ flex:none; display:inline-flex; align-items:center; justify-content:center; gap:6px; height:28px; padding:0 12px;
-  border:0; border-radius:7px; background:none; color:var(--text-dim); font:inherit; font-size:.82rem; font-weight:500; white-space:nowrap;
+.ui-v2 .rd-tab{ flex:none; display:inline-flex; align-items:center; justify-content:center; gap:6px; height:var(--tab-height); padding:0 12px;
+  border:0; border-radius:var(--tab-item-radius); background:none; color:var(--text-dim); font:inherit; font-size:var(--tab-size); font-weight:500; white-space:nowrap;
   cursor:pointer; transition:background .14s, color .14s, box-shadow .14s; }
 .ui-v2 .rd-tab svg{ width:15px; height:15px; }
 .ui-v2 .rd-tab:hover{ color:var(--text); }
 .ui-v2 .rd-tab:focus-visible{ outline-offset:-2px; }
-.ui-v2 .rd-tab:is(.is-active,[aria-selected="true"],[aria-current="page"]){ background:var(--raise); color:var(--text); box-shadow:0 1px 2px rgba(0,0,0,.18), 0 0 0 1px var(--line); }
+.ui-v2 .rd-tab:is(.is-active,[aria-selected="true"],[aria-current="page"]){ background:var(--raise); color:var(--text); box-shadow:var(--tab-shadow); }
 .ui-v2 .rd-tabs-fill{ display:flex; width:100%; }
 .ui-v2 .rd-tabs-fill .rd-tab{ flex:1 1 0; }
 
@@ -591,7 +585,7 @@
   .ui-v2 textarea.form-input{ height:auto; }
   .ui-v2 :is(.rd-icon-btn, .rd-nav-toggle){ width:40px; height:40px; }
   .ui-v2 .rd-avatar-btn{ width:36px; height:36px; }
-  .ui-v2 .rd-tab{ height:34px; }
+  .ui-v2{ --tab-height:34px; }
   .ui-v2 .rd-check{ min-height:36px; }
   .ui-v2 .rd-cmenu-item{ height:40px; }
   .ui-v2 .rd-footer-col a{ padding-block:4px; }

@@ -128,7 +128,7 @@ export function mount(container, params = {}) {
     onNext = async () => true;
     stepOf.textContent = `Step ${index + 1} of ${steps.length}`;
     step.render();
-    title.focus({ preventScroll: true });
+    if (!content.contains(document.activeElement)) title.focus({ preventScroll: true });
   }
 
   async function next() {

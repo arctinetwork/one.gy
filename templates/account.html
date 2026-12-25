@@ -8,6 +8,10 @@
 <button class="rd-modal-close" type="button" data-rd-modal-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
 {%- endmacro %}
 
+{% macro security_warning() -%}
+<div class="rd-callout is-warn">This ends all other sessions, revokes all API keys and disconnects all desktop devices. You stay signed in here.</div>
+{%- endmacro %}
+
 {% block head_early %}
 {% if allow_api_keys %}
 {# The key list starts now instead of after every deferred script; account.js
@@ -105,23 +109,23 @@
           <div class="rd-panel-body">
             <div class="rd-field-row">
               <div class="rd-field-text">
-                <span class="rd-field-label">Two-factor authentication <span class="rd-pill{{ ' is-good is-dot' if user.two_factor_enabled }}" id="tfaStatus" data-on="{{ 'true' if user.two_factor_enabled else 'false' }}">{{ 'On' if user.two_factor_enabled else 'Off' }}</span></span>
+                <span class="rd-field-label">Two-factor authentication (2FA) <span class="rd-pill{{ ' is-good is-dot' if user.two_factor_enabled }}" id="tfaStatus" data-on="{{ 'true' if user.two_factor_enabled else 'false' }}">{{ 'On' if user.two_factor_enabled else 'Off' }}</span></span>
                 <p class="rd-field-hint">Ask for a code from your authenticator app at every sign-in.</p>
               </div>
-              <button type="button" class="rd-btn rd-btn-primary" id="tfaEnableBtn" {{ 'hidden' if user.two_factor_enabled }}>Enable 2FA</button>
-              <button type="button" class="rd-btn rd-btn-ghost" id="tfaDisableBtn" {{ 'hidden' if not user.two_factor_enabled }}>Disable 2FA</button>
+              <button type="button" class="rd-btn rd-btn-primary" id="tfaEnableBtn" {{ 'hidden' if user.two_factor_enabled }}>Enable two-factor authentication</button>
+              <button type="button" class="rd-btn rd-btn-ghost" id="tfaDisableBtn" {{ 'hidden' if not user.two_factor_enabled }}>Disable two-factor authentication</button>
             </div>
             <div class="rd-field-row">
               <div class="rd-field-text">
                 <span class="rd-field-label">Password</span>
-                <p class="rd-field-hint">Your keys are re-wrapped in this browser and the password never leaves it. Changing it signs out your other devices.</p>
+                <p class="rd-field-hint">Your password never leaves this browser. Changing it ends all other sessions.</p>
               </div>
               <button type="button" class="rd-btn rd-btn-ghost" id="pwChangeBtn">Change password</button>
             </div>
             <div class="rd-field-row">
               <div class="rd-field-text">
-                <span class="rd-field-label">Sign out everywhere</span>
-                <p class="rd-field-hint">Ends every other session for this account. This device stays signed in.</p>
+                <span class="rd-field-label">Sign out other devices</span>
+                <p class="rd-field-hint">Ends all other sessions and revokes all API keys. You stay signed in here.</p>
               </div>
               <button type="button" class="rd-btn rd-btn-ghost" id="signOutAllBtn">Sign out other devices</button>
             </div>
@@ -217,18 +221,19 @@
 <div class="rd-modal acc-dialog" id="tfaModal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="tfaTitle">
   <div class="rd-modal-overlay" data-rd-modal-close></div>
   <div class="rd-modal-panel">
-    <div class="rd-modal-head"><h3 class="rd-h3" id="tfaTitle">Enable two-factor</h3>{{ close_btn() }}</div>
+    <div class="rd-modal-head"><h3 class="rd-h3" id="tfaTitle">Enable two-factor authentication</h3>{{ close_btn() }}</div>
     <form class="rd-modal-body acc-form" novalidate>
       <p>Scan the code with your authenticator app, then enter the 6-digit code it shows.</p>
-      <div class="acc-qr"><img id="tfaQr" alt="2FA QR code" width="168" height="168"></div>
+      <div class="acc-qr"><img id="tfaQr" alt="QR code for your authenticator app" width="168" height="168"></div>
       <div class="acc-secret"><span>Or enter this key</span><code id="tfaSecret"></code></div>
       <div class="rd-field">
-        <label class="rd-field-label" for="tfaCode">Authentication code</label>
+        <label class="rd-field-label" for="tfaCode">Authenticator code</label>
         <input type="text" id="tfaCode" class="form-input acc-code" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" maxlength="6">
       </div>
+      {{ security_warning() }}
       <div class="acc-form-foot">
         <button type="button" class="rd-btn rd-btn-ghost" data-rd-modal-close>Cancel</button>
-        <button type="submit" class="rd-btn rd-btn-primary" id="tfaConfirmBtn">Verify &amp; enable</button>
+        <button type="submit" class="rd-btn rd-btn-primary" id="tfaConfirmBtn">Enable two-factor authentication</button>
       </div>
     </form>
   </div>
@@ -238,7 +243,7 @@
 <div class="rd-modal acc-dialog" id="tfaDisableModal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="tfaDisableTitle">
   <div class="rd-modal-overlay" data-rd-modal-close></div>
   <div class="rd-modal-panel">
-    <div class="rd-modal-head"><h3 class="rd-h3" id="tfaDisableTitle">Disable two-factor</h3>{{ close_btn() }}</div>
+    <div class="rd-modal-head"><h3 class="rd-h3" id="tfaDisableTitle">Disable two-factor authentication</h3>{{ close_btn() }}</div>
     <form class="rd-modal-body acc-form" novalidate>
       <p>Signing in will no longer ask for a code. Confirm with your password and a current code from your authenticator app.</p>
       <div class="rd-field">
@@ -246,12 +251,12 @@
         <input type="password" id="tfaDisablePw" class="form-input" autocomplete="current-password">
       </div>
       <div class="rd-field">
-        <label class="rd-field-label" for="tfaDisableCode">Authentication code</label>
+        <label class="rd-field-label" for="tfaDisableCode">Authenticator code</label>
         <input type="text" id="tfaDisableCode" class="form-input acc-code" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" maxlength="6">
       </div>
       <div class="acc-form-foot">
         <button type="button" class="rd-btn rd-btn-ghost" data-rd-modal-close>Cancel</button>
-        <button type="submit" class="rd-btn acc-btn-solid-danger" id="tfaDisableConfirmBtn">Disable two-factor</button>
+        <button type="submit" class="rd-btn acc-btn-solid-danger" id="tfaDisableConfirmBtn">Disable two-factor authentication</button>
       </div>
     </form>
   </div>
@@ -275,12 +280,13 @@
       <div class="rd-field">
         <label class="rd-field-label" for="pwConfirm">Confirm new password</label>
         <input type="password" id="pwConfirm" class="form-input" autocomplete="new-password" minlength="6">
-        <p class="rd-field-hint">At least 6 characters. All your other devices will be signed out.</p>
+        <p class="rd-field-hint">At least 6 characters.</p>
       </div>
       <div class="rd-field" data-tfa-field{% if not user.two_factor_enabled %} hidden{% endif %}>
         <label class="rd-field-label" for="pwTotp">Authenticator code</label>
         <input type="text" id="pwTotp" class="form-input acc-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000">
       </div>
+      {{ security_warning() }}
       <div class="acc-form-foot">
         <button type="button" class="rd-btn rd-btn-ghost" data-rd-modal-close>Cancel</button>
         <button type="submit" class="rd-btn rd-btn-primary" id="pwSaveBtn">Change password</button>
@@ -326,12 +332,13 @@
   <div class="rd-modal-panel">
     <div class="rd-modal-head"><h3 class="rd-h3" id="signOutAllTitle">Sign out other devices</h3>{{ close_btn() }}</div>
     <form class="rd-modal-body acc-form" novalidate>
-      <p>Every other session for this account ends immediately. This device stays signed in.</p>
+      <p>All other sessions end immediately. You stay signed in here.</p>
       <div class="rd-field">
         <label class="rd-field-label" for="signOutAllPw">Password</label>
         <input type="password" id="signOutAllPw" class="form-input" autocomplete="current-password">
       </div>
-      <label class="rd-check"><input type="checkbox" id="signOutAllDevices" checked> Also remove desktop devices</label>
+      <label class="rd-check"><input type="checkbox" id="signOutAllDevices" checked> Also disconnect all desktop devices</label>
+      <div class="rd-callout is-warn">All API keys will be revoked, even if you keep desktop devices connected.</div>
       <div class="acc-form-foot">
         <button type="button" class="rd-btn rd-btn-ghost" data-rd-modal-close>Cancel</button>
         <button type="submit" class="rd-btn rd-btn-primary" id="signOutAllConfirmBtn">Sign out other devices</button>

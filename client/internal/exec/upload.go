@@ -20,6 +20,7 @@ import (
 	"github.com/tifuck/one.gy/client/internal/api"
 	"github.com/tifuck/one.gy/client/internal/localfs"
 	"github.com/tifuck/one.gy/client/internal/reconcile"
+	"github.com/tifuck/one.gy/client/internal/resumable"
 	"github.com/tifuck/one.gy/client/internal/state"
 )
 
@@ -306,8 +307,9 @@ func (x *Executor) spool(ctx context.Context, src sourceFile, key []byte, chunkS
 		return err
 	}
 	now, err := localfs.Lstat(src.abs)
-	if err != nil || after.Size != before.Size || after.MtimeNs != before.MtimeNs || now.Size != before.Size ||
-		now.MtimeNs != before.MtimeNs || (localfs.IdentityStable(src.fsKind) && now.ID != after.ID) {
+	if err != nil || after.Size != before.Size || after.MtimeNs != before.MtimeNs || after.CtimeNs != before.CtimeNs ||
+		now.Size != before.Size || now.MtimeNs != before.MtimeNs || now.CtimeNs != before.CtimeNs ||
+		(localfs.IdentityStable(src.fsKind) && now.ID != after.ID) {
 		os.RemoveAll(dir)
 		return ErrSuperseded // changed while being read: retried after the quiet period
 	}
@@ -536,6 +538,8 @@ func (x *Executor) sendSession(ctx context.Context, c *api.Client, opID int64, u
 			sess = nil // expired: open again under the same upload_id
 		case err != nil:
 			return nil, err
+		case st.State == api.SessionCommitted && st.Node != nil:
+			return st.Node, nil // finished while this engine was away
 		default:
 			received = st.PartsReceived
 		}
@@ -600,15 +604,16 @@ func (x *Executor) sendSession(ctx context.Context, c *api.Client, opID int64, u
 		t.At(done)
 	}
 	t.Phase(PFinishing)
-	thumbB64 := ""
-	if thumb != nil {
-		thumbB64 = e2ee.EncodeBase64(thumb)
-	}
-	node, _, err := c.CompleteSession(ctx, sess.SessionID, thumbB64, up.ThumbNonce)
-	if api.IsCode(err, "bad_request") || api.IsCode(err, "not_found") {
+	srv := &deviceUploads{c: c, thumb: thumb, thumbNonce: up.ThumbNonce}
+	once := func(_ context.Context, fn func() error) error { return fn() } // an op that fails offline stays journaled
+	fin, err := resumable.Finish(ctx, &api.Session{SessionID: sess.SessionID, State: api.SessionOpen}, once, srv, up.CipherSHA256, t.Alive)
+	if api.IsCode(err, "bad_request") || api.IsCode(err, "not_found") || errors.Is(err, resumable.ErrRestart) {
 		return nil, errRestart // missing parts, or the server aborted the session
 	}
-	return node, err
+	if err != nil {
+		return nil, err
+	}
+	return fin.Node, nil
 }
 
 // checkSpace keeps 256 MiB free besides need bytes (disk_full issue).

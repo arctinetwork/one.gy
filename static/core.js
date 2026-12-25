@@ -105,6 +105,15 @@
     // data-none: the server has no banner live and no one-shot trigger waiting (_nav.html).
     if (!host || !window.fetch || host.hasAttribute('data-none')) return
 
+    // The banner stack covers the nav; reserve its actual height on wrapped lines.
+    var nav = document.querySelector('.rd-nav')
+    new ResizeObserver(function () {
+      var height = host.offsetHeight
+      if (height) document.body.style.setProperty('--nav-h', height + 'px')
+      else document.body.style.removeProperty('--nav-h')
+      if (nav) nav.inert = height > 0
+    }).observe(host)
+
     var SS_KEY = 'onegy_notif_dismissed_session'
     var LS_KEY = 'onegy_notif_dismissed_always'
 
@@ -142,7 +151,8 @@
         var v = parseInt(h.slice(i, i + 2), 16) / 255
         return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
       })
-      return (0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]) > 0.45 ? '#101010' : '#ffffff'
+      var luminance = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+      return (luminance + 0.05) / 0.05 > 1.05 / (luminance + 0.05) ? 'black' : 'white'
     }
     function csrfToken () {
       var m = document.querySelector('meta[name="csrf-token"]')
@@ -180,35 +190,10 @@
           }).catch(function () {})
         })
         host.appendChild(bar)
-        fitCopy(bar.querySelector('.rd-notif-copy'))
         var secs = parseInt(n.dismiss_seconds, 10)
         if (n.auto_dismiss && isFinite(secs) && secs > 0) setTimeout(function () { drop(bar) }, secs * 1000)
       })
     }
-
-    var FIT_MAX = 15, FIT_MIN = 10
-    // Steps the font down from FIT_MAX (already set) until the copy fits.
-    function shrinkCopy (copy) {
-      for (var fs = FIT_MAX; fs > FIT_MIN && (copy.scrollWidth > copy.parentNode.clientWidth || copy.scrollHeight > copy.parentNode.clientHeight);) {
-        fs -= 0.5
-        copy.style.setProperty('--rd-notif-fs', fs + 'px')
-      }
-    }
-    function fitCopy (copy) {
-      if (!copy) return
-      copy.style.setProperty('--rd-notif-fs', FIT_MAX + 'px')
-      shrinkCopy(copy)
-    }
-    // Once per frame while resizing; every bar is reset before any is
-    // measured, so one layout serves all the first reads.
-    var fitFrame = 0
-    function fitAll () {
-      fitFrame = 0
-      var copies = host.querySelectorAll('.rd-notif-copy')
-      copies.forEach(function (copy) { copy.style.setProperty('--rd-notif-fs', FIT_MAX + 'px') })
-      copies.forEach(shrinkCopy)
-    }
-    window.addEventListener('resize', function () { if (!fitFrame) fitFrame = requestAnimationFrame(fitAll) })
 
     fetch('/api/notifications/active', { credentials: 'same-origin', cache: 'no-store', headers: { 'X-Requested-With': 'XMLHttpRequest' } })
       .then(function (r) { return r.ok ? r.json() : [] })
@@ -269,19 +254,75 @@
     nums.forEach(function (el) { io.observe(el) })
   }
 
+  async function copyText (text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(text); return } catch (e) {}
+    }
+    var previous = document.activeElement
+    var field = document.createElement('textarea')
+    field.value = text
+    field.readOnly = true
+    field.style.cssText = 'position:fixed;left:-9999px;top:0'
+    document.body.appendChild(field)
+    try {
+      field.select()
+      if (!document.execCommand('copy')) throw new Error('Copy failed')
+    } finally {
+      field.remove()
+      if (previous) previous.focus({ preventScroll: true })
+    }
+  }
+
+  function flashCopied (button) {
+    if (!button._copyTimer) button._copyLabel = button.textContent
+    clearTimeout(button._copyTimer)
+    button.textContent = 'Copied'
+    button.classList.add('is-copied')
+    button._copyTimer = setTimeout(function () {
+      button.textContent = button._copyLabel
+      button.classList.remove('is-copied')
+      button._copyTimer = null
+    }, 1500)
+  }
+
   // ---- Modal controller --------------------------------------------------
-  // Open:  <button data-rd-modal-open="MODAL_ID">
-  // Close: any element inside with data-rd-modal-close, the overlay, or Esc.
+  // Each feature owns its close action (history, pending promises, etc.).
+  // Track the order of opening, not the order of dialogs in the document.
+  var dialogs = []
+  function focusTargets (modal) {
+    return Array.from(modal.querySelectorAll('button, a[href], input, select, textarea, [tabindex], [contenteditable="true"], audio[controls], video[controls]')).filter(function (el) {
+      return el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[hidden], [inert], [aria-hidden="true"]') && el.getClientRects().length && getComputedStyle(el).visibility === 'visible'
+    })
+  }
+  function watchModal (modal) {
+    var opener
+    function sync () {
+      var index = dialogs.indexOf(modal)
+      if (modal.matches('.rd-open, .manage-modal-visible, .preview-visible, .ucm-visible')) {
+        if (index !== -1) return
+        dialogs.push(modal)
+        opener = document.activeElement
+        var targets = focusTargets(modal)
+        var first = targets.find(function (el) { return el.matches('[autofocus], [data-autofocus]') }) || targets[0]
+        if (first && !modal.contains(opener)) first.focus({ preventScroll: true })
+      } else if (index !== -1) {
+        dialogs.splice(index, 1)
+        if (index === dialogs.length && opener && opener.isConnected && (modal.contains(document.activeElement) || document.activeElement === document.body)) {
+          opener.focus({ preventScroll: true })
+        }
+        opener = null
+      }
+    }
+    new MutationObserver(sync).observe(modal, { attributes: true, attributeFilter: ['class'] })
+    sync()
+  }
   function initModals () {
-    var lastFocus = null
+    document.querySelectorAll('.rd-modal[role="dialog"], #manageModal, #previewModal').forEach(watchModal)
     function open (id) {
       var modal = document.getElementById(id)
       if (!modal) return
-      lastFocus = document.activeElement
       modal.classList.add('rd-open')
       modal.setAttribute('aria-hidden', 'false')
-      var focusable = modal.querySelector('[autofocus], button, a[href], input, .rd-modal-close')
-      if (focusable) focusable.focus()
       document.documentElement.style.overflow = 'hidden'
     }
     function close (modal) {
@@ -289,7 +330,6 @@
       modal.classList.remove('rd-open')
       modal.setAttribute('aria-hidden', 'true')
       document.documentElement.style.overflow = ''
-      if (lastFocus && lastFocus.focus) lastFocus.focus()
     }
     document.addEventListener('click', function (e) {
       var opener = e.target.closest('[data-rd-modal-open]')
@@ -299,20 +339,23 @@
       }
     })
     document.addEventListener('keydown', function (e) {
-      if (e.key !== 'Escape') return
-      var open = document.querySelector('.rd-modal.rd-open')
-      if (open) close(open)
-    })
-    // Focus trap
+      var modal = dialogs[dialogs.length - 1]
+      if (!modal || e.key !== 'Escape' || e.defaultPrevented) return
+      var dismiss = modal.querySelector('.rd-modal-close, .manage-modal-close, .preview-close, .ucm-btn-cancel')
+      if (!dismiss) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      dismiss.click()
+    }, true)
     document.addEventListener('keydown', function (e) {
-      if (e.key !== 'Tab') return
-      var modal = document.querySelector('.rd-modal.rd-open')
-      if (!modal) return
-      var f = modal.querySelectorAll('button, a[href], input, [tabindex]:not([tabindex="-1"])')
-      if (!f.length) return
-      var first = f[0], last = f[f.length - 1]
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
-      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
+      var modal = dialogs[dialogs.length - 1]
+      if (!modal || e.key !== 'Tab' || e.defaultPrevented) return
+      var targets = focusTargets(modal)
+      var index = targets.indexOf(document.activeElement)
+      if (index < 0 || index === (e.shiftKey ? 0 : targets.length - 1)) {
+        e.preventDefault()
+        if (targets.length) targets[e.shiftKey ? targets.length - 1 : 0].focus()
+      }
     })
   }
 
@@ -599,6 +642,30 @@
   // keepPlace: the player shell saves the page's place before it reloads (player-shell.js)
   window.OneGyUpdate = { busy: Update.busy, resume: Update.resume, keepPlace: Update.keepPlace }
 
+  // ---- Remote backup status of a file (backup_status in the file APIs) ---
+  // label for lists, text for details, tone as in .rd-pill, icon as SVG. An
+  // unknown status gives null: nothing is shown. Only backed_up may ever look
+  // like a finished backup.
+  var CLOUD = '<path d="M7 18.5a4.5 4.5 0 0 1-.6-9A6 6 0 0 1 18 8.8a4.9 4.9 0 0 1-.4 9.7z"/>'
+  var DISK = '<rect x="3.5" y="13" width="17" height="6.5" rx="2"/><path d="m5 13 2.4-6.6A2 2 0 0 1 9.3 5h5.4a2 2 0 0 1 1.9 1.4L19 13"/><path d="M16.5 16.3h.01"/>'
+  var BACKUP = {
+    guest: { label: 'Local only', text: 'Local only', note: 'Quick shares made without an account are never backed up.', tone: '', icon: DISK },
+    size: { label: 'Local only', text: 'Local only, too large for remote backup', note: 'This file is too large for remote backup. Keep another copy.', tone: 'warn', icon: DISK },
+    pending: { label: 'Backup pending', text: 'Pending, not backed up yet', note: 'This file is waiting for its remote backup.', tone: '', icon: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>' },
+    backed_up: { label: 'Backed up', text: 'Backed up', note: 'A verified copy is stored on a remote server.', tone: 'good', icon: CLOUD + '<path d="m9 13.2 2.2 2.1 4-4.2"/>' },
+    failed: { label: 'Backup failed', text: 'Failed, will be tried again', note: 'The remote backup of this file failed. It is tried again automatically. Keep another copy.', tone: 'bad', icon: '<path d="M10.4 4.6 2.6 18a1.8 1.8 0 0 0 1.6 2.7h15.6a1.8 1.8 0 0 0 1.6-2.7L13.6 4.6a1.8 1.8 0 0 0-3.2 0z"/><path d="M12 10v4M12 17.2h.01"/>' },
+    unavailable: { label: 'No remote backup', text: 'None, stored on this server only', note: 'This file has no confirmed remote copy, for example because remote backup is turned off. Keep another copy.', tone: '', icon: CLOUD + '<path d="M4 4l16 16"/>' }
+  }
+  window.OneGyBackup = {
+    info: function (status) {
+      var b = Object.prototype.hasOwnProperty.call(BACKUP, status) ? BACKUP[status] : null
+      return b && {
+        label: b.label, text: b.text, note: b.note, tone: b.tone,
+        icon: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + b.icon + '</svg>'
+      }
+    }
+  }
+
     document.addEventListener('submit', function (e) {
       var form = e.target && e.target.closest ? e.target.closest('form.js-logout-form') : null
       if (!form) return
@@ -621,5 +688,5 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot)
   else boot()
 
-  window.OneGyRedesign = { initNav: initNav, initNotifs: initNotifs, initReveal: initReveal, initCountUp: initCountUp, initModals: initModals, initMarquee: initMarquee, reduced: reduced }
+  window.OneGyRedesign = { copyText: copyText, flashCopied: flashCopied, watchModal: watchModal, initNav: initNav, initNotifs: initNotifs, initReveal: initReveal, initCountUp: initCountUp, initModals: initModals, initMarquee: initMarquee, reduced: reduced }
 })()

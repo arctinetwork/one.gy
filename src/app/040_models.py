@@ -589,17 +589,57 @@ class SyncUploadSession(db.Model):
     mode = db.Column(db.String(8), nullable=False)               # 'e2ee' | 'standard'
     chunk_count = db.Column(db.Integer, nullable=False)
     cipher_size = db.Column(db.BigInteger, nullable=False)       # container size (plaintext size in standard mode)
-    cipher_sha256 = db.Column(db.String(64), nullable=False)
+    cipher_sha256 = db.Column(db.String(64), nullable=False)     # '' until a streaming client knows it
     header_b64 = db.Column(db.String(32), nullable=True)
     meta_json = db.Column(db.Text, nullable=True)
-    parts_received = db.Column(db.Text, nullable=True)
+    # LONGTEXT: 1600 parts (100 GiB) take ~130 KB; TEXT caps at 64 KiB.
+    parts_received = db.Column(db.Text().with_variant(LONGTEXT(), 'mysql', 'mariadb'), nullable=True)
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
     expires_at = db.Column(db.DateTime, nullable=False, index=True)
     state = db.Column(db.String(16), nullable=False, default='open')  # open | committed | aborted
     committed_file_id = db.Column(db.String(36), nullable=True)
+    last_error = db.Column(db.Text, nullable=True)               # JSON error body of the last failed async complete
+    building = db.Column(db.Boolean, nullable=False, default=False, server_default='0')  # finalizer at work (only true while it holds the upload key)
+    # Set (committed) before the first publish of <file_id>.enc, when nothing had ever used
+    # file_id: storage leftovers under it since then are this session's own.
+    file_id_claimed_at = db.Column(db.DateTime, nullable=True)
     __table_args__ = (
         db.Index('uq_sync_upload_session_user_upload', 'user_id', 'upload_id', unique=True),
+    )
+
+class UploadSession(db.Model):
+    """Resumable website or guest upload (275_upload_sessions.py). Columns shared with
+    SyncUploadSession mean the same. An open row reserves the finished file's size in
+    the owner's quota or the guest storage cap until expires_at."""
+    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id', ondelete='CASCADE'), nullable=True, index=True)  # NULL = guest
+    owner_key = db.Column(db.String(64), nullable=False)         # 'user:<id>', or the guest's token_hash
+    token_hash = db.Column(db.String(64), nullable=False)        # SHA-256(X-Upload-Token)
+    upload_id = db.Column(db.String(64), nullable=False)
+    file_id = db.Column(db.String(36), nullable=False)
+    folder_id = db.Column(db.Integer, nullable=True)
+    is_temp = db.Column(db.Boolean, nullable=False)              # public 24 h file instead of a drive file
+    mode = db.Column(db.String(8), nullable=False)               # 'e2ee' | 'standard'
+    chunk_count = db.Column(db.Integer, nullable=False)
+    plain_size = db.Column(db.BigInteger, nullable=False)
+    cipher_size = db.Column(db.BigInteger, nullable=False)
+    cipher_sha256 = db.Column(db.String(64), nullable=True)
+    header_b64 = db.Column(db.String(32), nullable=True)
+    meta_json = db.Column(db.Text, nullable=False)
+    parts_received = db.Column(db.Text().with_variant(LONGTEXT(), 'mysql', 'mariadb'), nullable=True)
+    guest_user_id = db.Column(db.String(36), nullable=False)     # File.user_id
+    manager_cookie_id = db.Column(db.String(64), nullable=True)  # File.manager_cookie_id
+    ip_hash = db.Column(db.String(64), nullable=False, index=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+    state = db.Column(db.String(16), nullable=False, default='open')  # open | committed | aborted
+    committed_file_id = db.Column(db.String(36), nullable=True)
+    last_error = db.Column(db.Text, nullable=True)
+    building = db.Column(db.Boolean, nullable=False, default=False, server_default='0')  # finalizer at work (only true while it holds the upload key)
+    __table_args__ = (
+        db.Index('uq_upload_session_owner_upload', 'owner_key', 'upload_id', unique=True),
     )
 
 class Notification(db.Model):
@@ -941,6 +981,7 @@ class MusicRequest(db.Model):
     cover_url = db.Column(db.String(500), nullable=True)
     artist_dz = db.Column(db.BigInteger, nullable=True)   # main artist (the artist itself for kind 'artist')
     duration_ms = db.Column(db.Integer, nullable=True)
+    norm_key = db.Column(db.String(191), nullable=True)  # song identity including album and title version evidence
     # Deezer track ids this request queued (JSON list), for progress.
     tracks_json = db.Column(db.Text, nullable=True)
     source = db.Column(db.String(12), nullable=False, default='search')
@@ -1132,8 +1173,17 @@ _SETTING_DEFAULTS = {
     'health_check_failure_threshold': '3',
     'integrity_scrub_max_seconds': '600',
     'storage_cache_ttl_minutes': '30',
-    'temp_max_gb': '1.0',
-    'temp_total_max_gb': '0',
+    # Upload limits in GiB of original file size (275_upload_sessions.py). One request
+    # body stays capped by MAX_SIZE_GB; larger files go through upload sessions.
+    'temp_max_gb': '100.0',
+    'account_upload_max_gb': '100.0',
+    # Guest files plus open guest uploads, at-rest size (0 = no cap). One full
+    # standard guest upload needs 4/3 of temp_max_gb.
+    'temp_total_max_gb': '300.0',
+    'guest_upload_concurrency': '3',  # open guest uploads per IP
+    'upload_min_free_gb': '20.0',     # disk space new uploads must leave free
+    # Largest file copied to the remote storage nodes.
+    'remote_backup_max_gb': '5.0',
     'music_rescan_interval_seconds': '300',
     # Music pipeline (music_worker.py): both off until an admin turns them on.
     'music_discovery_enabled': False,
@@ -1660,6 +1710,12 @@ def _clear_pending_remote_deletes_for(category, object_ids):
             pass
         print(f'[STORAGE] Failed to clear pending remote-delete tombstones for {category}/{ids}: {e}')
         raise
+
+
+class DownloadTotal(db.Model):
+    """Singleton: completed transfers survive deletion of their File rows."""
+    id = db.Column(db.Integer, primary_key=True)
+    completed = db.Column(db.BigInteger, nullable=False, default=0)
 
 
 class SystemMetricSnapshot(db.Model):

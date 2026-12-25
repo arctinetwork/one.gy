@@ -35,6 +35,7 @@ Design rationale: `docs/desktop-client-plan.md` (DEV-only doc), sections 7–8.
 | 429 | `rate_limited` | Honour `Retry-After`. |
 | 500 | `integrity_error` | Stored payload failed a size/checksum check; retry later. |
 | 503 | `busy` | Honour `Retry-After`. |
+| 507 | `storage_full` | The server's disk is too full for this upload; retry later. |
 | 503 | `totp_unavailable` | Device authorization only: the account's 2FA secret cannot be read on the server. Not retryable; the admin must fix it. |
 
 ## Node shapes
@@ -232,9 +233,14 @@ bytes, nonces 12 (`400`). Without a grant only items inside the scope
 ### `GET /apiv1/sync/capabilities` (device)
 ```json
 {"protocol": 1, "chunk_size": 67108864, "small_upload_max": 8388608,
- "max_upload": 10737418240, "max_parallel_transfers": 2, "poll_min_seconds": 5,
+ "max_upload": 107374214417, "max_parallel_transfers": 2, "poll_min_seconds": 5,
+ "deferred_sha256": true, "async_complete": true, "remote_backup_max_bytes": 5368709120,
  "versioning": true, "backups": true, "min_client_version": "0.1.0"}
 ```
+`max_upload` is the E2EE container size of the largest accepted file (admin setting
+`account_upload_max_gb`, original size, default 100 GiB = 1600 parts). `deferred_sha256` /
+`async_complete`: see "Upload sessions". Files above `remote_backup_max_bytes` are not
+copied to remote storage nodes.
 `versioning` is `false` when the admin set `file_version_retention_count` to 0.
 
 ### `GET /apiv1/sync/cursor` (device)
@@ -287,7 +293,7 @@ current `seq` differs → `412` with `current`.
 | `POST /apiv1/sync/folders/<id>/move` | `{"parent_id": 3 or null, "if_seq"}` (no cycles → `400`; plaintext name already used in the target → `409 conflict`) |
 | `POST /apiv1/sync/folders/<id>/rename` | E2EE `{"encrypted_name", "name_nonce", "if_seq"}` (name key unchanged); standard `{"name", "if_seq"}` |
 | `POST /apiv1/sync/files/<id>/trash` | `{"if_seq"}` → soft delete, `trashed_by_device_id` set |
-| `POST /apiv1/sync/folders/<id>/trash` | `{"if_seq"}` → soft delete of the subtree |
+| `POST /apiv1/sync/folders/<id>/trash` | `{"if_seq", "if_empty"?}` → soft delete of the subtree. With `if_empty: true` (duplicate-folder cleanup), live children cause `412 precondition_failed` instead. |
 | `POST /apiv1/sync/files/<id>/restore` | `{}` (not in the trash → `404`) |
 | `POST /apiv1/sync/folders/<id>/restore` | `{}`; brings back what was trashed with the folder (not in the trash → `404`) |
 | `POST /apiv1/sync/files/<id>/meta` | `{"encrypted_meta", "meta_nonce", "if_content_version"}` (required; mismatch → `412`; E2EE files only) |
@@ -304,6 +310,8 @@ generates one. `upload_id` (≤64 chars) is the idempotency key, unique per user
 repeating a committed upload returns `200 {"existing": true, "node": …}`
 (also for a replace, until `sync_upload_session_ttl` after it; a replaced file
 keeps the `upload_id` it was created with).
+Upload answers (`node`) also carry `backup_status`: `pending`, `backed_up`, `failed`,
+`size` (above `remote_backup_max_gb`) or `unavailable`; other node lists do not.
 `encrypted_meta` + `meta_nonce` are optional but go together. Writes into a
 backup folder of another device → `403 read_only`.
 
@@ -327,11 +335,15 @@ A `file` part larger than `small_upload_max` → `400` (use a session).
 - `POST /apiv1/sync/uploads` JSON: `upload_id`, `file_id`?, `folder_id`, `mode`,
   `chunk_count`, `cipher_size`, `cipher_sha256` (of the whole container, or of
   the plaintext in standard mode), E2EE: `header_b64` (17 bytes) + the E2EE
-  fields above; standard: `name`, `plain_size` (`cipher_size` may be omitted or
+  fields above; `cipher_sha256` may be left out (a streaming client does not know it yet)
+  and sent with complete, or never: parts are then re-hashed against their
+  receipts while assembling, and reopening the `upload_id` with another
+  `header_b64`, `chunk_count` or size → `409`; standard: `name`, `plain_size` (`cipher_size` may be omitted or
   must equal it); replace: `replace_file_id`, `base_content_version`.
   `chunk_count` ≤ payload size / 1 MiB + 1 (non-final parts carry ≥ 1 MiB);
-  size ≤ `max_upload` (`400`). Quota is checked advisorily here, counting this
-  user's other open sessions as in-flight bytes (`413`).
+  original size ≤ `account_upload_max_gb` (`400`). Quota is checked advisorily here, counting this
+  user's other open sessions (sync and website) as in-flight bytes (`413`); the server's free disk
+  must hold the parts and the assembled file (`507`).
   → `201 {"session_id", "file_id", "parts_received": [], "expires_at"}`.
   Same `upload_id` again → `200` with the same session body (or
   `200 {"existing": true, "node"}` once committed).
@@ -341,10 +353,12 @@ A `file` part larger than `small_upload_max` → `400` (use a session).
   `chunk_size`. `Content-Length` required. Body not matching the header hash →
   `400`. → `200` with the session body (`expires_at` slides). Same index + same
   hash again → `200`; different hash → `409`.
-- `GET /apiv1/sync/uploads/<sid>` → `{"session_id", "file_id", "parts_received": [0,1], "expires_at"}`
-  (all session bodies have this shape). Unknown, expired or aborted → `404`.
+- `GET /apiv1/sync/uploads/<sid>` → `{"session_id", "file_id", "parts_received": [0,1], "expires_at", "state", "error"}`
+  (all session bodies have this shape). `state`: `open`, `finalizing` or `committed` (then `node` is
+  added). `error`: why the last async complete failed while the parts were kept. Unknown, expired or
+  aborted → `404`, with `last_error` when an async complete gave the session up.
 - `POST /apiv1/sync/uploads/<sid>/complete` JSON (optional
-  `encrypted_thumbnail_b64`, `thumbnail_nonce`) → assembles, validates the
+  `encrypted_thumbnail_b64`, `thumbnail_nonce`, `cipher_sha256`, `async`) → assembles, validates the
   container, checks `cipher_sha256`, checks quota under the quota lock, commits.
   → `201`/`200 <node>`. Missing parts → `400` with `missing: [i, …]`. A size /
   `cipher_sha256` mismatch, an invalid container or a stored part the server
@@ -352,6 +366,15 @@ A `file` part larger than `small_upload_max` → `400` (use a session).
   start over). A commit refused for good (`400`/`404`/`409`: target gone,
   version conflict, `file_id` taken) aborts the session too. Completing an already committed session →
   `200 {"existing": true, "node"}`.
+- `"async": true` on complete: the server finishes the file on its own thread. Done within about
+  10 s → the answers above; else `202` with a session body in state `finalizing`: poll `GET` every
+  2–5 s until `committed` (`node`) or `open` with `error` (complete again later). `open` without
+  `error` and with every part received (server restarted) → complete again. The rate limiter's
+  `Retry-After` on a `202` means nothing. Without `async` the request blocks until the file is committed.
+- After `500`, `503`, `507` or `413` the session, its parts and its `file_id` stay usable: complete again. The id is reserved for
+  the session from its first commit attempt, so traces of that attempt do not count as "taken"; any other use of the id does.
+- An `upload_id` held by a trashed or website file → `409 conflict` at create (use a new one). Completing the session that
+  made a file trashed since → `200 {"existing": true, "node"}` with `is_trashed: true`.
 - `DELETE /apiv1/sync/uploads/<sid>` → `204`.
 - Sessions idle longer than `sync_upload_session_ttl` (default 86400 s) are deleted.
 

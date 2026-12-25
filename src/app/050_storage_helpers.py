@@ -330,6 +330,169 @@ def _connect_storage_node_socket(hostname, port, timeout):
     raise last_error
 
 
+# ── Remote backup policy ─────────────────────────────────────────────────────
+# Files uploaded without an account and files whose original size is above the
+# limit are kept on local disk only: neither the payload nor its thumbnails are
+# written to a remote node. The one rule lives here, as a row check
+# (_remote_backup_exclusion) and as the equivalent SQL (_remote_backup_clause);
+# every replication, requeue, purge and status path asks one of the two.
+# Remote copies made before a file became local-only are never deleted by it and
+# stay usable for recovery until the file itself is deleted or rewritten.
+_REMOTE_BACKUP_SETTING = 'remote_backup_max_gb'
+_REMOTE_BACKUP_MAX_GB = 5.0  # hard ceiling: the setting can only lower it
+
+
+class _RemoteBackupIneligible(Exception):
+    """A remote write was refused by the remote backup policy."""
+
+
+def _remote_backup_max_bytes(fresh=False):
+    """Largest original file size that gets remote copies; 0 = none do.
+
+    An unreadable or invalid setting yields 0 (fail safe). fresh=True bypasses
+    the settings cache and lets a DB error propagate, for the replication cycle."""
+    if fresh:
+        raw = db.session.query(AppSetting.value).filter(AppSetting.key == _REMOTE_BACKUP_SETTING).scalar()
+    else:
+        raw = _get_raw_setting(_REMOTE_BACKUP_SETTING)
+        if raw is _DB_ERROR_SENTINEL:
+            return 0
+    if raw is None:
+        raw = _SETTING_DEFAULTS.get(_REMOTE_BACKUP_SETTING, _REMOTE_BACKUP_MAX_GB)
+    try:
+        limit_gb = float(raw)
+    except (TypeError, ValueError):
+        return 0
+    if not 0 < limit_gb < float('inf'):  # also NaN
+        return 0
+    return int(min(limit_gb, _REMOTE_BACKUP_MAX_GB) * 1024 ** 3)
+
+
+def _e2ee_container_size(plain_size):
+    """Stored bytes of the E2EE container the clients build for plain_size bytes.
+    No valid container this large holds more: chunks are capped at 64 MiB."""
+    chunks = max(1, -(-plain_size // _E2EE_MAX_PLAINTEXT_CHUNK))
+    return _E2EE_HEADER_SIZE + chunks * (4 + _E2EE_GCM_TAG_SIZE) + plain_size
+
+
+def _remote_backup_exclusion(file, max_bytes=None, live_owners=None):
+    """Why file gets no remote copies ('guest', 'size', 'unavailable'), or None
+    when it does. 'unavailable' covers an unknown row or size, and backups being
+    switched off. A previous version (no owner of its own) follows its live
+    file's owner; live_owners is a preloaded {live id: owner id} for batches."""
+    if file is None:
+        return 'unavailable'
+    owner_id = file.registered_user_id
+    if file.version_of_id:
+        if live_owners is None:
+            live_owners = dict(db.session.query(File.id, File.registered_user_id).filter(
+                File.id == file.version_of_id).all())
+        if file.version_of_id not in live_owners:
+            return 'unavailable'
+        owner_id = live_owners[file.version_of_id]
+    if owner_id is None:
+        return 'guest'
+    if max_bytes is None:
+        max_bytes = _remote_backup_max_bytes()
+    if max_bytes <= 0 or file.size is None or file.size < 0:
+        return 'unavailable'
+    if file.is_e2e_encrypted:
+        # File.size is the stored container here, as is disk_size.
+        too_large = max(file.size, file.disk_size or 0) > _e2ee_container_size(max_bytes)
+    else:
+        too_large = file.size > max_bytes
+    return 'size' if too_large else None
+
+
+def _remote_backup_clause(max_bytes=None):
+    """SQL twin of "_remote_backup_exclusion(file) is None" over File rows.
+    Never NULL, so it can be negated with == 0."""
+    if max_bytes is None:
+        max_bytes = _remote_backup_max_bytes()
+    if max_bytes <= 0:
+        return db.literal(0)
+    container_max = _e2ee_container_size(max_bytes)
+    live = db.aliased(File)
+    owned = db.or_(
+        db.and_(db.func.coalesce(File.version_of_id, '') == '', File.registered_user_id.isnot(None)),
+        db.session.query(live.id).filter(
+            live.id == File.version_of_id, live.registered_user_id.isnot(None),
+        ).correlate(File).exists(),
+    )
+    fits = db.or_(
+        db.and_(File.is_e2e_encrypted == True, File.size <= container_max,
+                db.func.coalesce(File.disk_size, 0) <= container_max),
+        db.and_(db.func.coalesce(File.is_e2e_encrypted, False) == False, File.size <= max_bytes),
+    )
+    return db.case((db.and_(File.size >= 0, owned, fits), 1), else_=0)
+
+
+def _file_backup_statuses(files):
+    """{file.id: status} for File rows, in a fixed number of queries per 500.
+
+    guest        uploaded without an account, local only by policy
+    size         above the remote backup size limit, local only by policy
+    pending      waiting for (the verification of) its first remote copy
+    backed_up    a remote node holds the current content, confirmed by hash
+    failed       every remote node failed to take it (retried automatically)
+    unavailable  backups are off, no remote node is enabled, or state unknown
+
+    guest/size win over a copy left on a remote node from before the policy
+    applied, because that copy is no longer maintained."""
+    files = [f for f in files if f is not None]
+    statuses = {}
+    try:
+        max_bytes = _remote_backup_max_bytes()
+        eligible = []
+        for chunk in _in_chunks(files):
+            live_ids = {f.version_of_id for f in chunk if f.version_of_id}
+            live_owners = dict(db.session.query(File.id, File.registered_user_id).filter(
+                File.id.in_(live_ids)).all()) if live_ids else {}
+            for f in chunk:
+                reason = _remote_backup_exclusion(f, max_bytes, live_owners)
+                if reason:
+                    statuses[f.id] = reason
+                else:
+                    eligible.append(f)
+        if not eligible:
+            return statuses
+        node_ids = [nid for (nid,) in db.session.query(StorageNode.id).filter(
+            StorageNode.node_type != 'local', StorageNode.is_enabled == True,
+            db.or_(StorageNode.status.is_(None), StorageNode.status != 'draining'),
+        ).all()]
+        if not node_ids:
+            statuses.update((f.id, 'unavailable') for f in eligible)
+            return statuses
+        for chunk in _in_chunks(eligible):
+            replicas = {}
+            for row in db.session.query(
+                FileReplica.file_id, FileReplica.status, FileReplica.checksum,
+                FileReplica.checksum_verified, FileReplica.size_bytes,
+            ).filter(FileReplica.file_id.in_([f.id for f in chunk]), FileReplica.node_id.in_(node_ids)).all():
+                replicas.setdefault(row.file_id, []).append(row)
+            for f in chunk:
+                rows = replicas.get(f.id, [])
+                if any(r.status == 'synced' and r.checksum_verified is True
+                       and r.checksum and r.checksum == f.payload_checksum
+                       and (r.size_bytes is None or f.disk_size is None or r.size_bytes == f.disk_size)
+                       for r in rows):
+                    statuses[f.id] = 'backed_up'
+                elif len(rows) >= len(node_ids) and all(r.status in ('error', 'missing') for r in rows):
+                    statuses[f.id] = 'failed'
+                else:
+                    statuses[f.id] = 'pending'
+    except Exception as e:
+        print(f'[STORAGE] Failed to read file backup status: {e}')
+        for f in files:
+            statuses.setdefault(f.id, 'unavailable')
+    return statuses
+
+
+def _file_backup_status(file):
+    """Backup status of one File row; see _file_backup_statuses()."""
+    return _file_backup_statuses([file]).get(file.id, 'unavailable') if file is not None else 'unavailable'
+
+
 # Non-E2EE thumbnails are stored as Fernet tokens so no storage node holds a
 # readable preview. Every token of the current format starts with this prefix
 # (version byte 0x80 + a 64-bit timestamp below 2**32); anything else is a

@@ -160,6 +160,7 @@ body.rd-app{ background:transparent; }
 /* An error may take a second line; the row grows for it, the rest stays centred. */
 .dk-tr-row[data-state="failed"] .dk-tr-status{ display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; padding:4px 0; white-space:normal; line-height:1.35; color:var(--bad); }
 .dk-tr-panel[data-tab="active"] .dk-tr-row[data-state="done"] .dk-tr-status{ color:var(--good); }
+.dk-tr-panel .dk-tr-row[data-state="done"]:is([data-backup="size"], [data-backup="failed"]) .dk-tr-status{ color:var(--warn); }
 /* Buttons wait for the pointer or the keyboard; Resume stays, it is the way back. */
 .dk-tr-actions{ display:flex; justify-content:flex-end; opacity:0; transition:opacity .12s; }
 .dk-tr-row:is(:hover, :focus-within, [data-state="paused"]) .dk-tr-actions{ opacity:1; }
@@ -176,6 +177,8 @@ body.rd-app{ background:transparent; }
 .dk-tr-row.is-plan .dk-tr-name{ color:var(--text-dim); }
 /* Finished rows have no buttons: the room goes to the status (an error needs it). */
 .dk-tr-panel:is([data-tab="done"], [data-tab="failed"]) .dk-tr-row{ grid-template-columns:16px minmax(0,1fr) 13rem 5rem; padding-right:14px; }
+/* Uploads say here how their remote backup stands. */
+.dk-tr-panel[data-tab="done"] .dk-tr-row{ grid-template-columns:16px minmax(0,1fr) 17rem 5rem; }
 .dk-tr-panel[data-tab="failed"] .dk-tr-row{ grid-template-columns:16px minmax(0,1fr) 20rem 5rem; }
 .dk-tr-panel:is([data-tab="done"], [data-tab="failed"]) .dk-tr-actions{ display:none; }
 .dk-tr-foot{ display:flex; align-items:center; gap:8px; min-height:40px; padding:0 8px 0 14px; border-top:1px solid var(--line); font-size:.78rem; color:var(--text-dim); font-variant-numeric:tabular-nums; }
@@ -186,6 +189,9 @@ body.rd-app{ background:transparent; }
 .dk-tr-pager .rd-icon-btn:disabled{ opacity:.35; cursor:default; background:none; }
 .dk-tr-pager .dk-icon svg{ width:15px; height:15px; }
 .dk-tr-prev .dk-icon{ transform:scaleX(-1); }
+
+.dk-confirm-list{ max-height:10rem; margin-top:12px; overflow:auto; font-size:.84rem; color:var(--text-dim); overflow-wrap:anywhere; }
+.dk-dialog .rd-modal-head .rd-h3{ min-width:0; overflow-wrap:anywhere; }
 
 /* ---- Issues ----------------------------------------------------------------------------------------- */
 .dk-banner{ align-items:center; margin-bottom:16px; }
@@ -313,6 +319,7 @@ label.dk-tree-name{ cursor:pointer; }
   .dk-toolbar-right{ justify-content:flex-start; }
   .ui-v2 .dk-tr-panel .dk-tr-row{ grid-template-columns:16px minmax(0,1fr) 9rem 44px; }
   .ui-v2 .dk-tr-panel:is([data-tab="done"], [data-tab="failed"]) .dk-tr-row{ grid-template-columns:16px minmax(0,1fr) 9rem; }
+  .dk-tr-panel[data-tab="done"] .dk-tr-status{ padding:4px 0; white-space:normal; line-height:1.35; }
   .dk-tr-where, .dk-tr-amount{ display:none; }
 }
 @media (prefers-reduced-motion:reduce){

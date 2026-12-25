@@ -4,6 +4,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,9 @@ import (
 // Version is the client release (CLI, engine and ONE.GY Desktop); builds set it
 // with -ldflags "-X github.com/tifuck/one.gy/client/internal/config.Version=<client/VERSION>".
 var Version = "0.1.0"
+
+// ErrLockHeld: another process holds the lock file (TryLock).
+var ErrLockHeld = errors.New("lock held by another process")
 
 // Protocol is the engine IPC protocol version.
 const Protocol = 1

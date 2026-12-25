@@ -36,9 +36,9 @@ async function safeParseJSON(response) {
   }
   const text = await response.text()
   if (text.includes('CSRF')) {
-    throw new Error('SESSION EXPIRED. PLEASE REFRESH THE PAGE AND TRY AGAIN')
+    throw new Error('Session expired. Please refresh the page and try again')
   }
-  throw new Error(response.status === 429 ? 'TOO MANY ATTEMPTS. PLEASE WAIT' : 'REQUEST FAILED. PLEASE REFRESH THE PAGE')
+  throw new Error(response.status === 429 ? 'Too many attempts. Please wait' : 'Request failed. Please refresh the page')
 }
 
 document.getElementById('twoFactorForm').addEventListener('submit', async function(e) {
@@ -49,7 +49,7 @@ document.getElementById('twoFactorForm').addEventListener('submit', async functi
   const totpCode = document.getElementById('totp_code').value.trim()
 
   if (!totpCode || totpCode.length !== 6) {
-    showFlash('PLEASE ENTER A 6-DIGIT CODE', 'error')
+    showFlash('Please enter a 6-digit code', 'error')
     return
   }
 
@@ -70,7 +70,7 @@ document.getElementById('twoFactorForm').addEventListener('submit', async functi
     const result = await safeParseJSON(response)
 
     if (!response.ok) {
-      throw new Error(result.error || 'VERIFICATION FAILED')
+      throw new Error(result.error || 'Verification failed')
     }
 
     // E2EE keys stay locked here: the password is not available at this step,
@@ -78,7 +78,7 @@ document.getElementById('twoFactorForm').addEventListener('submit', async functi
     window.location.href = result.redirect || '{{ url_for("files") }}'
   } catch (err) {
     console.error('[2FA]', err)
-    showFlash(err.message || 'VERIFICATION FAILED', 'error')
+    showFlash(err.message || 'Verification failed', 'error')
     btn.disabled = false
     btn.textContent = 'Verify'
     document.getElementById('totp_code').value = ''

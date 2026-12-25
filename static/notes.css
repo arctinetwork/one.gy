@@ -131,7 +131,7 @@
   background:var(--surface); color:var(--text-dim);
 }
 .nt-item-ico svg{ width:16px; height:16px; }
-.nt-item.has-color .nt-item-ico{ background:color-mix(in srgb,var(--nt-color) 18%,transparent); color:var(--nt-color); }
+.nt-item.has-color .nt-item-ico{ background:color-mix(in srgb,var(--nt-color) 18%,transparent); color:var(--text); }
 .nt-item.is-active .nt-item-ico{ background:color-mix(in srgb,var(--nt-color,var(--accent)) 20%,transparent); }
 .nt-item:not(.has-color).is-active .nt-item-ico{ color:var(--accent); }
 .nt-item-main{ flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:2px; }

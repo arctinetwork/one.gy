@@ -633,7 +633,16 @@ def _migrate_legacy_thumbnail_blobs(thumb_file):
     return True
 
 
+def _seed_download_total():
+    # Start at the legacy dashboard value once, never recompute it after a purge.
+    if db.session.get(DownloadTotal, 1) is None:
+        total = db.session.query(db.func.sum(File.download_count)).scalar()
+        db.session.add(DownloadTotal(id=1, completed=int(total or 0)))
+        db.session.commit()
+
+
 def _run_post_schema_data_migrations():
+    _seed_download_total()
     users_without_color = User.query.filter(User.avatar_color.is_(None)).all()
     if users_without_color:
         for u in users_without_color:
@@ -989,15 +998,13 @@ def _warn_if_guest_temp_cap_disabled():
     """DEPLOYMENT NOTE (residual audit item l).
 
     The AGGREGATE cap on anonymous temp uploads is the runtime setting
-    `temp_total_max_gb`, whose default is 0 = DISABLED. With 0 the only bound
-    on guest/temp storage is the PER-FILE `temp_max_gb`, so an anonymous
-    client can fill the volume with many sub-limit files. The default is
-    deliberately NOT changed in code: flipping it would start returning 507 on
-    deployments whose legitimate guest backlog already exceeds any number we
-    could pick -- a silent compatibility break. Instead the setting is
-    surfaced loudly at every boot so the operator owns the choice. Once set
-    (same AppSetting store as temp_max_gb) the cap is enforced by the advisory
-    pre-check AND the finalize-time flock reservation."""
+    `temp_total_max_gb`. Its default bounds guests (three full uploads at the
+    default 100 GiB per file), but an operator can store 0 = DISABLED: then the
+    only bound on guest/temp storage is the PER-FILE `temp_max_gb` (plus
+    `upload_min_free_gb` for upload sessions), so an anonymous client can fill
+    the volume with many sub-limit files. That choice is surfaced loudly at
+    every boot. A cap is enforced by the advisory pre-check, the upload-session
+    reservations AND the finalize-time flock reservation."""
     try:
         guest_temp_cap_gb = get_float_setting('temp_total_max_gb')
     except Exception as cap_err:

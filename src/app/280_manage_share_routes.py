@@ -81,7 +81,7 @@ def manage(token):
     else:
         back_url, back_label = url_for('index'), 'Go home'
 
-    return render_template('manage.html', is_folder=False, back_url=back_url, back_label=back_label, file=file, selected_expire=selected_expire, share_url=share_url, qr_data=qr_data, source=source, inherited_public=inherited_public, parent_is_browsable=parent_is_browsable)
+    return render_template('manage.html', is_folder=False, back_url=back_url, back_label=back_label, file=file, selected_expire=selected_expire, share_url=share_url, qr_data=qr_data, source=source, inherited_public=inherited_public, parent_is_browsable=parent_is_browsable, backup_status=_file_backup_status(file))
 
 @app.route('/manage/<token>', methods=['POST'])
 @csrf.exempt

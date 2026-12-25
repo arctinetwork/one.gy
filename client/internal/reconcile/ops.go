@@ -16,7 +16,7 @@
 // the expected state of the entry at From (moves, conflicts) or else Path;
 // Target is the expected state at Path for moves and new local items.
 // Expect{Absent: true} means nothing may exist there; otherwise kind, size,
-// mtime (at the file system's precision) and, when non-empty, the file id
+// mtime (at the file system's precision), ctime if available and non-empty file id
 // must match. Remote checks: RemoteSeq > 0 is sent as if_seq; ContentVersion
 // is base_content_version for a replace and the expected version for a
 // download (with PayloadChecksum as If-Match). Base is the synced row the op
@@ -111,6 +111,7 @@ type Expect struct {
 	ID      localfs.FileID
 	Size    int64
 	MtimeNs int64
+	CtimeNs int64 // Linux files; zero when unavailable or in older journal entries
 }
 
 // Op is one planned step; see the package doc for each kind's fields.
@@ -129,6 +130,7 @@ type Op struct {
 	Local           *Expect
 	Target          *Expect
 	RemoteSeq       int64
+	RequireEmpty    bool // TrashRemote of a merged duplicate folder only
 	ContentVersion  int64
 	PayloadChecksum string
 	RemoteSize      int64 // Conflict: size of the one.gy version (preview)

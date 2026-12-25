@@ -543,7 +543,10 @@ def apiv1_sync_capabilities():
         'protocol': SYNC_PROTOCOL,
         'chunk_size': SYNC_CHUNK_SIZE,
         'small_upload_max': SYNC_SMALL_UPLOAD_MAX,
-        'max_upload': app.config['MAX_CONTENT_LENGTH'],
+        'max_upload': _upload_max_container_bytes(),
+        'remote_backup_max_bytes': _upload_setting_bytes('remote_backup_max_gb'),
+        'deferred_sha256': True,
+        'async_complete': True,
         'max_parallel_transfers': SYNC_MAX_PARALLEL_TRANSFERS,
         'poll_min_seconds': SYNC_POLL_MIN_SECONDS,
         'versioning': get_numeric_setting('file_version_retention_count') > 0,
@@ -1155,6 +1158,9 @@ def apiv1_sync_folder_trash(folder_id):
     body, error = _sync_body_or_error()
     if error:
         return error
+    if_empty = body.get('if_empty', False)
+    if not isinstance(if_empty, bool):
+        return _sync_error(400, 'bad_request', 'if_empty must be a boolean', field='if_empty')
     uid = g.api_user.id
     lifecycle_lock = _acquire_user_lifecycle_lock(uid)
     try:
@@ -1172,6 +1178,9 @@ def apiv1_sync_folder_trash(folder_id):
         subtree_ids = list(_collect_descendant_folder_ids([folder.id], include_roots=True))
         files_in_subtree = _sync_owned_files_query(uid).filter(
             File.folder_id.in_(subtree_ids), File.is_trashed == False).all()
+        # A child may have arrived after the device planned a duplicate-folder merge.
+        if if_empty and (len(subtree_ids) > 1 or files_in_subtree):
+            return _sync_error(412, 'precondition_failed', 'Folder is not empty', current=_sync_folder_node(folder))
         trash_folder_recursive(folder.id)
         for file in files_in_subtree:
             if file.is_trashed:

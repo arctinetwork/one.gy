@@ -307,6 +307,11 @@ func (c *Client) TrashFolder(ctx context.Context, id int64, ifSeq *int64) (*Node
 	return c.mutate(ctx, "folders", strconv.FormatInt(id, 10), "trash", ifSeqBody{ifSeq})
 }
 
+// TrashEmptyFolder only removes an empty duplicate left by a merge.
+func (c *Client) TrashEmptyFolder(ctx context.Context, id int64, ifSeq *int64) (*Node, error) {
+	return c.mutate(ctx, "folders", strconv.FormatInt(id, 10), "trash", map[string]any{"if_seq": ifSeq, "if_empty": true})
+}
+
 func (c *Client) RestoreFile(ctx context.Context, id string) (*Node, error) {
 	return c.mutate(ctx, "files", id, "restore", struct{}{})
 }
@@ -440,7 +445,12 @@ func (c *Client) CreateSession(ctx context.Context, fields map[string]any) (sess
 // PutPart uploads part i with its SHA-256; re-sending identical bytes is safe.
 func (c *Client) PutPart(ctx context.Context, sessionID string, i int, data []byte) error {
 	sum := sha256.Sum256(data)
-	h := http.Header{"X-Content-Sha256": {hex.EncodeToString(sum[:])}}
+	return c.PutPartSum(ctx, sessionID, i, data, hex.EncodeToString(sum[:]))
+}
+
+// PutPartSum is PutPart for a part whose SHA-256 (hex) the caller knows.
+func (c *Client) PutPartSum(ctx context.Context, sessionID string, i int, data []byte, sum string) error {
+	h := http.Header{"X-Content-Sha256": {sum}}
 	_, err := c.jsonCall(ctx, request{method: "PUT", path: "/apiv1/sync/uploads/" + url.PathEscape(sessionID) + "/parts/" + strconv.Itoa(i),
 		body: data, contentType: "application/octet-stream", header: h, idempotent: true, content: true}, nil, nil)
 	return err
@@ -452,19 +462,36 @@ func (c *Client) SessionStatus(ctx context.Context, sessionID string) (*Session,
 	return &out, err
 }
 
-// CompleteSession commits the session; thumbB64/thumbNonce are optional.
-func (c *Client) CompleteSession(ctx context.Context, sessionID, thumbB64, thumbNonce string) (node *Node, existing bool, err error) {
-	body := map[string]string{}
-	if thumbB64 != "" {
-		body["encrypted_thumbnail_b64"], body["thumbnail_nonce"] = thumbB64, thumbNonce
+// CompleteSession commits the session. opt may hold cipher_sha256 (when create
+// had none) and encrypted_thumbnail_b64 + thumbnail_nonce. The answer is
+// committed with its node, or finalizing (poll SessionStatus): a server that
+// knows no asynchronous completion ignores the wish and answers when done.
+func (c *Client) CompleteSession(ctx context.Context, sessionID string, opt map[string]any) (*Session, error) {
+	body := map[string]any{"async": true}
+	for k, v := range opt {
+		body[k] = v
 	}
-	b, _ := json.Marshal(body)
-	raw, _, err := c.rawCall(ctx, request{method: "POST", path: "/apiv1/sync/uploads/" + url.PathEscape(sessionID) + "/complete",
+	b, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	raw, status, err := c.rawCall(ctx, request{method: "POST", path: "/apiv1/sync/uploads/" + url.PathEscape(sessionID) + "/complete",
 		body: b, contentType: "application/json", idempotent: true, slow: true})
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return decodeNodeOrExisting(raw)
+	if status == http.StatusAccepted {
+		var s Session
+		if err := json.Unmarshal(raw, &s); err != nil || s.State == "" {
+			return nil, fmt.Errorf("bad complete response")
+		}
+		return &s, nil
+	}
+	n, _, err := decodeNodeOrExisting(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &Session{SessionID: sessionID, FileID: n.IDString(), State: SessionCommitted, Node: n}, nil
 }
 
 func (c *Client) AbortSession(ctx context.Context, sessionID string) error {

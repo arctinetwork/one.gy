@@ -32,7 +32,7 @@
   async function json (r) {
     var d = {}
     try { d = await r.json() } catch (e) {}
-    if (!r.ok) { var err = new Error(d.error || 'REQUEST FAILED'); err.status = r.status; throw err }
+    if (!r.ok) { var err = new Error(d.error || 'Request failed'); err.status = r.status; throw err }
     return d
   }
   function b64 (buf) { var s = '', a = new Uint8Array(buf); for (var i = 0; i < a.length; i++) s += String.fromCharCode(a[i]); return btoa(s) }
@@ -40,7 +40,7 @@
   function rand (n) { return crypto.getRandomValues(new Uint8Array(n)) }
   function url (id, tail) { return '/account/quick-unlock/' + encodeURIComponent(id) + (tail || '') }
   function toast (message, kind) { (window.showToast || noop)(message, kind || 'error') }
-  function failed (e, fallback) { toast(e && e.name === 'NotAllowedError' ? 'CANCELLED' : (e && e.message) || fallback) }
+  function failed (e, fallback) { toast(e && e.name === 'NotAllowedError' ? 'Cancelled' : (e && e.message) || fallback) }
   function pinInput (placeholder) {
     // A text field masked in CSS: a password field would have the password
     // manager fill the account password in, or offer to save the PIN over it.
@@ -95,7 +95,7 @@
       extensions: { prf: { eval: { first: unb64(rec.prfSalt) } } }
     } })
   }
-  function unsupported () { return new Error('THIS DEVICE CANNOT UNLOCK WITH A FINGERPRINT HERE. SET A PIN INSTEAD') }
+  function unsupported () { return new Error('This device cannot unlock with a fingerprint here. Set a PIN instead') }
 
   /* o = { method: 'passkey'|'pin', authToken, masterKey, username, pin?, beforePrompt?(kind) }.
      beforePrompt('create'|'confirm') resolves on the user's next tap: Safari opens
@@ -164,7 +164,7 @@
 
   // Opens the keys; resolves with the server's answer ({ signed_in, redirect }).
   async function unlock (pin) {
-    var rec = local(); if (!rec) throw new Error('QUICK UNLOCK IS OFF ON THIS DEVICE. USE YOUR PASSWORD')
+    var rec = local(); if (!rec) throw new Error('Quick unlock is off on this device. Use your password')
     var keys
     if (rec.method === 'pin') keys = await pinKeys(pin, unb64(rec.salt))
     else {
@@ -179,7 +179,7 @@
     try {
       raw = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(rec.iv), additionalData: enc.encode(rec.id) },
         await wrapKey(keys.secret, d.share, unb64(rec.salt)), unb64(rec.wrapped)))
-    } catch (e) { throw new Error('QUICK UNLOCK FAILED. USE YOUR PASSWORD') }
+    } catch (e) { throw new Error('Quick unlock failed. Use your password') }
     var master = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'])
     raw.fill(0)
     await OneGyCrypto.storeMasterKeyInSession(master)
@@ -213,7 +213,7 @@
     async function run (btn, pin) {
       btn.disabled = true
       try { var d = await unlock(pin); close(); onUnlocked(d) } catch (e) {
-        failed(e, 'QUICK UNLOCK FAILED')
+        failed(e, 'Quick unlock failed')
         if (!local()) usePassword()
       } finally { btn.disabled = false }
     }
@@ -272,10 +272,10 @@
                 return new Promise(function (go) { waiting = go; bioBtn.textContent = 'Confirm ' + BIO; bioBtn.disabled = false })
               }
             })
-            toast('QUICK UNLOCK IS ON', 'success')
+            toast('Quick unlock is on', 'success')
             finish()
           } catch (e) {
-            failed(e, 'COULD NOT SET UP QUICK UNLOCK')
+            failed(e, 'Could not set up quick unlock')
             waiting = null; btn.disabled = false
             if (bioBtn) bioBtn.textContent = 'Use ' + BIO
           }
@@ -287,7 +287,7 @@
         if (pinBtn) pinBtn.onclick = function () { bioBtn.hidden = true; pinBtn.hidden = true; pinForm.hidden = false; pin.focus() }
         pinForm.onsubmit = function (e) {
           e.preventDefault()
-          if (!PIN_RE.test(pin.value)) { toast('THE PIN MUST BE AT LEAST 6 DIGITS'); pin.focus(); return }
+          if (!PIN_RE.test(pin.value)) { toast('The PIN must be at least 6 digits'); pin.focus(); return }
           run(pinForm.querySelector('button'), 'pin')
         }
         box.querySelector('.qu-offer-skip').onclick = function () {

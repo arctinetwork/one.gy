@@ -166,6 +166,70 @@ func errSourceSizeMismatch(expected, actual int64) error {
 		expected, actual)
 }
 
+// FrameOverhead is what a chunk grows by in the container: the length prefix
+// and the GCM tag.
+const FrameOverhead = 4 + TagSize
+
+// ChunkCount is the number of chunks of a file of size plaintext bytes (an
+// empty file has one).
+func ChunkCount(size int64) int {
+	return max(1, int((size+ChunkSize-1)/ChunkSize))
+}
+
+// ContainerSize is the size of the container of a file of size plaintext bytes.
+func ContainerSize(size int64) int64 {
+	return HeaderSize + size + int64(ChunkCount(size))*FrameOverhead
+}
+
+// NewHeader returns the container header of a file of size plaintext bytes,
+// with a fresh random base nonce.
+func NewHeader(size int64) ([]byte, error) {
+	baseNonce, err := RandomBytes(NonceSize)
+	if err != nil {
+		return nil, err
+	}
+	header := make([]byte, HeaderSize)
+	header[0] = FileFormatVersion
+	binary.BigEndian.PutUint32(header[1:5], uint32(ChunkCount(size)))
+	copy(header[5:], baseNonce)
+	return header, nil
+}
+
+// Sealer encrypts the chunks of one container (file key + header). Sealing
+// the same plaintext at the same index again gives the same bytes; sealing
+// another plaintext there reuses its nonce, so a caller that seals a chunk
+// twice must check that the result is identical before it leaves the machine.
+type Sealer struct {
+	gcm    cipher.AEAD
+	header []byte
+	count  uint32
+}
+
+func NewSealer(fileKey, header []byte) (*Sealer, error) {
+	if len(header) != HeaderSize || header[0] != FileFormatVersion || binary.BigEndian.Uint32(header[1:5]) == 0 {
+		return nil, fmt.Errorf("invalid container header")
+	}
+	block, err := aes.NewCipher(fileKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create AES cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create GCM: %w", err)
+	}
+	return &Sealer{gcm: gcm, header: header, count: binary.BigEndian.Uint32(header[1:5])}, nil
+}
+
+// Seal encrypts chunk i in place: buf holds n plaintext bytes from offset 4 on
+// and has room for n + FrameOverhead. It returns the frame (length prefix,
+// ciphertext, tag).
+func (s *Sealer) Seal(i int, buf []byte, n int) []byte {
+	// AUDIT FIX H3: bind chunk metadata into the tag via AAD.
+	ct := s.gcm.Seal(buf[4:4], deriveChunkNonce(s.header[5:], uint32(i)), buf[4:4+n], chunkAAD(FileFormatVersion, s.count, uint32(i)))
+	binary.BigEndian.PutUint32(buf, uint32(len(ct)))
+	return buf[:4+len(ct)]
+}
+
 // EncryptStream encrypts plaintext from r to w without buffering the full file.
 //
 // totalSize is the caller's declared plaintext length (an os.Stat / fstat taken
@@ -185,39 +249,23 @@ func EncryptStream(r io.Reader, w io.Writer, fileKey []byte, totalSize int64) er
 		return fmt.Errorf("invalid source size: %d bytes", totalSize)
 	}
 
-	block, err := aes.NewCipher(fileKey)
-	if err != nil {
-		return fmt.Errorf("failed to create AES cipher: %w", err)
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return fmt.Errorf("failed to create GCM: %w", err)
-	}
-
-	chunkCount := int((totalSize + ChunkSize - 1) / ChunkSize)
-	if chunkCount == 0 {
-		chunkCount = 1
-	}
-
-	baseNonce, err := RandomBytes(NonceSize)
+	header, err := NewHeader(totalSize)
 	if err != nil {
 		return err
 	}
-
-	header := make([]byte, HeaderSize)
-	header[0] = FileFormatVersion
-	binary.BigEndian.PutUint32(header[1:5], uint32(chunkCount))
-	copy(header[5:], baseNonce)
+	sealer, err := NewSealer(fileKey, header)
+	if err != nil {
+		return err
+	}
 	if _, err := w.Write(header); err != nil {
 		return fmt.Errorf("failed to write encrypted header: %w", err)
 	}
 
-	// Sized to the file (small files are the common case); the tag room lets
+	// Sized to the file (small files are the common case); the frame room lets
 	// each chunk be sealed in place.
-	buf := make([]byte, min(int64(ChunkSize), totalSize)+TagSize)
-	lenBuf := make([]byte, 4)
+	buf := make([]byte, min(int64(ChunkSize), totalSize)+FrameOverhead)
 	var readTotal int64
-	for i := 0; i < chunkCount; i++ {
+	for i := 0; i < ChunkCount(totalSize); i++ {
 		// Read EXACTLY as many bytes as the declared size still owes us for this
 		// chunk. Deriving `want` from totalSize (instead of always asking for a
 		// full ChunkSize and tolerating a short read) is what separates a
@@ -229,7 +277,7 @@ func EncryptStream(r io.Reader, w io.Writer, fileKey []byte, totalSize int64) er
 			want = remaining
 		}
 
-		n, readErr := io.ReadFull(r, buf[:int(want)])
+		n, readErr := io.ReadFull(r, buf[4:4+int(want)])
 		readTotal += int64(n)
 		if readErr != nil {
 			if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
@@ -237,14 +285,7 @@ func EncryptStream(r io.Reader, w io.Writer, fileKey []byte, totalSize int64) er
 			}
 			return fmt.Errorf("failed to read chunk %d: %w", i, readErr)
 		}
-
-		// AUDIT FIX H3: bind chunk metadata into the tag via AAD.
-		encrypted := gcm.Seal(buf[:0], deriveChunkNonce(baseNonce, uint32(i)), buf[:n], chunkAAD(FileFormatVersion, uint32(chunkCount), uint32(i)))
-		binary.BigEndian.PutUint32(lenBuf, uint32(len(encrypted)))
-		if _, err := w.Write(lenBuf); err != nil {
-			return fmt.Errorf("failed to write chunk %d length: %w", i, err)
-		}
-		if _, err := w.Write(encrypted); err != nil {
+		if _, err := w.Write(sealer.Seal(i, buf, n)); err != nil {
 			return fmt.Errorf("failed to write encrypted chunk %d: %w", i, err)
 		}
 	}

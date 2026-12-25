@@ -250,8 +250,8 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-body);font-we
 .rd-theme-opt[aria-pressed="true"]{color:var(--accent)}
 .rd-swatch{width:18px;height:18px;flex:none;border:1px solid var(--border);display:inline-block;position:relative;overflow:hidden}
 .rd-swatch::after{content:"";position:absolute;right:0;bottom:0;width:9px;height:9px}
-.rd-swatch[data-swatch="frost"]{background:#eef1f5}.rd-swatch[data-swatch="frost"]::after{background:#0e8fd6}
-.rd-swatch[data-swatch="frost-dark"]{background:#161616}.rd-swatch[data-swatch="frost-dark"]::after{background:#37b6ff}
+.rd-swatch{background:var(--sw-bg)}
+.rd-swatch::after{background:var(--sw-accent)}
 
 /* ---- Admin notification banners (overlay the whole nav, every page) ------
    Host lives in _nav.html. Covers the fixed header at full viewport width
@@ -259,24 +259,17 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-body);font-we
    dismissed. Position:fixed so app shells sized to calc(100vh - var(--nav-h))
    do not gain height. */
 @keyframes rdNotifIn{from{opacity:0}}
-.rd-notif-banners{position:fixed;top:0;left:0;right:0;z-index:61;
-  display:flex;flex-direction:column;pointer-events:none}
-.rd-notif{pointer-events:auto;position:relative;height:var(--nav-h);min-height:var(--nav-h);
-  max-height:var(--nav-h);width:100%;overflow:hidden;
+.rd-notif-banners{--nav-h:var(--nav-base,68px);position:fixed;top:0;left:0;right:0;z-index:61;
+  display:flex;flex-direction:column;max-height:75dvh;overflow-y:auto;pointer-events:none}
+.rd-notif{pointer-events:auto;position:relative;flex:none;min-height:var(--nav-h);width:100%;
   display:flex;align-items:center;justify-content:center;border-bottom:2px solid var(--border);
   background:var(--accent);color:var(--accent-contrast);
   animation:rdNotifIn .2s var(--ease) backwards}
-.rd-notif-inner{width:100%;height:var(--nav-h);
-  display:flex;align-items:center;justify-content:center;
-  padding:0 calc(clamp(1.15rem,4vw,2.5rem) + 32px + .5rem);overflow:hidden} /* clears .rd-notif-x on both sides */
-/* A message too long for one line wraps (a centred nowrap line would be clipped at
-   both ends); core.js fitCopy shrinks the font until it fits the bar's height. */
-.rd-notif-copy{display:flex;align-items:center;justify-content:center;flex-wrap:nowrap;
-  width:100%;max-width:100%;text-align:center;line-height:1.2;
-  font-size:var(--rd-notif-fs,.92rem)}
+.rd-notif-inner{width:100%;min-width:0;padding:10px calc(clamp(1.15rem,4vw,2.5rem) + 32px + .5rem)}
+.rd-notif-copy{max-width:75ch;margin-inline:auto;text-align:center;line-height:1.45;overflow-wrap:anywhere}
 .rd-notif-msg{margin:0;font-family:var(--font-mono);font-size:1em;font-weight:700;
   letter-spacing:.02em;line-height:inherit;flex:1 1 auto;min-width:0}
-.rd-notif-x{position:absolute;right:clamp(1.15rem,4vw,2.5rem);top:50%;transform:translateY(-50%);
+.rd-notif-x{position:absolute;right:clamp(1.15rem,4vw,2.5rem);top:calc(var(--nav-h) / 2);transform:translateY(-50%);
   width:32px;height:32px;display:grid;place-items:center;
   border:2px solid currentColor;background:transparent;color:inherit;cursor:pointer;
   font-family:var(--font-mono);font-size:1.15rem;line-height:1;opacity:.75;
@@ -284,7 +277,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-body);font-we
 .rd-notif-x:hover{opacity:1}
 .rd-notif-x:focus-visible{outline:2px solid currentColor;outline-offset:2px;opacity:1}
 @media (max-width:620px){
-  .rd-notif-inner{padding:0 2.8rem 0 1rem}
+  .rd-notif-inner{padding-inline:1rem 2.8rem}
   .rd-notif-x{right:.7rem}
 }
 @media (prefers-reduced-motion:reduce){ .rd-notif{animation:none} }

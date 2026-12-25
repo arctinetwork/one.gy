@@ -119,6 +119,11 @@ problem, no answer, with the delay) or that nothing moved for how long (after
 10 s; the engine gives a request up after 2 minutes without a byte, 30 for
 answers the server works on long). `stalled`: no sign of life for 30 s.
 The engine keeps the last 500 finished transfers.
+`result` (finished manual uploads only): `{"file_id", "folder_id", "path", "backup_status"}`;
+`path` is where the file is on one.gy with the name it got, `backup_status` the
+server's word when the upload finished: `pending`, `backed_up`, `failed`,
+`size` (over the server's backup size limit: kept on the server only),
+`unavailable`, or `""`/unknown (show nothing).
 
 **Issue**
 ```json
@@ -169,7 +174,7 @@ merge); unknown keys are rejected.
 | `engine.nudge` | — | `{}`; poll the server now |
 | `engine.environment` | `{"on_battery": bool, "metered": bool}` | `{}`; the app reports power/network changes; syncs whose (inherited) `battery`/`metered` policy is `pause` pause while it holds |
 | `engine.clearCaches` | — | `{}`; drops unwrapped keys, cached capabilities and the remote tree cache, then takes a new snapshot |
-| `account.status` | — | `{"signed_in", "locked", "full_keys", "app_locked", "lock_enabled", "pin_set", "pin_expires_at", "pin_strict", "pin_attempts_left", "pin_erased_at", "system_unlock", "system_unlock_available", "signed_requests", "hardware_key", "server", "username", "user_id", "device_id", "device_name", "storage_used", "storage_limit", "versioning", "key_store_error"}` (see "App lock"; `versioning`: one.gy keeps previous versions on replace, from `GET /apiv1/me`; `key_store_error`: why the OS key store or secrets file could not be read or written, `""` when fine; the device secrets are then in memory only and after a restart only the password unlocks; a corrupt secrets file is never overwritten) |
+| `account.status` | — | `{"signed_in", "locked", "full_keys", "app_locked", "lock_enabled", "pin_set", "pin_expires_at", "pin_strict", "pin_attempts_left", "pin_erased_at", "system_unlock", "system_unlock_available", "signed_requests", "hardware_key", "server", "username", "user_id", "device_id", "device_name", "storage_used", "storage_limit", "versioning", "revoked", "key_store_error"}` (see "App lock"; `revoked`: signed out because one.gy removed this device, until the user signs in or calls `account.signOut`; `versioning`: one.gy keeps previous versions on replace, from `GET /apiv1/me`; `key_store_error`: why the OS key store or secrets file could not be read or written, `""` when fine; the device secrets are then in memory only and after a restart only the password unlocks; a corrupt secrets file is never overwritten) |
 | `account.authorize` | `{"server", "username", "password", "totp_code"?, "device_name"}` | `account.status`; the app is left unlocked so a PIN can be chosen |
 | `account.unlock` | `{"password", "new_pin"?, "pin_strict"?}` | `account.status`; opens the password-sealed keys (works offline), then unlocks the app online; `new_pin` (opt-in) also sets the PIN, validated before anything changes |
 | `account.appUnlock` | `{"pin"}` | `account.status`; errors `invalid_pin` (re-read `pin_attempts_left`), `pin_locked`, `pin_expired`, `pin_not_set` (use `account.unlock`) |
@@ -200,16 +205,19 @@ merge); unknown keys are rejected.
 | `syncs.browse` | `{"local_path"?, "remote_folder_id"?, "path": "", "ignore_rules": "<text>", "include_hidden_system"?}`; `local_path` = sync root (omitted = no local side), `remote_folder_id` = the one.gy folder at `path` (omitted = no remote side, `null` = drive root) | `{"items": [{"name","path","kind": "folder|file","size","local","remote","remote_id"? (folders),"excluded","size_skipped"}], "errors": [{"line","message"}], "more", "folder_excluded"}`; one folder of both sides, folders first, ≤2000 items; `excluded` / `size_skipped` = what the given root rules do (nested `.onegyignore` files are not read). The app's "What to sync" picker |
 | `versions.list` | `{"sync_id", "path"}` (synced file) | `{"file_id", "folder_id", "content_version", "versions": [{"version_id", "content_version", "size" (plaintext), "created_at", "same_key"}]}` newest first |
 | `versions.restore` | `{"sync_id", "path", "version_id"}` | file node (as `remote.list`); the sync then downloads it |
-| `transfers.list` | `{"state"?: "active|queued|done|failed|paused|cancelled"}` (`active` includes paused) | `[Transfer]` |
+| `transfers.list` | `{"state"?: "active|queued|done|failed|paused|cancelled", "ids"?: [...]}` (`active` includes paused; `ids` = only these) | `[Transfer]` |
 | `transfers.pause` / `transfers.resume` | `{"id"?, "direction"?}` | `{}` |
-| `transfers.cancel` | `{"id"}` | `{}` (manual transfers only; others → `validation_failed` code `not_manual`) |
+| `transfers.cancel` | `{"id", "keep"?: false}` | `{}` (manual transfers only; others → `validation_failed` code `not_manual`). An upload's sent parts are dropped here and on one.gy, unless one.gy has or may already have finished the file; `keep` keeps them, so the same upload continues later |
 | `transfers.clearCompleted` | — | `{}` |
 | `issues.list` | `{"sync_id"?}` | `[Issue]` |
 | `issues.resolve` | `{"id", "action", "name"?}` | `{}` |
 | `issues.resolveAll` | `{"sync_id"?}` | `{"resolved"}` (Smart mode) |
 | `settings.get` | — | `Settings` |
 | `settings.set` | `{"patch"}` | `Settings` |
-| `manual.upload` | `{"paths": [...], "remote_folder_id"}` (absolute file paths; new E2EE files) | `{"transfer_ids"}` |
+| `manual.check` | `{"paths": [...], "names"?: [...], "remote_folder_id" \| "remote_path"}` (the target as for `manual.upload`; no folder is created) | `{"files": [{"path", "name", "size", "local_only"}], "remote_backup_max_bytes"}`; starts nothing. `local_only`: too large for the server's remote backup copy |
+| `manual.upload` | `{"paths": [...], "names"?: [...], "remote_folder_id" \| "remote_path"}` (absolute file paths; `names` = one.gy names, one per path; `remote_path` = `"/A/B"`, missing folders are created E2EE; `"hold"?: true` = remember the result until `manual.ack`) | `{"transfer_ids", "folder_id", "path"}`; new E2EE files, see "Manual uploads" |
+| `manual.ack` | `{"transfer_ids": [...]}` | `{}`; the caller of `manual.upload` with `hold` has seen the results of these finished transfers |
+| `manual.discard` | `{"paths": [...]}` | `{"discarded": n, "uploaded": [path], "failed": [{"path", "message"}]}`; stops running uploads of these files and drops what was sent. `uploaded`: one.gy already has the whole file, nothing was dropped. `failed`: not confirmed by one.gy (finishing, busy, offline); still remembered and can be continued |
 | `manual.download` | `{"remote_ids": [...], "local_dir"}` (file ids; a taken name gets ` (2)`, nothing is overwritten) | `{"transfer_ids"}` |
 | `activity.recent` | `{"limit": 20}` | `[{"at","sync_id","action","path"}]` |
 | `files.status` | `{"paths": [...]}` (absolute, ≤1000) | `{"items": [{"path", "state"}]}`; see "File manager integration" |
@@ -283,6 +291,31 @@ Notes:
 - `activity` actions: `upload`, `download`, `delete_local`, `delete_remote`,
   `move_local`, `move_remote`, `create_local_dir`, `create_remote_dir`, `conflict`
   (`path` is the original name).
+
+## Manual uploads
+
+- `manual.check` and `manual.upload` test every file against the server's
+  current limits before anything starts: `validation_failed` with `too_large`,
+  `quota_exceeded`, `invalid`, `invalid_name`; for `remote_path` also
+  `ambiguous_folder` (several folders of that name; only the CLI's default
+  `/CLI uploads` takes the oldest), `not_a_folder`, `remote_read_only`.
+- A name taken in the folder gets ` (2)`, ` (3)`, …, also when it was taken
+  while the upload ran; the final one is in the transfer's `result.path`.
+- Files over `small_upload_max` are streamed in 64 MiB parts without a local
+  copy. Their state is kept in `<state dir>/uploads` (file key only wrapped),
+  with a keyed digest of each part, so uploading the same path into the same folder again after a failure, a
+  `transfers.cancel` with `keep` or an engine restart continues it. That is not
+  automatic: the caller repeats `manual.upload`. A file that changed starts over.
+  Uploading a file that is already on its way to that folder returns the
+  transfer it has.
+- A result can get lost with its caller: with `hold` a finished upload stays
+  remembered until `manual.ack`, and the same `manual.upload` before that
+  answers with the file it made (checked against the content) instead of a
+  second copy. The same holds after `transfers.cancel` came too late.
+- The quota check leaves out uploads that are continued this way; everything
+  else counts, and one.gy has the last word.
+- While it continues, `phase` is `preparing` as the sent part is read again and
+  checked; `finishing` can take many minutes for very large files.
 
 ## Events
 

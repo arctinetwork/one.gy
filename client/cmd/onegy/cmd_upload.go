@@ -1,9 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -11,11 +14,18 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/tifuck/one.gy/client/e2ee"
+	"github.com/tifuck/one.gy/client/internal/api"
+	"github.com/tifuck/one.gy/client/internal/config"
+	"github.com/tifuck/one.gy/client/internal/resumable"
 )
 
 // ─── Upload ─────────────────────────────────────────────────────────────────
@@ -25,6 +35,8 @@ type uploadResponse struct {
 	FileID      string `json:"file_id"`
 	MgmtToken   string `json:"management_token"`
 	Error       string `json:"error"`
+
+	BackupStatus string `json:"backup_status"`
 }
 
 type uploadStreamResult struct {
@@ -81,87 +93,577 @@ type uploadCrypto struct {
 	uploadID        string
 }
 
-func cmdUpload(filePath string, insecure bool) error {
-	info, err := os.Stat(filePath)
+const uploadUsage = `Usage: onegy upload [--guest | --account] [--to /Folder] <file>...
+  Signed in (onegy login), files go end-to-end encrypted into your account,
+  into the folder /CLI uploads or the one named with --to (/ = the top level;
+  missing folders are created). Signed out, each file becomes a public link
+  that expires after 24 hours.
+  --guest      Make a temporary public link, also when signed in
+  --account    Upload into the account or fail
+  --discard    Drop the interrupted uploads of these files instead of uploading`
+
+// errStopped: the user interrupted the upload; it can be continued.
+var errStopped = errors.New("stopped; run the same command again to continue where it left off")
+
+func cmdUpload(args []string, insecure bool) error {
+	a, err := parseArgs(args, []string{"to"}, []string{"guest", "account", "discard"})
 	if err != nil {
-		return fmt.Errorf("could not stat file: %w", err)
+		return fmt.Errorf("%w\n%s", err, uploadUsage)
 	}
-	if info.IsDir() {
-		return fmt.Errorf("cannot upload a directory: %s", filePath)
+	guest := a.flags["guest"] != ""
+	to, hasTo := a.flags["to"]
+	switch {
+	case len(a.pos) == 0:
+		return fmt.Errorf("missing file path\n%s", uploadUsage)
+	case guest && (a.flags["account"] != "" || hasTo):
+		return fmt.Errorf("--guest cannot be combined with --account or --to\n%s", uploadUsage)
+	case hasTo && !strings.HasPrefix(to, "/"):
+		return errors.New("--to needs a one.gy folder that starts with /, for example --to /Documents")
 	}
-	origName := filepath.Base(filePath)
+	sigs := slices.DeleteFunc([]os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}, signal.Ignored) // nohup
+	ctx, stop := signal.NotifyContext(context.Background(), sigs...)
+	defer stop()
+	context.AfterFunc(ctx, stop) // a second Ctrl-C ends the process at once
 
-	fmt.Fprintf(os.Stderr, "Encrypting %s (%s)... ", origName, formatSize(info.Size()))
-
-	crypt, err := newUploadCrypto(origName)
-	if err != nil {
-		return err
+	if a.flags["discard"] != "" {
+		return discardUploads(ctx, a, guest, insecure)
 	}
-
-	fmt.Fprintf(os.Stderr, "done\nUploading... ")
-
-	// 4. Stream encrypted data into a multipart upload body. Transport and
-	// response-read ambiguity gets one retry with the same idempotency key and
-	// crypto metadata; each attempt must recreate its one-shot stream.
-	//
-	// A failure inside encryptFileStream (e.g. the source file shrank or grew
-	// mid-read) must abort the whole upload, not finish a well-formed but short
-	// body. The error is therefore reported two ways: the pipe is closed WITH
-	// the error (so the transport tears the connection down instead of sending a
-	// valid terminating chunk) and the request context is cancelled. The real
-	// cause is handed back over streamDone so the user sees the truncation
-	// message rather than a generic transport error, and the share URL below is
-	// only reached on an HTTP 200 with a clean stream.
-	//
-	// Server side: the file part is written FIRST, so an aborted body means its
-	// closing multipart boundary never arrives. Werkzeug only materialises a
-	// part once that boundary has been seen, so /upload observes zero files and
-	// returns 400 without writing a payload or committing a File row — no
-	// partial upload can be left behind.
-	client := httpClient(insecure)
-	var result uploadResponse
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return fmt.Errorf("could not create upload cookie jar: %w", err)
+	for _, f := range a.pos { // before anything is decided or sent
+		info, err := os.Stat(f)
+		if err != nil {
+			return fmt.Errorf("could not stat file: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("not a regular file: %s", f)
+		}
 	}
-	client.Jar = jar
-
-	const maxUploadAttempts = 2
-	for attempt := 1; attempt <= maxUploadAttempts; attempt++ {
-		attemptResult, retryErr, err := sendUploadAttempt(client, filePath, info, attempt, crypt)
+	if !guest {
+		signedIn, err := signedInUpload(a)
 		if err != nil {
 			return err
 		}
-		if retryErr != nil {
-			if attempt < maxUploadAttempts {
-				time.Sleep(500 * time.Millisecond)
-				continue
-			}
-			return retryErr
+		if signedIn {
+			return uploadToAccount(ctx, a, a.pos)
 		}
-		result = attemptResult
-		break
 	}
-
-	canonicalDownloadURL, err := validateUploadResponse(result)
+	u, err := newGuestUploader(a, insecure)
 	if err != nil {
-		return fmt.Errorf("server returned HTTP 200 with an invalid upload response: %w; the upload may have completed (upload ID %s)", err, crypt.uploadID)
+		return err
 	}
+	return u.upload(ctx, a.pos)
+}
 
-	fmt.Fprintf(os.Stderr, "done\n\n")
-
-	// 7. Construct share URL with passphrase in fragment
-	// Passphrase encoding: base64(utf8(passphrase))
-	// Since our passphrase is ASCII-only, this is just base64(passphrase)
-	passphraseB64 := e2ee.EncodeBase64([]byte(crypt.passphrase))
-	shareURL := canonicalDownloadURL + "#passphrase=" + passphraseB64
-
-	fmt.Printf("SHARE URL (EXPIRES IN 24H):\n%s\n\n", shareURL)
-	fmt.Fprintf(os.Stderr, "Anyone with this URL can decrypt and download the file.\n")
-	fmt.Fprintf(os.Stderr, "The server never sees your encryption key.\n")
-
+func discardUploads(ctx context.Context, a cliArgs, guestOnly, insecure bool) error {
+	u, err := newGuestUploader(a, insecure)
+	if err != nil {
+		return err
+	}
+	res := u.discard(ctx, a.pos)
+	var accountErr error
+	if !guestOnly {
+		var more discardResult
+		more, accountErr = discardAccountUploads(a, a.pos)
+		res.Discarded += more.Discarded
+		res.Uploaded = append(res.Uploaded, more.Uploaded...)
+		res.Failed = append(res.Failed, more.Failed...)
+	}
+	fmt.Printf("%d interrupted upload(s) discarded.\n", res.Discarded)
+	for _, p := range res.Uploaded {
+		fmt.Fprintf(os.Stderr, "%s was already uploaded completely, nothing to discard; run the upload again to see where it is.\n", sanitizeTerminalText(p))
+	}
+	for _, f := range res.Failed {
+		fmt.Fprintf(os.Stderr, "Error: %s was not discarded and can still be continued: %s\n", sanitizeTerminalText(f.Path), sanitizeTerminalText(f.Message))
+	}
+	if accountErr != nil {
+		return accountErr
+	}
+	if len(res.Failed) > 0 {
+		return errUploadReported
+	}
 	return nil
 }
+
+// discardResult is what became of the uploads --discard was asked about
+// (manual.discard).
+type discardResult struct {
+	Discarded int           `json:"discarded"`
+	Uploaded  []string      `json:"uploaded"`
+	Failed    []discardFail `json:"failed"`
+}
+
+type discardFail struct {
+	Path    string `json:"path"`
+	Message string `json:"message"`
+}
+
+// ─── Guest upload ───────────────────────────────────────────────────────────
+
+const guestSlot = "guest"
+
+// guestUploader makes temporary public links without any account.
+type guestUploader struct {
+	http     *http.Client // one request (files of one chunk)
+	api      *api.Client  // resumable sessions (larger files)
+	stateDir string       // "" = interrupted uploads are not remembered
+}
+
+func newGuestUploader(a cliArgs, insecure bool) (*guestUploader, error) {
+	c, err := api.New(baseURL(), api.Options{Version: config.Version, InsecureTLS: insecure})
+	if err != nil {
+		return nil, err
+	}
+	u := &guestUploader{http: httpClient(insecure), api: c}
+	dir, err := stateDir(a)
+	if err == nil {
+		dir, err = filepath.Abs(dir)
+	}
+	if err == nil {
+		err = config.EnsureStateDir(dir)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: interrupted uploads cannot be continued: %v\n", err)
+		return u, nil
+	}
+	u.stateDir = dir
+	return u, nil
+}
+
+// guestFile is one file argument.
+type guestFile struct {
+	path string // absolute
+	name string
+	info os.FileInfo
+	slot *resumable.Slot // session uploads only
+}
+
+// guestLink is a finished guest upload.
+type guestLink struct{ url, expires, backup string }
+
+func (u *guestUploader) upload(ctx context.Context, args []string) error {
+	files := make([]*guestFile, len(args))
+	defer func() {
+		for _, f := range files {
+			if f != nil && f.slot != nil {
+				f.slot.Close()
+			}
+		}
+	}()
+	// Every file is checked before the first one is sent.
+	for i, arg := range args {
+		p, err := filepath.Abs(arg)
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			return fmt.Errorf("could not stat file: %w", err)
+		}
+		f := &guestFile{path: p, name: filepath.Base(p), info: info}
+		files[i] = f
+		if info.Size() > e2ee.ChunkSize {
+			if err := u.openSlot(f); err != nil {
+				return fmt.Errorf("%s: %w", f.name, err)
+			}
+		}
+		if err := u.preflight(ctx, f); err != nil {
+			return fmt.Errorf("%s: %w", f.name, err)
+		}
+	}
+	fmt.Fprintln(os.Stderr, "Guest upload: anyone with the link can open the file. It is deleted after 24 hours and has no backup copy.")
+	failed := 0
+	for _, f := range files {
+		bar := newProgress(f.name, f.info.Size())
+		fctx := api.WithObserver(ctx, &api.Observer{Retry: func(why string, wait time.Duration) {
+			if why != "" {
+				why = fmt.Sprintf("%s; trying again in %s", why, wait.Round(time.Second))
+			}
+			bar.wait(why)
+		}})
+		var link *guestLink
+		var err error
+		if f.slot != nil {
+			link, err = u.session(fctx, f, bar)
+		} else {
+			link, err = u.oneShot(fctx, f, bar)
+		}
+		bar.end()
+		if ctx.Err() != nil && err != nil {
+			if f.slot == nil {
+				return errors.New("stopped")
+			}
+			return errStopped
+		}
+		if err != nil {
+			failed++
+			fmt.Fprintf(os.Stderr, "Error: %s: %s\n", sanitizeTerminalText(f.name), sanitizeTerminalText(err.Error()))
+			if f.slot != nil && f.slot.Rec != nil && u.stateDir != "" {
+				fmt.Fprintln(os.Stderr, "Run the same command again to continue where it stopped.")
+			}
+			continue
+		}
+		if len(files) > 1 {
+			fmt.Fprintf(os.Stderr, "%s\n", sanitizeTerminalText(f.name))
+		}
+		fmt.Printf("SHARE URL (EXPIRES IN 24H):\n%s\n\n", link.url)
+		if link.expires != "" {
+			fmt.Fprintf(os.Stderr, "Expires: %s\n", sanitizeTerminalText(link.expires))
+		}
+		if s := backupText(link.backup); s != "" {
+			fmt.Fprintf(os.Stderr, "Backup:  %s\n", s)
+		}
+		if f.slot != nil {
+			f.slot.Drop() // only now: until the link is shown, a repeat shows it again
+		}
+	}
+	if failed == len(files) && failed == 1 {
+		return errUploadReported
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d upload(s) failed", failed, len(files))
+	}
+	fmt.Fprintf(os.Stderr, "The server never sees your encryption key.\n")
+	return nil
+}
+
+// backupText words a backup_status; "" = nothing to say.
+func backupText(status string) string {
+	switch status {
+	case "pending":
+		return "pending (the server copies the file to its remote backup storage in the background)"
+	case "backed_up":
+		return "done (a remote backup copy exists)"
+	case "size":
+		return "none, stored on the server only (the file is over the backup size limit)"
+	case "failed":
+		return "failed so far (the server tries again)"
+	case "unavailable":
+		return "none (the server has no remote backup storage available)"
+	case "guest":
+		return "none (temporary file)"
+	}
+	return ""
+}
+
+// errUploadReported: the upload failed and the reason is already on stderr.
+var errUploadReported = errors.New("upload failed")
+
+// preflight asks the server for its limits. A file with an interrupted upload
+// already has its place, so only the size counts for it.
+func (u *guestUploader) preflight(ctx context.Context, f *guestFile) error {
+	l, err := u.api.UploadLimits(ctx, f.info.Size())
+	if api.IsCode(err, "http_404") || api.IsCode(err, "not_found") { // a server without upload sessions
+		if f.slot != nil {
+			f.slot.Close()
+			f.slot = nil
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("could not check the upload limits: %w", err)
+	}
+	if !l.Guest.Enabled {
+		return errors.New("this server takes no guest uploads; sign in with `onegy login`")
+	}
+	if l.Guest.MaxBytes > 0 && f.info.Size() > l.Guest.MaxBytes {
+		return fmt.Errorf("the file is too large (%s): guest uploads are limited to %s", formatSize(f.info.Size()), formatSize(l.Guest.MaxBytes))
+	}
+	if f.slot == nil && l.OneshotMaxBytes > 0 && e2ee.ContainerSize(f.info.Size()) > l.OneshotMaxBytes {
+		if err := u.openSlot(f); err != nil {
+			return err
+		}
+	}
+	if p := l.Preflight; p != nil && !p.OK && (f.slot == nil || f.slot.Rec == nil) {
+		return errors.New(p.Message)
+	}
+	return nil
+}
+
+func (u *guestUploader) openSlot(f *guestFile) (err error) {
+	if u.stateDir == "" {
+		f.slot = resumable.Memory()
+		return nil
+	}
+	if f.slot, err = resumable.Open(u.stateDir, guestSlot, baseURL(), f.path); err != nil {
+		return err
+	}
+	if f.slot.Rec != nil && !f.slot.Rec.Fits(baseURL(), f.path, f.info.Size(), f.info.ModTime().UnixNano()) {
+		u.drop(f.slot) // the file changed since: never continue under its old key
+	}
+	return nil
+}
+
+// drop forgets an upload here and (best effort) on the server.
+func (u *guestUploader) drop(s *resumable.Slot) {
+	if s.Rec != nil && s.Rec.SessionID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		u.api.GuestDelete(ctx, s.Rec.Secrets["token"], s.Rec.SessionID)
+	}
+	s.Drop()
+}
+
+func (u *guestUploader) discard(ctx context.Context, args []string) (res discardResult) {
+	if u.stateDir == "" {
+		return res
+	}
+	for _, arg := range args {
+		p, err := filepath.Abs(arg)
+		if err != nil {
+			continue
+		}
+		there, had, err := u.forget(ctx, p)
+		switch {
+		case err != nil:
+			res.Failed = append(res.Failed, discardFail{p, err.Error()})
+		case there:
+			res.Uploaded = append(res.Uploaded, p)
+		case had:
+			res.Discarded++
+		}
+	}
+	return res
+}
+
+// forget drops the remembered upload of p once the server has confirmed that
+// nothing of it remains there. The record holds the only copy of the link's
+// passphrase: it stays when the file is there (true) or on any doubt (err).
+func (u *guestUploader) forget(ctx context.Context, p string) (there, had bool, err error) {
+	s, err := resumable.Open(u.stateDir, guestSlot, baseURL(), p)
+	if err != nil {
+		return false, false, err
+	}
+	defer s.Close()
+	if s.Rec == nil {
+		return false, false, nil
+	}
+	if s.Rec.SessionID != "" {
+		token := s.Rec.Secrets["token"]
+		st, err := u.api.GuestStatus(ctx, token, s.Rec.SessionID)
+		if err == nil {
+			switch st.State {
+			case api.SessionCommitted:
+				return true, true, nil
+			case api.SessionFinalizing:
+				return false, true, errors.New("the server is just finishing this upload; try again in a moment")
+			}
+			err = u.api.GuestDelete(ctx, token, s.Rec.SessionID)
+		}
+		if err != nil && !api.IsCode(err, "not_found") && !api.IsCode(err, "file_gone") {
+			var e *api.Error
+			if errors.As(err, &e) && e.Message != "" {
+				err = errors.New(e.Message)
+			}
+			return false, true, err
+		}
+	}
+	s.Drop()
+	return false, true, nil
+}
+
+// session uploads a file of more than one chunk through a resumable session.
+func (u *guestUploader) session(ctx context.Context, f *guestFile, bar *progress) (*guestLink, error) {
+	for attempt := 0; ; attempt++ {
+		link, err := u.trySession(ctx, f, bar)
+		switch {
+		case errors.Is(err, resumable.ErrRestart) && attempt == 0:
+			u.drop(f.slot)
+			continue
+		case errors.Is(err, resumable.ErrRestart), errors.Is(err, resumable.ErrChanged):
+			u.drop(f.slot)
+		case errors.As(err, new(*api.Error)) && f.slot.Rec.SessionID == "" && len(f.slot.Rec.Digests) == 0:
+			f.slot.Drop() // refused before anything was sent
+		}
+		var e *api.Error
+		if errors.As(err, &e) && e.Message != "" {
+			err = errors.New(e.Message)
+		}
+		return link, err
+	}
+}
+
+func (u *guestUploader) trySession(ctx context.Context, f *guestFile, bar *progress) (*guestLink, error) {
+	s := f.slot
+	if s.Rec == nil {
+		crypt, err := newUploadCrypto(f.name)
+		if err != nil {
+			return nil, err
+		}
+		token, err := e2ee.RandomBytes(32)
+		if err != nil {
+			return nil, err
+		}
+		rec, err := resumable.NewRecord(baseURL(), f.path, f.info.Size(), f.info.ModTime().UnixNano(), crypt.uploadID)
+		if err != nil {
+			return nil, err
+		}
+		rec.Fields = crypt.fields()
+		rec.Secrets = map[string]string{"token": base64.RawURLEncoding.EncodeToString(token), "passphrase": crypt.passphrase}
+		s.Rec = rec
+	}
+	key, err := guestKey(s.Rec)
+	if err != nil {
+		return nil, resumable.ErrRestart
+	}
+	in, err := os.Open(f.path)
+	if err != nil {
+		return nil, fmt.Errorf("could not open file: %w", err)
+	}
+	defer in.Close()
+	passphrase := s.Rec.Secrets["passphrase"]
+	p := &barProgress{bar: bar}
+	if obs := api.ObserverOf(ctx); obs != nil {
+		obs.Sent = p.part
+	}
+	sess, _, err := s.Upload(ctx, in, key, &guestSessions{u.api, s.Rec.Secrets["token"]}, p)
+	if err != nil {
+		return nil, err
+	}
+	if sess.Result == nil {
+		return nil, errors.New("the server finished the upload without a link")
+	}
+	r := sess.Result
+	return newGuestLink(uploadResponse{DownloadURL: r.DownloadURL, FileID: r.FileID, MgmtToken: r.ManagementToken, BackupStatus: r.BackupStatus}, passphrase, r.ExpiresAt)
+}
+
+// guestKey unwraps the file key of a guest record with its passphrase.
+func guestKey(rec *resumable.Record) ([]byte, error) {
+	salt, err := e2ee.DecodeBase64(rec.Fields["file_key_salt"])
+	if err != nil || rec.Secrets["passphrase"] == "" || rec.Secrets["token"] == "" {
+		return nil, errors.New("incomplete upload state")
+	}
+	return e2ee.UnwrapKeyB64(rec.Fields["encrypted_file_key"], rec.Fields["file_key_nonce"], e2ee.DerivePassphraseKey(rec.Secrets["passphrase"], salt))
+}
+
+func newGuestLink(result uploadResponse, passphrase, expires string) (*guestLink, error) {
+	downloadURL, err := validateUploadResponse(result)
+	if err != nil {
+		return nil, fmt.Errorf("the upload finished but the server's answer is invalid: %w", err)
+	}
+	// The passphrase travels in the fragment, base64 (ASCII-only by construction).
+	return &guestLink{url: downloadURL + "#passphrase=" + e2ee.EncodeBase64([]byte(passphrase)), expires: expires,
+		backup: cmp.Or(result.BackupStatus, "guest")}, nil // servers never back guest files up; older answers do not say so
+}
+
+// guestSessions is the /upload/sessions side of a streamed upload.
+type guestSessions struct {
+	c     *api.Client
+	token string
+}
+
+func (g *guestSessions) Open(ctx context.Context, rec *resumable.Record) (*api.Session, error) {
+	body := map[string]any{"upload_id": rec.UploadID, "mode": "e2ee", "is_temp": true, "folder_id": nil, "plain_size": rec.Size,
+		"chunk_count": e2ee.ChunkCount(rec.Size), "cipher_size": e2ee.ContainerSize(rec.Size), "header_b64": e2ee.EncodeBase64(rec.Header)}
+	for k, v := range rec.Fields {
+		body[k] = v
+	}
+	return g.c.GuestCreate(ctx, g.token, body)
+}
+
+func (g *guestSessions) Put(ctx context.Context, sessionID string, i int, part []byte, sum string) error {
+	return g.c.GuestPutPart(ctx, g.token, sessionID, i, part, sum)
+}
+
+func (g *guestSessions) Complete(ctx context.Context, sessionID, cipherSHA256 string) (*api.Session, error) {
+	return g.c.GuestComplete(ctx, g.token, sessionID, cipherSHA256)
+}
+
+func (g *guestSessions) Status(ctx context.Context, sessionID string) (*api.Session, error) {
+	return g.c.GuestStatus(ctx, g.token, sessionID)
+}
+
+// barProgress shows a streamed upload on the progress line.
+type barProgress struct {
+	bar     *progress
+	checked int64
+	pos, n  int64 // the part being sent
+}
+
+func (p *barProgress) Checked(n int64) {
+	p.checked += n
+	p.bar.set("Checking", p.checked)
+}
+
+func (p *barProgress) Sending(_ context.Context, pos int64, part int) error {
+	p.pos, p.n = pos, int64(part)
+	p.bar.set("Uploading", pos)
+	return nil
+}
+
+func (p *barProgress) part(sent, total int64) { p.bar.set("Uploading", p.pos+p.n*sent/max(total, 1)) }
+func (p *barProgress) Sent(pos int64)         { p.bar.set("Uploading", pos) }
+func (p *barProgress) Finishing()             { p.bar.set("Finishing", p.bar.size) }
+func (p *barProgress) Alive()                 { p.bar.set("Finishing", p.bar.size) }
+
+// countReader counts the request body as it goes out.
+type countReader struct {
+	r    io.Reader
+	n    int64
+	sent func(int64)
+}
+
+func (c *countReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	c.sent(c.n)
+	return n, err
+}
+
+// oneShot sends a file of at most one chunk as a single POST /upload.
+//
+// The encrypted data is streamed into a multipart body. Transport and
+// response-read ambiguity and a busy server are retried with the same
+// idempotency key and crypto metadata; each attempt recreates its stream.
+//
+// A failure inside the encryption (e.g. the source file shrank or grew
+// mid-read) must abort the whole upload, not finish a well-formed but short
+// body. The error is therefore reported two ways: the pipe is closed WITH
+// the error (so the transport tears the connection down instead of sending a
+// valid terminating chunk) and the request context is cancelled. The real
+// cause is handed back over streamDone so the user sees the truncation
+// message rather than a generic transport error, and the share URL is
+// only reached on an HTTP 200 with a clean stream.
+//
+// Server side: the file part is written FIRST, so an aborted body means its
+// closing multipart boundary never arrives. Werkzeug only materialises a
+// part once that boundary has been seen, so /upload observes zero files and
+// returns 400 without writing a payload or committing a File row — no
+// partial upload can be left behind.
+func (u *guestUploader) oneShot(ctx context.Context, f *guestFile, bar *progress) (*guestLink, error) {
+	bar.set("Uploading", 0)
+	crypt, err := newUploadCrypto(f.name)
+	if err != nil {
+		return nil, err
+	}
+	client := *u.http
+	if client.Jar, err = cookiejar.New(nil); err != nil {
+		return nil, fmt.Errorf("could not create upload cookie jar: %w", err)
+	}
+	const maxUploadAttempts = 5
+	for attempt := 1; ; attempt++ {
+		sent := func(n int64) { bar.set("Uploading", min(n, f.info.Size())) }
+		result, wait, retryErr, err := sendUploadAttempt(ctx, &client, f.path, f.info, attempt, crypt, sent)
+		if err != nil {
+			return nil, err
+		}
+		if retryErr == nil {
+			return newGuestLink(result, crypt.passphrase, time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339))
+		}
+		if attempt == maxUploadAttempts || ctx.Err() != nil {
+			return nil, retryErr
+		}
+		wait = min(max(wait, oneShotRetryWait<<(attempt-1)), 2*time.Minute)
+		bar.wait(fmt.Sprintf("Connection problem or busy server; trying again in %s", wait.Round(time.Second)))
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		bar.wait("")
+	}
+}
+
+// Shorter in tests.
+var oneShotRetryWait = time.Second
 
 func newUploadCrypto(origName string) (*uploadCrypto, error) {
 	// 1. Generate random file key (32 bytes)
@@ -212,10 +714,23 @@ func newUploadCrypto(origName string) (*uploadCrypto, error) {
 	}, nil
 }
 
+// fields are the crypto fields a server request carries.
+func (c *uploadCrypto) fields() map[string]string {
+	return map[string]string{
+		"encrypted_file_key": e2ee.EncodeBase64(c.wrappedKey),
+		"file_key_nonce":     e2ee.EncodeBase64(c.keyNonce),
+		"file_key_salt":      e2ee.EncodeBase64(c.salt),
+		"encrypted_name":     e2ee.EncodeBase64(c.encryptedName),
+		"name_nonce":         e2ee.EncodeBase64(c.nameNonce),
+		"stored_extension":   c.storedExtension,
+	}
+}
+
 // sendUploadAttempt streams one upload attempt. err is final; retryErr is an
-// ambiguous failure the caller may retry, worded for when no retry is left.
-func sendUploadAttempt(client *http.Client, filePath string, info os.FileInfo, attempt int, crypt *uploadCrypto) (result uploadResponse, retryErr error, err error) {
-	uploadCtx, cancelUpload := context.WithCancel(context.Background())
+// ambiguous or passing failure the caller may retry after wait, worded for
+// when no retry is left. sent hears the bytes of the body that went out.
+func sendUploadAttempt(ctx context.Context, client *http.Client, filePath string, info os.FileInfo, attempt int, crypt *uploadCrypto, sent func(int64)) (result uploadResponse, wait time.Duration, retryErr error, err error) {
+	uploadCtx, cancelUpload := context.WithCancel(ctx)
 	pipeReader, pipeWriter := io.Pipe()
 	writer := multipart.NewWriter(pipeWriter)
 	streamDone := make(chan uploadStreamResult, 1)
@@ -234,12 +749,12 @@ func sendUploadAttempt(client *http.Client, filePath string, info os.FileInfo, a
 		stream = writeUploadBody(writer, filePath, info, attempt, crypt)
 	}()
 
-	req, err := http.NewRequestWithContext(uploadCtx, "POST", baseURL()+"/upload", pipeReader)
+	req, err := http.NewRequestWithContext(uploadCtx, "POST", baseURL()+"/upload", &countReader{r: pipeReader, sent: sent})
 	if err != nil {
 		cancelUpload()
 		pipeReader.Close()
 		<-streamDone
-		return result, nil, fmt.Errorf("could not create upload request: %w", err)
+		return result, 0, nil, fmt.Errorf("could not create upload request: %w", err)
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
@@ -251,9 +766,9 @@ func sendUploadAttempt(client *http.Client, filePath string, info os.FileInfo, a
 		pipeReader.Close()
 		streamResult := <-streamDone
 		if streamResult.err != nil && streamResult.local {
-			return result, nil, streamResult.err
+			return result, 0, nil, streamResult.err
 		}
-		return result, fmt.Errorf("upload request failed: %w; the server response was ambiguous and the upload may have completed (upload ID %s)", requestErr, crypt.uploadID), nil
+		return result, 0, fmt.Errorf("upload request failed: %w; the server response was ambiguous and the upload may have completed (upload ID %s)", requestErr, crypt.uploadID), nil
 	}
 
 	respBody, readErr := readBoundedResponse(resp.Body)
@@ -262,31 +777,37 @@ func sendUploadAttempt(client *http.Client, filePath string, info os.FileInfo, a
 	pipeReader.Close()
 	streamResult := <-streamDone
 	if streamResult.err != nil && streamResult.local {
-		return result, nil, streamResult.err
+		return result, 0, nil, streamResult.err
 	}
 
 	if readErr != nil {
 		if resp.StatusCode != http.StatusOK {
-			return result, nil, fmt.Errorf("could not read upload response: %w", readErr)
+			return result, 0, nil, fmt.Errorf("could not read upload response: %w", readErr)
 		}
 		if strings.HasPrefix(readErr.Error(), "response exceeds ") {
-			return result, nil, fmt.Errorf("server returned HTTP 200 but its response was invalid: %w", readErr)
+			return result, 0, nil, fmt.Errorf("server returned HTTP 200 but its response was invalid: %w", readErr)
 		}
-		return result, fmt.Errorf("server returned HTTP 200 but its response could not be read: %w; the upload may have completed (upload ID %s)", readErr, crypt.uploadID), nil
+		return result, 0, fmt.Errorf("server returned HTTP 200 but its response could not be read: %w; the upload may have completed (upload ID %s)", readErr, crypt.uploadID), nil
 	}
 
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
+			wait = time.Duration(s) * time.Second
+		}
+		return result, wait, fmt.Errorf("upload failed: the server is busy (HTTP %d); try again later", resp.StatusCode), nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		var errResp uploadResponse
 		if json.Unmarshal(respBody, &errResp) == nil && errResp.Error != "" {
-			return result, nil, fmt.Errorf("upload failed: %s", sanitizeTerminalText(errResp.Error))
+			return result, 0, nil, fmt.Errorf("upload failed: %s", sanitizeTerminalText(errResp.Error))
 		}
-		return result, nil, fmt.Errorf("upload failed with HTTP %d: %s", resp.StatusCode, sanitizeTerminalText(string(respBody)))
+		return result, 0, nil, fmt.Errorf("upload failed with HTTP %d: %s", resp.StatusCode, sanitizeTerminalText(string(respBody)))
 	}
 
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return result, nil, fmt.Errorf("server returned HTTP 200 but its response was invalid: %w; the upload may have completed (upload ID %s)", err, crypt.uploadID)
+		return result, 0, nil, fmt.Errorf("server returned HTTP 200 but its response was invalid: %w; the upload may have completed (upload ID %s)", err, crypt.uploadID)
 	}
-	return result, nil, nil
+	return result, 0, nil, nil
 }
 
 // writeUploadBody encrypts the source into the multipart body (file part
@@ -320,21 +841,12 @@ func writeUploadBody(writer *multipart.Writer, filePath string, info os.FileInfo
 		return uploadStreamResult{fmt.Errorf("encryption failed: %w", err), trackedPart.writeErr == nil}
 	}
 
-	fields := [][2]string{
-		{"e2e", "true"},
-		{"encrypted_file_key", e2ee.EncodeBase64(crypt.wrappedKey)},
-		{"file_key_nonce", e2ee.EncodeBase64(crypt.keyNonce)},
-		{"file_key_salt", e2ee.EncodeBase64(crypt.salt)},
-		{"encrypted_name", e2ee.EncodeBase64(crypt.encryptedName)},
-		{"name_nonce", e2ee.EncodeBase64(crypt.nameNonce)},
-		{"stored_extension", crypt.storedExtension},
-		{"is_temp", "true"},
-		{"upload_id", crypt.uploadID},
-		{"user_id", crypt.uploadID},
-	}
-	for _, field := range fields {
-		if err := writer.WriteField(field[0], field[1]); err != nil {
-			return uploadStreamResult{err: fmt.Errorf("could not write form field %s: %w", field[0], err)}
+	fields := crypt.fields()
+	fields["e2e"], fields["is_temp"] = "true", "true"
+	fields["upload_id"], fields["user_id"] = crypt.uploadID, crypt.uploadID
+	for name, value := range fields {
+		if err := writer.WriteField(name, value); err != nil {
+			return uploadStreamResult{err: fmt.Errorf("could not write form field %s: %w", name, err)}
 		}
 	}
 

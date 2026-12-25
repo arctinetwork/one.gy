@@ -234,6 +234,17 @@ html:not(.fx-manage-css) #manageModal, html:not(.fx-preview-css) #previewModal{ 
   letter-spacing:.01em; white-space:nowrap; background:var(--press); color:var(--text-dim); }
 .fx-badge.is-public{ background:color-mix(in srgb,var(--warn) 16%,transparent); color:var(--warn); }
 .fx-badge.is-exp{ background:var(--bad-soft); color:var(--bad); }
+/* Remote backup (backupMark): words and an icon, never colour alone */
+.fx-backup{ flex:none; gap:4px; }
+.fx-backup svg{ width:11px; height:11px; flex:none; }
+.fx-backup.is-warn{ background:color-mix(in srgb,var(--warn) 16%,transparent); color:color-mix(in srgb,var(--warn) 72%,var(--text)); }
+.fx-backup.is-bad{ background:var(--bad-soft); color:var(--bad); }
+.fx-backup.is-icon{ padding:0 2px; background:none; color:var(--text-faint); }
+.fx-backup.is-icon svg{ width:13px; height:13px; }
+.fx-col-row .fx-backup{ margin-left:auto; }
+/* Short of room: the icon alone (its title and the details have the words) */
+.fx-col-row .fx-backup-text, .fx-gal-cap .fx-backup-text{ position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+.fx-gal-cap .fx-backup{ background:none; color:inherit; }
 
 /* File-type colours: data-kind on the icon or thumb sets --k */
 [data-kind]{ --k:var(--kind-file); }
@@ -406,6 +417,7 @@ html:not(.fx-manage-css) #manageModal, html:not(.fx-preview-css) #previewModal{ 
 @container (max-width:680px){
   .fx-list-head, .fx-row{ grid-template-columns:minmax(0,1fr) 96px 28px; }
   .fx-list-head > :nth-child(2), .fx-list-head [data-sortcol="date"], .fx-row :is(.fx-list-type, .fx-list-date){ display:none; }
+  .fx-row .fx-backup-text{ position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
 }
 
 /* ---- GALLERY --------------------------------------------------------------- */
@@ -518,6 +530,8 @@ html:not(.fx-manage-css) #manageModal, html:not(.fx-preview-css) #previewModal{ 
 .fx-dl dt, .fx-dl dd{ padding:8px 0; border-top:1px solid var(--line); }
 .fx-dl dt{ color:var(--text-dim); }
 .fx-dl dd{ text-align:right; }
+.fx-dnote{ display:flex; gap:8px; margin-top:-4px; font-size:.78rem; line-height:1.45; color:var(--text-dim); }
+.fx-dnote svg{ flex:none; width:14px; height:14px; margin-top:2px; }
 .fx-drawer-actions{ display:flex; flex-direction:column; gap:6px; }
 .fx-drawer-actions .rd-btn{ justify-content:center; height:34px; }
 
@@ -569,6 +583,23 @@ html:not(.fx-manage-css) #manageModal, html:not(.fx-preview-css) #previewModal{ 
 .fx-up-row.is-done .fx-up-bar-fill{ background:var(--good); }
 .fx-up-row.is-err .fx-up-bar-fill{ background:var(--bad); }
 .fx-up-row.is-err .fx-up-pct{ color:var(--bad); }
+.fx-up-row.is-off .fx-up-bar{ visibility:hidden; }
+.fx-up-row.is-paused .fx-up-bar-fill{ background:var(--text-faint); }
+.fx-up-x{ flex:none; width:24px; height:24px; margin:-4px -6px -4px 0; display:grid; place-items:center; border:0; border-radius:6px; background:none; color:var(--text-dim); cursor:pointer; }
+.fx-up-x:hover{ background:var(--press); color:var(--text); }
+.fx-up-x[aria-disabled="true"]{ opacity:.45; cursor:not-allowed; }
+.fx-up-x[hidden], .fx-up-note[hidden], .fx-up-actions[hidden]{ display:none; }
+.fx-up-sub{ font-size:.74rem; line-height:1.4; color:var(--text-dim); font-variant-numeric:tabular-nums; }
+.fx-up-sub:empty{ display:none; }
+.fx-up-row.is-err .fx-up-sub{ color:var(--bad); }
+.fx-up-note{ display:flex; gap:6px; font-size:.74rem; line-height:1.4; color:color-mix(in srgb,var(--warn) 72%,var(--text)); }
+.fx-up-note svg{ flex:none; width:13px; height:13px; margin-top:1px; }
+.fx-up-actions{ display:flex; gap:6px; }
+/* Folded while uploading: the head with its spinner stays */
+.fx-uptray.is-min .fx-uptray-list{ display:none; }
+.fx-uptray.is-min .fx-uptray-head{ border-bottom:0; }
+.fx-uptray.is-min .fx-up-fold{ transform:rotate(180deg); }
+.fx-uptray.is-busy .fx-up-hide, .fx-uptray:not(.is-busy) .fx-up-fold{ display:none; }
 
 /* ---- Move picker ----------------------------------------------------------- */
 .fx-move-tree{ display:flex; flex-direction:column; gap:1px; max-height:min(46vh,420px); overflow:auto; margin:0 -6px 14px; padding:2px; }
@@ -665,6 +696,7 @@ html:not(.fx-manage-css) #manageModal, html:not(.fx-preview-css) #previewModal{ 
   .fx-item.is-folder{ padding-right:42px; } /* clears the 32px kebab */
   .fx-view.is-selecting .fx-item-kebab, .fx-view.is-selecting .fx-row-kebab{ visibility:hidden; }
   .fx-gal-cap{ opacity:1; }
+  .fx-up-x{ width:40px; height:40px; margin:-10px -10px -10px 0; }
   /* Taps toggle items while selecting; a stray tap here must not drop the selection */
   .fx-tree .rd-side-row{ min-height:38px; }
   .fx-tree-toggle, .fx-tree-link{ height:38px; }

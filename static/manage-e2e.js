@@ -76,7 +76,7 @@ window.ManageModalE2E = function(m) {
       return false
     }
     if (!OneGyCrypto.hasSessionKeys()) {
-      cfg().showToast('ENCRYPTION KEYS NOT AVAILABLE. PLEASE LOG IN AGAIN', 'error')
+      cfg().showToast('Encryption keys not available. Please sign in again', 'error')
       toggle.checked = !checked
       return false
     }
@@ -187,10 +187,10 @@ window.ManageModalE2E = function(m) {
     const pinned = m.current()
     const target = pinned.data
 
-    const action = checked ? 'ENABLE E2E ENCRYPTION' : 'DISABLE E2E ENCRYPTION'
+    const action = checked ? 'Enable encryption' : 'Disable end-to-end encryption'
     const warning = checked
-      ? 'THIS WILL DOWNLOAD THE FILE, ENCRYPT IT END-TO-END, AND RE-UPLOAD IT. ONLY YOU WILL BE ABLE TO DECRYPT IT.'
-      : 'THIS WILL DECRYPT THE FILE AND RE-ENCRYPT IT WITH SERVER-SIDE ENCRYPTION. THE FILE WILL BE READABLE BY THE SERVER.'
+      ? 'This downloads the file, encrypts it end-to-end and uploads it again. Only you will be able to decrypt it.'
+      : 'This replaces end-to-end encryption with server-side encryption. The server will be able to read the file.'
 
     const confirmed = await cfg().showConfirm(action, warning, action, checked ? '🔐' : '🔒')
     if (!confirmed) {
@@ -218,7 +218,7 @@ window.ManageModalE2E = function(m) {
 
     } catch (err) {
       console.error('[MANAGE MODAL] E2E toggle error:', err)
-      cfg().showToast(err.message || 'RE-ENCRYPTION FAILED', 'error')
+      cfg().showToast(err.message || 'Re-encryption failed', 'error')
       m.endConversion()
       showReencryptError(t)
     }
@@ -293,13 +293,13 @@ window.ManageModalE2E = function(m) {
 
     updateReencryptToast(t, 'COMPLETE!', 100)
     if (share.rollbackFailed) {
-      cfg().showToast('FILE ENCRYPTED, BUT SHARE-LINK KEY PROVISIONING AND VISIBILITY ROLLBACK FAILED. SHARING MAY STILL BE ENABLED', 'error')
+      cfg().showToast('File encrypted, but share-link key provisioning and visibility rollback failed. Sharing may still be enabled', 'error')
     } else if (share.restoreFailed) {
-      cfg().showToast('FILE ENCRYPTED, BUT ITS SHARE LINK COULD NOT BE PROVISIONED. SHARING WAS NOT RESTORED', 'error')
+      cfg().showToast('File encrypted, but its share link could not be provisioned. Sharing was not restored', 'error')
     } else if (inheritedLinkKeyFailure) {
-      cfg().showToast('FILE ENCRYPTED, BUT ITS INHERITED SHARE-LINK KEY FAILED. FOLDER RECIPIENTS CANNOT DECRYPT IT', 'error')
+      cfg().showToast('File encrypted, but its inherited share-link key failed. Folder recipients cannot decrypt it', 'error')
     } else {
-      cfg().showToast('FILE IS NOW END-TO-END ENCRYPTED', 'success')
+      cfg().showToast('File is now end-to-end encrypted', 'success')
     }
   }
 
@@ -362,7 +362,7 @@ window.ManageModalE2E = function(m) {
     target.name = realName
     target.encrypted_name = null
     target.name_nonce = null
-    cfg().showToast('FILE IS NOW USING SERVER-SIDE ENCRYPTION', 'success')
+    cfg().showToast('File is now using server-side encryption', 'success')
   }
 
   // Resolve the REAL filename deterministically before touching the file.
@@ -468,7 +468,7 @@ window.ManageModalE2E = function(m) {
       if (cfg().onAfterSave) cfg().onAfterSave()
       m.close()
     } catch (err) {
-      cfg().showToast(err.message || 'FAILED TO UPDATE SETTINGS', 'error')
+      cfg().showToast(err.message || 'Failed to update settings', 'error')
       toggle.checked = !on
     }
   }
@@ -519,9 +519,9 @@ window.ManageModalE2E = function(m) {
 
     if (nonE2ECount > 0) {
       const confirmed = await cfg().showConfirm(
-        'ENABLE E2E ENCRYPTION',
-        `THIS WILL DOWNLOAD ${nonE2ECount} FILE${nonE2ECount > 1 ? 'S' : ''}, ENCRYPT THEM END-TO-END, AND RE-UPLOAD. ALL SUBFOLDERS WILL ALSO BE SET TO E2E. ONLY YOU WILL BE ABLE TO DECRYPT THEM.`,
-        'ENABLE E2E ENCRYPTION',
+        'Enable end-to-end encryption?',
+        `This downloads ${nonE2ECount} file${nonE2ECount > 1 ? 's' : ''}, encrypts the contents end-to-end and uploads them again. All subfolders will also use end-to-end encryption. Only you will be able to decrypt the files.`,
+        'Enable encryption',
         '🔐'
       )
       if (!confirmed) {
@@ -604,15 +604,15 @@ window.ManageModalE2E = function(m) {
 
   function _folderEncryptToast(succeeded, total, linkKeyFailures, alreadyFullyE2E, fullyConverted) {
     if (linkKeyFailures > 0) {
-      cfg().showToast(`${succeeded} FILE${succeeded === 1 ? '' : 'S'} ENCRYPTED, BUT ${linkKeyFailures} INHERITED SHARE-LINK KEY${linkKeyFailures === 1 ? '' : 'S'} FAILED`, 'error')
+      cfg().showToast(`${succeeded} file${succeeded === 1 ? '' : 's'} encrypted, but ${linkKeyFailures} inherited share-link key${linkKeyFailures === 1 ? '' : 's'} failed`, 'error')
     } else if (alreadyFullyE2E) {
-      cfg().showToast('ALL FILES IN THIS FOLDER WERE ALREADY END-TO-END ENCRYPTED', 'success')
+      cfg().showToast('All files in this folder were already end-to-end encrypted', 'success')
     } else if (fullyConverted) {
-      cfg().showToast(`${succeeded} FILE${succeeded > 1 ? 'S' : ''} ENCRYPTED END-TO-END`, 'success')
+      cfg().showToast(`${succeeded} file${succeeded > 1 ? 's' : ''} encrypted end-to-end`, 'success')
     } else if (succeeded > 0) {
-      cfg().showToast(`${succeeded}/${total} FILES ENCRYPTED. ${total - succeeded} FAILED. FOLDER IS IN A MIXED STATE`, 'error')
+      cfg().showToast(`${succeeded}/${total} files encrypted. ${total - succeeded} failed. Folder is in a mixed state`, 'error')
     } else {
-      cfg().showToast('FAILED TO ENCRYPT FILES. CHECK CONSOLE FOR DETAILS', 'error')
+      cfg().showToast('Failed to encrypt files. Check console for details', 'error')
     }
   }
 
@@ -695,9 +695,9 @@ window.ManageModalE2E = function(m) {
 
     if (target.e2e_count > 0) {
       const confirmed = await cfg().showConfirm(
-        'DISABLE E2E ENCRYPTION',
-        `THIS WILL DECRYPT ${target.e2e_count} END-TO-END ENCRYPTED FILE${target.e2e_count > 1 ? 'S' : ''} AND RE-ENCRYPT WITH SERVER-SIDE ENCRYPTION. ALL SUBFOLDERS WILL ALSO BE CHANGED. THE FILES WILL BE READABLE BY THE SERVER.`,
-        'DISABLE E2E ENCRYPTION',
+        'Disable end-to-end encryption?',
+        `This replaces end-to-end encryption with server-side encryption for ${target.e2e_count} file${target.e2e_count > 1 ? 's' : ''}. All subfolders will also change. The server will be able to read the files.`,
+        'Disable end-to-end encryption',
         '🔒'
       )
       if (!confirmed) {
@@ -773,13 +773,13 @@ window.ManageModalE2E = function(m) {
 
   function _folderDecryptToast(succeeded, total, alreadyFullyPlain, fullyConverted) {
     if (alreadyFullyPlain) {
-      cfg().showToast('NO END-TO-END ENCRYPTED FILES REMAINED IN THIS FOLDER', 'success')
+      cfg().showToast('No end-to-end encrypted files remained in this folder', 'success')
     } else if (fullyConverted) {
-      cfg().showToast(`${succeeded} FILE${succeeded > 1 ? 'S' : ''} CONVERTED TO SERVER-SIDE ENCRYPTION`, 'success')
+      cfg().showToast(`${succeeded} file${succeeded > 1 ? 's' : ''} converted to server-side encryption`, 'success')
     } else if (succeeded > 0) {
-      cfg().showToast(`${succeeded}/${total} FILES CONVERTED. ${total - succeeded} FAILED. FOLDER IS IN A MIXED STATE`, 'error')
+      cfg().showToast(`${succeeded}/${total} files converted. ${total - succeeded} failed. Folder is in a mixed state`, 'error')
     } else {
-      cfg().showToast('FAILED TO CONVERT FILES. CHECK CONSOLE FOR DETAILS', 'error')
+      cfg().showToast('Failed to convert files. Check console for details', 'error')
     }
   }
 

@@ -531,6 +531,17 @@ def cleanup_stale_progress():
 
 _STAGING_FILE_MIN_AGE_MINUTES = 30
 
+def _cache_holds_local_only_file(directory, filename):
+    """True for the .cache_ copy of a file the remote backup policy keeps local
+    whose canonical payload is gone: it is then the only local copy."""
+    if not filename.startswith('.cache_') or directory == NOTES_DIR:
+        return False
+    disk_id = filename[len('.cache_'):]
+    if os.path.exists(os.path.join(directory, disk_id)):
+        return False
+    file_obj = db.session.get(File, disk_id.rsplit('.', 1)[0])
+    return file_obj is not None and _remote_backup_exclusion(file_obj) is not None
+
 def cleanup_remote_staging_files():
     """Remove stale temp cache/staging files from all storage directories.
 
@@ -564,6 +575,8 @@ def cleanup_remote_staging_files():
                     if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
                         if _path_held_open_by_any_process(path):
                             continue
+                        if _cache_holds_local_only_file(directory, filename):
+                            continue
                         os.remove(path)
                         removed += 1
                 except Exception as e:
@@ -582,7 +595,9 @@ def cleanup_local_staged_files():
     cleaned up after they are confirmed synced to at least
     LOCAL_PURGE_MIN_VERIFIED_REMOTE_COPIES verified remote mirrors AND older
     than the TTL."""
-    # Only relevant in cache mode (no local node tracked)
+    # Only relevant in cache mode (no local node tracked). An uninitialised
+    # manager tracks no node either, which must not read as cache mode.
+    storage._ensure_local_backend_ready()
     if storage._local_node_id is not None:
         return
     enabled_nodes = StorageNode.query.filter_by(is_enabled=True).all()
@@ -626,7 +641,9 @@ def cleanup_local_staged_files():
     removed_thumbs = 0
     bytes_freed = 0
     # Clean up staged files
-    all_files = File.query.with_entities(File.id).all()
+    # (files and thumbnails kept local by the remote backup policy never qualify;
+    # the storage manager re-checks that under the rewrite lock)
+    all_files = File.query.with_entities(File.id).filter(_remote_backup_clause() == 1).all()
     for (fid,) in all_files:
         filename = f'{fid}.enc'
         if not storage._local_backend.exists('files', filename):

@@ -122,10 +122,10 @@ function _showUnsavedShareLinkPanel(shareUrl, alreadyCopied) {
           copyBtn.textContent = 'Copied';
           acknowledged = true;
           if (ackBtn) ackBtn.disabled = false;
-          showToast('SHARE LINK COPIED. STORE IT SOMEWHERE SAFE', 'success');
+          showToast('Share link copied. Store it somewhere safe', 'success');
         } else {
           if (linkInput) linkInput.select();
-          showToast('COPY FAILED. SELECT THE LINK AND COPY IT MANUALLY', 'error');
+          showToast('Copy failed. Select the link and copy it manually', 'error');
           if (ackBtn) ackBtn.disabled = false;
         }
       });
@@ -246,6 +246,7 @@ window.initShareUpload = function() {
   // Prevent double-init: mark the element after first setup
   if (dropZone._uploadInitialized) return;
   dropZone._uploadInitialized = true;
+  syncUploaderEncryption();
 
   // On the landing page the stub in _uploader.html made it, with its own change handler.
   let fileInput = document.getElementById('fileInput');
@@ -309,6 +310,8 @@ window.initShareUpload = function() {
       : Array.from(e.dataTransfer.files);
     uploadFiles(await filesFromDropEntries(entries));
   });
+
+  _renderPendingUploads();
 };
 
 // Auto-initialize on page load (non-SPA path)
@@ -318,51 +321,113 @@ initShareUpload();
 // card exists, so a second drop/pick cannot start a parallel upload.
 let _uploadInFlight = false;
 
-async function uploadFiles(files) {
+// One file or ZIP up to this size goes up in one request (POST /upload); larger
+// ones in parts that can be resumed (upload-session.js).
+const ONE_REQUEST_MAX = 64 * 1024 * 1024;
+// Selections above ZIP_MAX are split: files above ZIP_FILE_MAX are sent as they
+// are, each with its own link, and the rest in ZIPs of up to ZIP_MAX.
+const ZIP_MAX = 1024 * 1024 * 1024;
+const ZIP_FILE_MAX = 256 * 1024 * 1024;
+const ZIP_MAX_FILES = 0xFFFF;
+
+// resume: an interrupted upload (OneGyUpload.pending) these files belong to.
+async function uploadFiles(files, resume) {
   if (_uploadInFlight) return;
   _uploadInFlight = true;
   try {
-    return await _uploadFiles(files);
+    return await _uploadFiles(files, resume);
   } finally {
     _uploadInFlight = false;
   }
 }
 
-async function _uploadFiles(files) {
+async function _uploadFiles(files, resume) {
   if (files.length === 0) {
-    showToast('NO FILES TO UPLOAD', 'error');
+    showToast('No files to upload', 'error');
     return;
   }
 
   const dropZone = document.getElementById('dropZone');
   if (!dropZone) return;
-  const maxGb = typeof MAX_GB !== 'undefined' ? MAX_GB : 1.0;
-  const maxBytes = maxGb * 1024 * 1024 * 1024;
   // Capture toggle states before replacing HTML so we can restore them
   const _shortChecked = document.getElementById('shortToggle')?.checked ?? false;
   const _e2eChecked = document.getElementById('e2eToggle')?.checked ?? true;
 
+  let resumeItem = null;
+  if (resume) {
+    const found = await _findResumeItem(files, resume);
+    if (found.is === 'other') {
+      showToast(`This is not what "${resume.name}" was uploading`, 'error');
+      return;
+    }
+    if (found.is === 'changed') {
+      if (!OneGyUpload.mine(resume)) {
+        showToast('It changed, so it cannot be continued. Drop it above to upload it as new', 'error');
+        return;
+      }
+      try { await OneGyUpload.discard(resume); } catch (err) { showToast(String(err.message), 'error'); return; }
+      showToast('The selection changed, so it is uploaded from the start', 'info');
+      _renderPendingUploads();
+      resume = null;
+    } else {
+      resumeItem = found.item;
+    }
+    files = found.item.files;
+  }
+
+  // The current limits; without an answer the server still checks every upload.
+  let limits = null;
+  try { limits = await OneGyUpload.limits(); } catch (e) { /* see above */ }
+  const maxGb = typeof MAX_GB !== 'undefined' ? MAX_GB : 1.0;
+  const maxBytes = limits ? limits.max_bytes : maxGb * 1024 * 1024 * 1024;
+
   // Check file sizes before upload
-  const totalSize = _checkUploadSizes(files, maxBytes, maxGb);
+  const totalSize = _checkUploadSizes(files, maxBytes);
   if (totalSize < 0) return;
-  const ui = _uploadDropZoneUI(dropZone, files, totalSize, _shortChecked, _e2eChecked);
-  if (!_confirmBrowserMemoryUse(files, totalSize, _e2eChecked)) return;
+  const isE2E = resume ? resume.mode === 'e2ee' : _e2eChecked;
+  const ui = _uploadDropZoneUI(dropZone, files, totalSize, _shortChecked, _e2eChecked, isE2E);
 
   // Lock the drop zone height so the progress card matches the idle panel exactly
   const dropZoneHeight = dropZone.offsetHeight;
   dropZone.style.height = dropZoneHeight + 'px';
 
-  const isE2E = _e2eChecked;
-
   // Warn user if uploading without E2E encryption. Only an accepted warning
   // sends allow_unencrypted; logged-in uploads are refused without it.
   let unencryptedConfirmed = false;
-  if (!isE2E && typeof showConfirm === 'function') {
+  if (!isE2E && !resume && typeof showConfirm === 'function') {
     if (!(await _confirmUnencryptedUpload(files))) {
       dropZone.style.height = '';
       return;
     }
     unencryptedConfirmed = true;
+  }
+
+  const items = resume ? [resumeItem] : _planUpload(files);
+
+  // An account's file above the backup limit exists on this server only.
+  // (0: none is backed up, without an account or with backup turned off; the
+  // uploader already asks to keep a copy.)
+  const backupMax = limits && limits.signed_in ? limits.remote_backup_max_bytes : 0;
+  if (!resume && backupMax > 0 && typeof showConfirm === 'function' &&
+      items.some(item => _sizeOf(item.files) > backupMax)) {
+    if (!(await showConfirm(items.length === 1 ? items[0].name : `${items.length} uploads`, OneGyUpload.localOnlyNote(backupMax), 'Upload anyway', _CARD_ICONS.warn, 'confirm-warn'))) {
+      dropZone.style.height = '';
+      return;
+    }
+  }
+
+  const oneRequest = limits ? Math.min(ONE_REQUEST_MAX, limits.oneshot_max_bytes - 1024 * 1024) : ONE_REQUEST_MAX;
+  if (resume || items.length > 1 || totalSize > oneRequest) {
+    await _uploadInParts(items, { ui, dropZone, isE2E, resume, shortUrl: _shortChecked });
+    return;
+  }
+
+  // Quota and disk space, before any work (advisory: the upload decides).
+  const refusal = await _preflightRefusal(totalSize, isE2E);
+  if (refusal) {
+    showToast(refusal, 'error');
+    dropZone.style.height = '';
+    return;
   }
 
   let encryptedFiles = files;
@@ -399,7 +464,7 @@ async function _uploadFiles(files) {
 
 // The idle markup comes from _uploader.html; snapshot it (checked is a
 // property, not markup, so the toggles are re-applied on restore).
-function _uploadDropZoneUI(dropZone, files, totalSize, shortChecked, e2eChecked) {
+function _uploadDropZoneUI(dropZone, files, totalSize, shortChecked, e2eChecked, isE2E) {
   const idleHTML = dropZone.innerHTML;
   return {
     restore() {
@@ -410,10 +475,12 @@ function _uploadDropZoneUI(dropZone, files, totalSize, shortChecked, e2eChecked)
       const e2eToggle = document.getElementById('e2eToggle');
       if (shortToggle) shortToggle.checked = shortChecked;
       if (e2eToggle) e2eToggle.checked = e2eChecked;
+      syncUploaderEncryption();
     },
     showCard(icon, title, status, cancellable) {
       dropZone.classList.add('uploading');
       dropZone.innerHTML = _progressCardHTML(icon, title, status, cancellable);
+      syncUploaderEncryption(isE2E); // A resumed upload can differ from the idle switch.
       document.getElementById('progressSub').textContent = files.length === 1
         ? `${files[0].name} · ${formatBytes(files[0].size)}`
         : `${files.length} files · ${formatBytes(totalSize)}`;
@@ -422,11 +489,11 @@ function _uploadDropZoneUI(dropZone, files, totalSize, shortChecked, e2eChecked)
 }
 
 // Total size of the selection, or -1 (after a toast) when one file is too big.
-function _checkUploadSizes(files, maxBytes, maxGb) {
+function _checkUploadSizes(files, maxBytes) {
   let totalSize = 0;
   for (let file of files) {
     if (file.size > maxBytes) {
-      showToast(`FILE "${file.name.toUpperCase()}" (${formatBytes(file.size)}) EXCEEDS MAXIMUM SIZE OF ${maxGb} GB`, 'error');
+      showToast(`File "${file.name}" (${formatBytes(file.size)}) exceeds maximum size of ${formatBytes(maxBytes)}`, 'error');
       return -1;
     }
     totalSize += file.size;
@@ -434,16 +501,62 @@ function _checkUploadSizes(files, maxBytes, maxGb) {
   return totalSize;
 }
 
-// Warn about memory limits for client-side ZIP/E2E operations
-function _confirmBrowserMemoryUse(files, totalSize, isE2EChecked) {
-  const MAX_BROWSER_ZIP_SIZE = 512 * 1024 * 1024; // 512MB
-  if ((files.length > 1 || isE2EChecked) && totalSize > MAX_BROWSER_ZIP_SIZE) {
-    const msg = isE2EChecked
-      ? `E2E encryption requires loading all files into browser memory. Total size ${formatBytes(totalSize)} may cause browser issues. For large files, consider uploading without E2E encryption. Continue anyway?`
-      : `Creating a ZIP of ${files.length} files (${formatBytes(totalSize)}) requires loading them into browser memory. This may cause browser issues with very large uploads. Continue anyway?`;
-    if (!confirm(msg)) return false;
+function _sizeOf(files) {
+  return files.reduce((sum, file) => sum + file.size, 0);
+}
+
+// The same selection always gives the same ZIP, so its upload can be resumed.
+function _byPath(files) {
+  const path = (f) => f.fullPath || f.name;
+  return files.slice().sort((a, b) => (path(a) < path(b) ? -1 : path(a) > path(b) ? 1 : 0));
+}
+
+// The part of a selection an interrupted upload was sending: { is, item }, see
+// OneGyUpload.compare. A split selection selected again as a whole has its ZIP
+// among the groups of the same plan.
+async function _findResumeItem(files, entry) {
+  const items = entry.kind === 'file'
+    ? files.map(file => ({ files: [file], zip: false, name: file.name }))
+    : [{ files: _byPath(files), zip: true, name: entry.name }, ..._planUpload(files).filter(item => item.zip)];
+  let changed = null;
+  for (const item of items) {
+    const is = OneGyUpload.compare(entry, await _selectionId(item));
+    if (is === 'same') return { is, item };
+    if (is === 'changed' && !changed) changed = { is, item };
   }
-  return true;
+  return changed || { is: 'other', item: null };
+}
+
+// The uploads a selection becomes: { files, zip, name } each.
+function _planUpload(files) {
+  if (files.length === 1 && !_hasFolderStructure(files)) return [{ files, zip: false, name: files[0].name }];
+  const zipOf = (group) => ({ files: group, zip: true, name: _zipUploadName(group, _hasFolderStructure(group)) });
+  if (_sizeOf(files) <= ZIP_MAX && files.length <= ZIP_MAX_FILES) return [zipOf(_byPath(files))];
+  const items = [];
+  const groups = [];
+  let room = 0;
+  for (const file of _byPath(files)) {
+    if (file.size > ZIP_FILE_MAX) { items.push({ files: [file], zip: false, name: file.name }); continue; }
+    if (!groups.length || file.size > room || groups[groups.length - 1].length >= ZIP_MAX_FILES) { groups.push([]); room = ZIP_MAX; }
+    groups[groups.length - 1].push(file);
+    room -= file.size;
+  }
+  groups.forEach((group, i) => {
+    const item = zipOf(group);
+    if (groups.length > 1) item.name = item.name.replace(/\.zip$/, ` (${i + 1}).zip`);
+    items.push(item);
+  });
+  return items;
+}
+
+// The server's reason to refuse an upload of this size, or null.
+async function _preflightRefusal(size, isE2E) {
+  try {
+    const { preflight } = await OneGyUpload.limits(size, isE2E ? 'e2ee' : 'standard');
+    return preflight && !preflight.ok ? (preflight.error || 'This upload does not fit') : null;
+  } catch (e) {
+    return null;
+  }
 }
 
 function _confirmUnencryptedUpload(files) {
@@ -451,7 +564,7 @@ function _confirmUnencryptedUpload(files) {
   const fileLabel = files.length === 1 ? 'file' : 'files';
   return showConfirm(
     'No end-to-end encryption',
-    `Your ${fileLabel} will be uploaded with server-side encryption only. For maximum privacy, turn on End-to-end.`,
+    `Your ${fileLabel} will be encrypted on the server only. ONE.GY can read the contents.`,
     'Upload anyway',
     unlockIcon,
     'confirm-no-e2e'
@@ -486,7 +599,7 @@ async function _zipPlainUpload(files, ui) {
     const zipName = _zipUploadName(files, _hasFolderStructure(files));
     return [new File([zipBlob], zipName, { type: 'application/zip' })];
   } catch (error) {
-    showToast('FAILED TO PREPARE FILES: ' + error.message, 'error');
+    showToast('Failed to prepare files: ' + error.message, 'error');
     ui.restore();
     return null;
   }
@@ -613,7 +726,7 @@ async function _encryptUpload(files, pendingThumbnailBlob, ui) {
     return e2e;
 
   } catch (error) {
-    showToast('ENCRYPTION FAILED: ' + error.message, 'error');
+    showToast('Encryption failed: ' + error.message, 'error');
     ui.restore();
     return null;
   }
@@ -724,7 +837,7 @@ async function _uploadWithRetries(encryptedFiles, opts) {
       const isRetryable = err.retryable || (err.statusCode && err.statusCode >= 500);
       if (!isRetryable || attempt === MAX_RETRIES) {
         // Final failure
-        _reportUploadFailure(err, totalUploadSize);
+        _reportUploadFailure(err);
         opts.ui.restore();
         return;
       }
@@ -741,7 +854,7 @@ function _wireUploadCancel(state) {
     // finalizing and may have committed the file. Aborting would leave a
     // committed upload whose passphrase was never persisted — unrecoverable.
     if (state.bodyFullySent) {
-      showToast('UPLOAD ALREADY SENT. THE SERVER IS SAVING IT AND IT CAN NO LONGER BE CANCELLED', 'error');
+      showToast('Upload already sent. The server is saving it and it can no longer be cancelled', 'error');
       return;
     }
     state.cancelled = true;
@@ -766,13 +879,8 @@ function _resetUploadProgress() {
   document.getElementById('progressEta').textContent = '';
 }
 
-function _reportUploadFailure(err, totalUploadSize) {
-  const fileSizeGB = (totalUploadSize / (1024 * 1024 * 1024)).toFixed(1);
-  let errorMsg = err.message;
-  if (err.retryable && totalUploadSize > 1024 * 1024 * 1024) {
-    errorMsg += `\n\nLarge file (${fileSizeGB}GB): Try uploading from the Files dashboard, or try a wired connection.`;
-  }
-  showToast(errorMsg, 'error');
+function _reportUploadFailure(err) {
+  showToast(err.message, 'error');
 }
 
 // One POST /upload attempt. Resolves { success, response } or rejects with an
@@ -1007,6 +1115,247 @@ function _showUploadComplete(dropZone) {
   }
 }
 
+// ---- Uploads in parts (upload-session.js) ----------------------------------
+
+// What identifies a selection for OneGyUpload.compare: hashes of the members'
+// paths, and of their paths, sizes and times.
+async function _selectionId(item) {
+  if (!item.zip) return { name: item.files[0].name, stamp: String(item.files[0].lastModified), size: item.files[0].size };
+  const path = (f) => f.fullPath || f.name;
+  const hash = async (list) => OneGyCrypto.toBase64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(list))));
+  return {
+    name: item.name,
+    paths: await hash(item.files.map(path)),
+    stamp: await hash(item.files.map(f => [path(f), f.size, f.lastModified]))
+  };
+}
+
+async function _uploadSource(item) {
+  const kind = !item.zip ? 'file' : _hasFolderStructure(item.files) ? 'folder' : 'files';
+  return { ...(await _selectionId(item)), kind, blob: item.zip ? await createZip(item.files) : item.files[0] };
+}
+
+function _renderPartsProgress(p) {
+  const d = OneGyUpload.describe(p);
+  const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+  set('progressStatus', d.status);
+  set('progressPercent', d.percent + '%');
+  set('progressSpeed', d.speed);
+  set('progressEta', d.detail);
+  const fill = document.getElementById('progressFill');
+  if (fill) fill.style.width = d.percent + '%';
+  const cancel = document.getElementById('progressCancel');
+  if (cancel) {
+    cancel.style.opacity = p.canCancel ? '' : '.45';
+    cancel.title = p.canCancel ? 'Cancel upload' : 'Already sent. It cannot be cancelled while the server saves it';
+    cancel.setAttribute('aria-disabled', String(!p.canCancel));
+  }
+}
+
+// Sends the items one after the other. One item ends like any quick share;
+// several end on a card with a link for each.
+async function _uploadInParts(items, opts) {
+  const { ui, dropZone, isE2E } = opts;
+  const mode = isE2E ? 'e2ee' : 'standard';
+  const finished = [];
+  let job = null, cancelled = false;
+
+  for (let n = 0; n < items.length && !cancelled; n++) {
+    const item = items[n];
+    job = null;
+    ui.showCard('up', items.length === 1 ? 'Uploading 1 file' : `Uploading ${n + 1} of ${items.length}`, item.zip ? 'Zipping…' : 'Preparing…', true);
+    document.getElementById('progressSub').textContent = `${item.name} · ${formatBytes(_sizeOf(item.files))}`;
+    document.getElementById('progressCancel').addEventListener('click', () => {
+      if (job && !job.cancel()) {
+        showToast('Upload already sent. The server is saving it and it can no longer be cancelled', 'error');
+        return;
+      }
+      cancelled = true;
+      const status = document.getElementById('progressStatus');
+      if (status) status.textContent = 'Cancelling…';
+    });
+
+    try {
+      const source = await _uploadSource(item);
+      const entry = opts.resume || await OneGyUpload.find({ source, temp: true, mode });
+      if (entry) _removePendingRow(entry.id);
+      else {
+        const refusal = await _preflightRefusal(source.blob.size, isE2E);
+        if (refusal) throw new Error(refusal);
+      }
+      if (cancelled) break;
+      const thumb = _pendingUploadThumbnail(item.files, isE2E && !item.zip);
+      job = OneGyUpload.start({
+        source, entry, mode, temp: true, shortUrl: opts.shortUrl,
+        passphrase: isE2E ? _generatePassphrase() : null,
+        thumb: thumb.then(t => t.blob),
+        onProgress: (p) => { if (!cancelled) _renderPartsProgress(p); }
+      });
+      const sent = await job.done;
+      const thumbDataUrl = (await thumb).dataUrl;
+
+      if (items.length === 1) {
+        await _onUploadSuccess({ response: sent.result }, {
+          ui, dropZone, thumbDataUrl,
+          e2e: sent.passphrase ? { passphrase: sent.passphrase } : null,
+          onSaved: job.forget
+        });
+        _renderPendingUploads();
+        return;
+      }
+      if (thumbDataUrl) _getMemThumbStore().set(sent.result.file_id, thumbDataUrl);
+      const saved = !sent.passphrase || await _storePassphraseVerified(sent.result.file_id, sent.passphrase);
+      // Unsaved, the record stays: the next visit to this page tries again.
+      if (saved) await job.forget();
+      finished.push({ name: item.name, url: _shareUrl(sent.result, sent.passphrase), saved });
+    } catch (err) {
+      if (err.code === 'cancelled') break;
+      const hint = err.resumable ? '. WHAT WAS SENT IS KEPT: SELECT THE FILE AGAIN TO CONTINUE' : '';
+      if (items.length === 1) showToast(String(err.message) + hint, 'error');
+      else finished.push({ name: item.name, error: err.message });
+    }
+  }
+
+  if (finished.length) _showUploadResults(dropZone, finished);
+  else ui.restore();
+  _renderPendingUploads();
+}
+
+function _showUploadResults(dropZone, finished) {
+  const good = finished.filter(f => !f.error).length;
+  const unsaved = finished.some(f => f.saved === false);
+  dropZone.style.height = '';
+  dropZone.innerHTML = `
+    <div class="upload-progress-card upload-results ${good === finished.length ? 'is-done' : 'upload-card-warn'}">
+      <div class="upload-card-header">
+        <span class="upload-card-icon" aria-hidden="true">${good === finished.length ? _CARD_ICONS.check : _CARD_ICONS.warn}</span>
+        <div class="upload-card-heading">
+          <span class="upload-card-title" role="status">${good} of ${finished.length} uploaded</span>
+          <span class="upload-card-sub">Each one has its own link</span>
+        </div>
+      </div>
+      ${unsaved ? '<p class="upload-card-note">This browser could not store every link secret. Copy the links now: a lost link can never be opened again.</p>' : ''}
+      <ul class="upload-list"></ul>
+      <div class="upload-card-actions"><button type="button" class="rd-btn rd-btn-primary upload-results-done">Done</button></div>
+    </div>`;
+  const list = dropZone.querySelector('.upload-list');
+  finished.forEach((f) => {
+    const { row, side } = _uploadListRow(f.name, f.error ? 'Failed: ' + f.error : 'Uploaded');
+    if (f.error) row.classList.add('is-bad');
+    else {
+      const copy = _uploadListButton('Copy link', async () => {
+        try {
+          await navigator.clipboard.writeText(f.url);
+          copy.textContent = 'Copied';
+        } catch (e) {
+          await _showUnsavedShareLinkPanel(f.url, false);
+          _showUploadResults(dropZone, finished);
+        }
+      });
+      side.appendChild(copy);
+    }
+    list.appendChild(row);
+  });
+  dropZone.querySelector('.upload-results-done').addEventListener('click', () => window.location.assign('/share'));
+}
+
+function _uploadListRow(name, note) {
+  const row = document.createElement('li');
+  row.className = 'upload-list-row';
+  row.innerHTML = '<div class="upload-list-text"><span class="upload-list-name"></span><span class="upload-list-note"></span></div><div class="upload-list-side"></div>';
+  row.querySelector('.upload-list-name').textContent = row.title = name;
+  row.querySelector('.upload-list-note').textContent = note;
+  return { row, side: row.lastChild, note: row.querySelector('.upload-list-note') };
+}
+
+function _uploadListButton(label, onClick) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'rd-btn rd-btn-ghost rd-btn-sm';
+  button.textContent = label;
+  button.addEventListener('click', onClick);
+  return button;
+}
+
+// Uploads interrupted earlier in this browser, below the drop zone. The file
+// has to be selected again; one the server has completely is just finished.
+async function _renderPendingUploads() {
+  const box = document.getElementById('uploadPending');
+  if (!box || typeof OneGyUpload === 'undefined') return;
+  const entries = await OneGyUpload.pending({ temp: true });
+  box.hidden = !entries.length;
+  box.innerHTML = '<h3 class="upload-pending-title">Unfinished uploads</h3><ul class="upload-list"></ul>';
+  const list = box.querySelector('.upload-list');
+  entries.forEach((entry) => {
+    const { row, side, note } = _uploadListRow(entry.name, 'The server is saving it…');
+    row.dataset.uploadId = entry.id;
+    list.appendChild(row);
+    if (entry.ready) _finishPendingUpload(entry, note, side);
+    else _offerResume(entry, note, side);
+  });
+}
+
+function _removePendingRow(id) {
+  const box = document.getElementById('uploadPending');
+  if (!box) return;
+  box.querySelectorAll('[data-upload-id]').forEach((row) => { if (row.dataset.uploadId === id) row.remove(); });
+  if (!box.querySelector('[data-upload-id]')) box.hidden = true;
+}
+
+function _offerResume(entry, note, side) {
+  const sent = entry.sent == null ? 'Interrupted' : `${formatBytes(entry.sent)} of ${formatBytes(entry.size)} sent`;
+  const what = { file: 'file', files: 'files', folder: 'folder' }[entry.kind];
+  note.textContent = `${sent}. Select the same ${what} to continue`;
+  side.textContent = '';
+  side.appendChild(_uploadListButton('Select ' + what, () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = entry.kind !== 'file';
+    input.webkitdirectory = entry.kind === 'folder';
+    input.addEventListener('change', () => {
+      const files = Array.from(input.files);
+      // The paths a dropped folder has.
+      files.forEach((f) => { if (f.webkitRelativePath) Object.defineProperty(f, 'fullPath', { value: f.webkitRelativePath }); });
+      if (files.length) uploadFiles(files, entry);
+    });
+    input.click();
+  }));
+  side.appendChild(_uploadListButton('Discard', async (e) => {
+    e.currentTarget.disabled = true;
+    try { await OneGyUpload.discard(entry); } catch (err) { showToast(String(err.message), 'error'); }
+    _renderPendingUploads();
+  }));
+}
+
+// Every part is on the server: get the result, and with it the file whose link
+// secret only this browser's record holds.
+async function _finishPendingUpload(entry, note, side) {
+  try {
+    const job = OneGyUpload.start({ entry, temp: true, mode: entry.mode });
+    const { result, passphrase } = await job.done;
+    if (passphrase && !(await _storePassphraseVerified(result.file_id, passphrase))) {
+      note.textContent = 'Uploaded, but this browser could not store its link';
+      return;
+    }
+    await job.forget();
+    showToast('An earlier upload is finished: ' + entry.name, 'success');
+    if (!_uploadInFlight && window.location.pathname === '/share' && !document.querySelector('.manage-modal-visible')) window.location.replace('/share');
+    else note.textContent = 'Uploaded. It is in your quick shares';
+  } catch (err) {
+    // The server lacks a part after all: that takes the file.
+    if (err.code === 'need_file') { _offerResume({ ...entry, sent: null }, note, side); return; }
+    note.textContent = err.message;
+    side.textContent = '';
+    if (err.resumable) {
+      side.appendChild(_uploadListButton('Try again', () => {
+        side.textContent = '';
+        note.textContent = 'The server is saving it…';
+        _finishPendingUpload(entry, note, side);
+      }));
+    }
+  }
+}
+
 async function _onUploadSuccess(result, opts) {
   if (typeof _pendingUploadRefresh !== 'undefined') _pendingUploadRefresh = true;
   _showUploadComplete(opts.dropZone);
@@ -1016,13 +1365,16 @@ async function _onUploadSuccess(result, opts) {
     _getMemThumbStore().set(result.response.file_id, opts.thumbDataUrl);
   }
   if (!result.response.management_token) {
+    if (opts.onSaved) await opts.onSaved();
     opts.ui.restore();
     return;
   }
   // E2EE guest upload: persist passphrase to the per-file keychain only
   if (opts.e2e && opts.e2e.passphrase) {
-    if (!(await _finishE2EGuestUpload(result.response, opts.e2e.passphrase, opts.ui))) return;
-  }
+    const goOn = await _finishE2EGuestUpload(result.response, opts.e2e.passphrase, opts.ui);
+    if (opts.onSaved) await opts.onSaved();
+    if (!goOn) return;
+  } else if (opts.onSaved) await opts.onSaved();
   // The landing page has no manage-modal markup. Once its upload secret
   // is safely persisted, continue on the dedicated quick-share page.
   if (window.location.pathname !== '/share') {
@@ -1041,11 +1393,17 @@ async function _onUploadSuccess(result, opts) {
   }
 }
 
+function _shareUrl(response, passphrase) {
+  const downloadUrl = response.download_url || '';
+  if (!downloadUrl) return '';
+  const url = downloadUrl.startsWith('http') ? downloadUrl : window.location.origin + downloadUrl;
+  return passphrase ? url + '#passphrase=' + btoa(unescape(encodeURIComponent(passphrase))) : url;
+}
+
 // Persists the guest passphrase and offers the share link. Returns false when
 // the upload flow ended here (the user had to save the link by hand).
 async function _finishE2EGuestUpload(response, passphrase, ui) {
-  const downloadUrl = response.download_url || '';
-  const fullShareUrl = downloadUrl ? (downloadUrl.startsWith('http') ? downloadUrl : window.location.origin + downloadUrl) + '#passphrase=' + btoa(unescape(encodeURIComponent(passphrase))) : '';
+  const fullShareUrl = _shareUrl(response, passphrase);
   // Persist for the current browser session and VERIFY it landed: a write
   // can fail (storage full/blocked), and this passphrase is the only way to
   // decrypt the upload.
@@ -1064,15 +1422,15 @@ async function _finishE2EGuestUpload(response, passphrase, ui) {
     console.error(`[UPLOAD] Passphrase could not be persisted for ${response.file_id} — forcing manual save`);
     await _showUnsavedShareLinkPanel(fullShareUrl, copied);
     ui.restore();
-    showToast('UPLOAD COMPLETE. THE LINK YOU SAVED IS THE ONLY WAY TO DECRYPT IT', 'success');
+    showToast('Upload complete. The link you saved is the only way to decrypt it', 'success');
     return false;
   }
 
   if (!persisted) {
     // No share link could even be built — say so plainly.
-    showToast('UPLOADED, BUT THE DECRYPTION SECRET COULD NOT BE SAVED. THIS FILE MAY NOT BE RECOVERABLE', 'error');
+    showToast('Uploaded, but the decryption secret could not be saved. This file may not be recoverable', 'error');
   } else if (!copied) {
-    showToast('SHARE LINK READY IN THE MANAGE PANEL', 'success');
+    showToast('Share link ready in the manage panel', 'success');
   }
   return true;
 }
@@ -1089,10 +1447,10 @@ async function _offerShareLinkCopy(fullShareUrl) {
   if (!shouldCopy) return false;
   try {
     await navigator.clipboard.writeText(fullShareUrl);
-    showToast('SHARE LINK COPIED TO CLIPBOARD', 'success');
+    showToast('Share link copied to clipboard', 'success');
     return true;
   } catch (e) {
-    showToast('COPY FAILED - SAVE THE LINK SHOWN BELOW', 'error');
+    showToast('Copy failed - save the link shown below', 'error');
     return false;
   }
 }
@@ -1181,23 +1539,13 @@ async function createZip(files) {
     crcTable[n] = c;
   }
 
-  // Hashed in chunks with a yield between them, so a large batch does not
-  // freeze the page (a message, not a timer: background tabs throttle timers).
-  // Same result as one pass.
+  // Read and hashed in slices: no member is ever held whole, however large.
   const CRC_CHUNK = 4 * 1024 * 1024;
-  function yieldToPage() {
-    return new Promise((resolve) => {
-      const ch = new MessageChannel();
-      ch.port1.onmessage = () => { ch.port1.close(); resolve(); };
-      ch.port2.postMessage(0);
-    });
-  }
-  async function crc32(data) {
+  async function crc32(file) {
     let crc = 0xFFFFFFFF;
-    for (let start = 0; start < data.length; start += CRC_CHUNK) {
-      if (start) await yieldToPage();
-      const end = Math.min(data.length, start + CRC_CHUNK);
-      for (let i = start; i < end; i++) {
+    for (let start = 0; start < file.size; start += CRC_CHUNK) {
+      const data = new Uint8Array(await file.slice(start, start + CRC_CHUNK).arrayBuffer());
+      for (let i = 0; i < data.length; i++) {
         crc = crcTable[(crc ^ data[i]) & 0xFF] ^ (crc >>> 8);
       }
     }
@@ -1231,10 +1579,9 @@ async function createZip(files) {
         `Please upload it individually instead of in a batch.`
       );
     }
-    const data = new Uint8Array(await file.arrayBuffer());
-    const compressedSize = data.length;
-    const uncompressedSize = data.length;
-    const crc = await crc32(data);
+    const compressedSize = file.size;
+    const uncompressedSize = file.size;
+    const crc = await crc32(file);
 
     // Local file header
     const localHeader = writeLocalFileHeader(filename, compressedSize, uncompressedSize, crc);
@@ -1244,8 +1591,8 @@ async function createZip(files) {
       throw new Error('BATCH ZIP EXCEEDS THE 4GB ZIP FORMAT LIMIT. PLEASE UPLOAD FEWER FILES AT ONCE.')
     }
 
-    // File data (stored, not compressed)
-    zipParts.push(data);
+    // File data (stored, not compressed): the Blob refers to the file on disk
+    zipParts.push(file);
     currentOffset += compressedSize;
     if (currentOffset > ZIP32_MAX) {
       throw new Error('BATCH ZIP EXCEEDS THE 4GB ZIP FORMAT LIMIT. PLEASE UPLOAD FEWER FILES AT ONCE.')

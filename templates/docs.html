@@ -4,6 +4,7 @@
 {% set nav_active = 'docs' %}
 {% block head_extra %}<link rel="stylesheet" href="{{ versioned_static('docs.css') }}">{% endblock %}
 {% block content %}
+{% macro gib(value) %}{{ "%g"|format(value|round(2)) }}{% endmacro %}
 {% if session.get('logged_in_user_id') %}
 <script nonce="{{ csp_nonce }}">try { localStorage.setItem('onegy_last_page', JSON.stringify({ page: '/docs' })) } catch(e) {}</script>
 {% endif %}
@@ -20,6 +21,8 @@
     <div class="docs-nav" id="docsNav">
       <p class="docs-sidebar-heading">Introduction</p>
       <a href="#section-overview" class="docs-nav-link active" aria-current="true" data-section="section-overview">Overview</a>
+      <a href="#section-sizes" class="docs-nav-link" data-section="section-sizes">File size and storage</a>
+      <a href="#section-cli" class="docs-nav-link" data-section="section-cli">Command line</a>
       {% if allow_temp_uploads %}
       <p class="docs-sidebar-heading">Guest API</p>
       <a href="#section-upload" class="docs-nav-link" data-section="section-upload">Upload</a>
@@ -68,17 +71,17 @@
             <dd class="docs-info-value"><code>https://{{ domain }}</code></dd>
           </div>
           <div class="docs-info-card">
-            <dt class="docs-info-label">Max upload size</dt>
-            <dd class="docs-info-value">{{ "%.0f"|format(max_size_gb) if max_size_gb == max_size_gb|int else "%.1f"|format(max_size_gb) }} GB</dd>
+            <dt class="docs-info-label">Largest account file</dt>
+            <dd class="docs-info-value">{{ gib(account_max_gb) }} GiB in parts, {{ gib(account_request_gb) }} GiB in one request</dd>
           </div>
-          {% if temp_max_gb is defined and temp_max_gb %}
+          {% if allow_temp_uploads %}
           <div class="docs-info-card">
-            <dt class="docs-info-label">Guest upload limit</dt>
-            <dd class="docs-info-value">{{ "%.0f"|format(temp_max_gb) if temp_max_gb == temp_max_gb|int else "%.1f"|format(temp_max_gb) }} GB</dd>
+            <dt class="docs-info-label">Largest guest file</dt>
+            <dd class="docs-info-value">{{ gib(guest_max_gb) }} GiB in parts, {{ gib(guest_request_gb) }} GiB in one request</dd>
           </div>
           {% endif %}
           <div class="docs-info-card">
-            <dt class="docs-info-label">Default expiry</dt>
+            <dt class="docs-info-label">Temporary upload expiry</dt>
             <dd class="docs-info-value">1 day</dd>
           </div>
           <div class="docs-info-card">
@@ -86,6 +89,100 @@
             <dd class="docs-info-value">Fernet (at rest)</dd>
           </div>
         </dl>
+      </div>
+    </div>
+
+    <!-- File size and storage -->
+    <div class="docs-section" id="section-sizes">
+      <h2 class="docs-section-title">File size and storage</h2>
+      <div class="docs-section-content">
+        <div class="api-description">
+          <p>There are two limits. One <code>POST</code> request, as in the API examples on this page, carries a whole upload in a single body. Larger files are sent in 64 MiB parts and can continue after an interruption; the <a href="#section-cli">command line tool</a> does this for you.</p>
+        </div>
+        <div class="rd-panel rd-table-wrap docs-table-wrap">
+          <table class="rd-table docs-table">
+            <thead><tr><th>Uploader</th><th>One request</th><th>One file, sent in parts</th></tr></thead>
+            <tbody>
+              {% if allow_temp_uploads %}
+              <tr><td class="param-name">Guest</td><td class="param-type">{{ gib(guest_request_gb) }} GiB</td><td class="param-desc">{{ gib(guest_max_gb) }} GiB</td></tr>
+              {% endif %}
+              <tr><td class="param-name">Account</td><td class="param-type">{{ gib(account_request_gb) }} GiB</td><td class="param-desc">{{ gib(account_max_gb) }} GiB</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="api-description">
+          <p>The one-request limit covers the whole body, so several files in one request share it. The limit for parts applies to the original file, before encryption. API keys work with one-request uploads only.</p>
+          <p>These are upper limits. An account upload must also fit in the storage left in that account, and any upload is refused while the server is short of space.{% if allow_temp_uploads %} Guests share a limited amount of space and can run only a few uploads at once from one address.{% endif %} <code>GET /upload/limits</code> returns the current limits for a guest or a signed-in browser session.</p>
+        </div>
+
+        <h3>Backup copies</h3>
+        <div class="api-description">
+          {% if remote_backup_gb %}
+          <p>When this server has remote storage set up, account files up to and including {{ gib(remote_backup_gb) }} GiB are copied there in the background. Larger account files stay on this server only.</p>
+          {% else %}
+          <p>Remote copies are turned off on this server. Newly uploaded files stay on this server only.</p>
+          {% endif %}
+          <p>Files uploaded without an account are never copied to remote storage, whatever their size. Keep your own copy of anything you cannot lose.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Command line -->
+    <div class="docs-section" id="section-cli">
+      <h2 class="docs-section-title">Command line</h2>
+      <div class="docs-section-content">
+        <div class="api-description">
+          <p><code>onegy</code> encrypts files on your computer before it uploads them. The install script supports Linux and macOS and puts the tool in <code>~/.onegy/bin</code>.</p>
+        </div>
+        <div class="code-block">
+          <div class="code-header">
+            <span class="code-title">Shell</span>
+            <button type="button" class="rd-btn rd-btn-sm copy-btn">Copy</button>
+          </div>
+          <pre><code class="language-bash"># Install, or update to the current version
+curl -fsSL https://{{ domain }}/cli.sh | bash -s -- version
+{% if allow_temp_uploads %}
+# Public link that expires after 1 day, signed in or not
+~/.onegy/bin/onegy upload --guest photo.jpg
+{% endif %}{% if allow_desktop_sync %}
+# Private file in your account, in the folder /CLI uploads
+~/.onegy/bin/onegy upload --account photo.jpg
+
+# Private file in a folder you choose
+~/.onegy/bin/onegy upload --to /Documents report.pdf
+{% endif %}</code></pre>
+        </div>
+
+        <h3>Where an upload goes</h3>
+        <div class="rd-panel rd-table-wrap docs-table-wrap">
+          <table class="rd-table docs-table docs-stack">
+            <thead><tr><th>Option</th><th>Destination</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr><td class="param-name">no option</td><td class="param-type">Account or link</td><td class="param-desc">{% if allow_desktop_sync %}Signed in: private, in <code>/CLI uploads</code>. {% endif %}{% if allow_temp_uploads %}Signed out: a public link that expires after 1 day.{% else %}Signed out: refused, because guest uploads are off on this server.{% endif %}</td></tr>
+              {% if allow_temp_uploads %}
+              <tr><td class="param-name">--guest</td><td class="param-type">Public link</td><td class="param-desc">Always a temporary public link, also when signed in.{% if allow_desktop_sync %} Cannot be combined with <code>--account</code> or <code>--to</code>.{% endif %}</td></tr>
+              {% endif %}
+              {% if allow_desktop_sync %}
+              <tr><td class="param-name">--account</td><td class="param-type">Account</td><td class="param-desc">Upload into the account, or fail when nobody is signed in.</td></tr>
+              <tr><td class="param-name">--to /Folder</td><td class="param-type">Account</td><td class="param-desc">Upload into this folder. The path starts with <code>/</code>, <code>/</code> alone is the top level, and missing folders are created. Fails when nobody is signed in.</td></tr>
+              {% endif %}
+            </tbody>
+          </table>
+        </div>
+        {% if allow_temp_uploads and allow_desktop_sync %}
+        <div class="rd-callout">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+          <p>Scripts that need a share link should always pass <code>--guest</code>. Without it, a computer that is signed in uploads to the account and prints no link. Versions older than these options always made links and do not know <code>--guest</code>, so update the tool first.</p>
+        </div>
+        {% endif %}
+        {% if allow_desktop_sync %}
+
+        <h3>Signing in</h3>
+        <div class="api-description">
+          <p>Account uploads go through the sync engine. On a Linux computer without ONE.GY Desktop, keep <code>onegy daemon</code> running (add <code>--secrets-file</code> on a server without a desktop), then run <code>onegy login</code> once. The engine runs on Linux and Windows; the Windows version comes with ONE.GY Desktop. While the app is running, upload in the app{% if allow_temp_uploads %} or use <code>--guest</code>{% endif %}.</p>
+          <p>There is no sync engine for macOS yet. On a Mac, the tool downloads files{% if allow_temp_uploads %} and makes temporary public links{% endif %}, but cannot upload to an account.</p>
+        </div>
+        {% endif %}
       </div>
     </div>
 
@@ -97,6 +194,7 @@
         <div class="api-endpoint"><span class="rd-pill is-accent api-method">POST</span><code class="api-path">/upload</code></div>
         <div class="api-description">
           <p>Upload one or more files via multipart form data. Returns a management URL and a download URL. Multiple files are automatically bundled into a ZIP archive server-side.</p>
+          <p>The request body can be up to {{ gib(guest_request_gb) }} GiB for guests and {{ gib(account_request_gb) }} GiB for accounts. For larger files, see <a href="#section-sizes">File size and storage</a>.</p>
         </div>
         <div class="rd-callout">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
@@ -667,7 +765,7 @@ curl -X PATCH https://{{ domain }}/apiv1/keys/KEY_ID \
       <div class="docs-section-content">
         <div class="api-endpoint"><span class="rd-pill is-accent api-method">POST</span><code class="api-path">/apiv1/upload</code></div>
         <div class="api-description">
-          <p>Upload a file to your cloud drive. Files are encrypted server-side with Fernet (E2E encryption is not supported via API). Uploaded files have no expiration and are private by default.</p>
+          <p>Upload a file to your cloud drive. Files are encrypted server-side with Fernet (E2E encryption is not supported via API). Uploaded files have no expiration and are private by default. The request body can be up to {{ gib(account_request_gb) }} GiB and must fit in the account's remaining storage; API keys cannot send a file in parts.</p>
         </div>
 
         <h3>Examples</h3>
@@ -1160,9 +1258,9 @@ curl -X DELETE https://{{ domain }}/apiv1/trash/empty \
               <tr><td class="param-name">403</td><td class="param-type">Forbidden</td><td class="param-desc">Session does not own this file or insufficient permissions</td></tr>
               <tr><td class="param-name">404</td><td class="param-type">Not Found</td><td class="param-desc">File not found, expired, or invalid token</td></tr>
               <tr><td class="param-name">410</td><td class="param-type">Gone</td><td class="param-desc">Download limit reached, file has been removed</td></tr>
-              <tr><td class="param-name">413</td><td class="param-type">Payload Too Large</td><td class="param-desc">File exceeds the maximum upload size ({{ "%.0f"|format(max_size_gb) if max_size_gb == max_size_gb|int else "%.1f"|format(max_size_gb) }} GB for registered users{% if temp_max_gb is defined and temp_max_gb %}, {{ "%.0f"|format(temp_max_gb) if temp_max_gb == temp_max_gb|int else "%.1f"|format(temp_max_gb) }} GB for guests{% endif %})</td></tr>
-              <tr><td class="param-name">429</td><td class="param-type">Too Many Requests</td><td class="param-desc">Rate limit exceeded, try again later</td></tr>
-              <tr><td class="param-name">507</td><td class="param-type">Insufficient Storage</td><td class="param-desc">Server disk is full or user storage quota exceeded</td></tr>
+              <tr><td class="param-name">413</td><td class="param-type">Payload Too Large</td><td class="param-desc">The request or file is over a <a href="#section-sizes">size limit</a>, or does not fit in the account's remaining storage</td></tr>
+              <tr><td class="param-name">429</td><td class="param-type">Too Many Requests</td><td class="param-desc">Rate limit exceeded, or too many guest uploads open from one address. Try again later</td></tr>
+              <tr><td class="param-name">507</td><td class="param-type">Insufficient Storage</td><td class="param-desc">The server is short of disk space, or the space for guest uploads is full</td></tr>
             </tbody>
           </table>
         </div>
@@ -1243,27 +1341,6 @@ curl -X DELETE https://{{ domain }}/apiv1/trash/empty \
       .replace(/\{[^}]+\}/g, '<span class="api-var">$&</span>')
   })
 
-  function copyText (text, button) {
-    function done () {
-      button.textContent = 'Copied'
-      button.classList.add('is-copied')
-      clearTimeout(button._copyTimer)
-      button._copyTimer = setTimeout(function () {
-        button.textContent = 'Copy'
-        button.classList.remove('is-copied')
-      }, 2000)
-    }
-    (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(done).catch(function () {
-      var textarea = document.createElement('textarea')
-      textarea.value = text
-      document.body.appendChild(textarea)
-      textarea.select()
-      document.execCommand('copy')
-      document.body.removeChild(textarea)
-      done()
-    })
-  }
-
   // Example groups (curl / wget / Python) become one tabbed block. The chosen
   // language applies to every group and is remembered.
   var LANG_KEY = 'onegy_docs_lang'
@@ -1331,7 +1408,9 @@ curl -X DELETE https://{{ domain }}/apiv1/trash/empty \
     if (copy) {
       var group = copy.closest('.code-tabs.is-tabbed')
       var block = group ? group.querySelector(':scope > .code-block:not([hidden])') : copy.closest('.code-block')
-      copyText(block.querySelector('pre code').textContent, copy)
+      window.OneGyRedesign.copyText(block.querySelector('pre code').textContent).then(function () {
+        window.OneGyRedesign.flashCopied(copy)
+      }).catch(function () { showToast('Failed to copy to clipboard', 'error') })
       return
     }
     var tab = e.target.closest('.code-tab')

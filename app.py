@@ -53,6 +53,7 @@ def _load_parts():
         '250_notifications_prompts_docs.py',
         '260_e2ee_share_helpers.py',
         '270_upload.py',
+        '275_upload_sessions.py',
         '280_manage_share_routes.py',
         '285_browse_folder_data_routes.py',
         '290_browse_folder_download_routes.py',

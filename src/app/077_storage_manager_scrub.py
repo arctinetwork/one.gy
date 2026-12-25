@@ -430,6 +430,8 @@ class _StorageManagerScrub:
                     row.verified_at = None
                 counts[category_name] = len(rows)
 
+            # Rows of local-only files are not failures to retry.
+            self._drop_local_only_replicas(_remote_backup_max_bytes(fresh=True))
             # 'missing' is parked too (no source when last checked): retry it.
             file_query = FileReplica.query.filter(FileReplica.status.in_(('error', 'missing')))
             note_query = NoteReplica.query.filter(NoteReplica.status.in_(('error', 'missing')))
@@ -741,15 +743,18 @@ class _StorageManagerScrub:
         def _csum_free(backend):
             return _csum_on and isinstance(backend, _S3Backend)
 
+        # Disabled nodes may have the oldest replicas. Exclude them before LIMIT.
+        remote_ids = [nid for nid, backend in backends.items() if nid != local_node_id and backend]
+        if not remote_ids:
+            return
+
         # ---- remote files ----
         for r in FileReplica.query.filter(
             FileReplica.status == 'synced',
-            FileReplica.node_id != local_node_id,
+            FileReplica.node_id.in_(remote_ids),
             _reverify_clause(FileReplica),
         ).order_by(*_order_by_nulls_first_asc(FileReplica.verified_at), db.func.rand()).limit(max_items).all():
-            backend = backends.get(r.node_id)
-            if not backend:
-                continue
+            backend = backends[r.node_id]
             exp_sum = _expected_file_checksum(r.file_id, r.node_id) if checksum_enabled else None
             want_csum = bool(checksum_enabled and exp_sum and (file_csum_budget > 0 or _csum_free(backend))
                              and hasattr(backend, 'checksum'))
@@ -768,12 +773,10 @@ class _StorageManagerScrub:
         # ---- remote notes ----
         for r in NoteReplica.query.filter(
             NoteReplica.status == 'synced',
-            NoteReplica.node_id != local_node_id,
+            NoteReplica.node_id.in_(remote_ids),
             _reverify_clause(NoteReplica),
         ).order_by(*_order_by_nulls_first_asc(NoteReplica.verified_at), db.func.rand()).limit(max_items).all():
-            backend = backends.get(r.node_id)
-            if not backend:
-                continue
+            backend = backends[r.node_id]
             note_obj = db.session.get(Note, r.note_id)
             if not note_obj:
                 continue
@@ -803,12 +806,10 @@ class _StorageManagerScrub:
         # ---- remote thumbnails ----
         for r in ThumbnailReplica.query.filter(
             ThumbnailReplica.status == 'synced',
-            ThumbnailReplica.node_id != local_node_id,
+            ThumbnailReplica.node_id.in_(remote_ids),
             _reverify_clause(ThumbnailReplica),
         ).order_by(*_order_by_nulls_first_asc(ThumbnailReplica.verified_at), db.func.rand()).limit(max_items).all():
-            backend = backends.get(r.node_id)
-            if not backend:
-                continue
+            backend = backends[r.node_id]
             ttype = 'e2e' if r.thumb_type == 'e2e' else 'jpg'
             # A remote thumbnail is judged against the AUTHORITATIVE checksum,
             # not against the local copy's size: a truncated local thumbnail

@@ -14,20 +14,44 @@
     <div class="drop-zone-body">
       <span class="drop-zone-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4"/><path d="m7 8.5 5-5 5 5"/><path d="M20 15v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-3"/></svg></span>
       <h2 class="drop-zone-title">Drop files here</h2>
-      <p class="drop-zone-text">Encrypted in your browser before upload</p>
+      <p class="drop-zone-text"></p>
       <button type="button" class="rd-btn rd-btn-primary drop-zone-browse">Choose files</button>
     </div>
     <div class="drop-zone-toggles">
-      <span class="drop-zone-limit">Up to {{ "%.0f"|format(temp_max_gb) if temp_max_gb == temp_max_gb|int else "%.1f"|format(temp_max_gb) }} GB</span>
+      <span class="drop-zone-limit">Up to {{ "%g"|format(temp_max_gb|round(2)) }} GB</span>
       <label class="drop-zone-toggle"><span class="drop-zone-toggle-label">Short link</span><input type="checkbox" id="shortToggle" class="rd-switch" role="switch"></label>
-      <label class="drop-zone-toggle"><span class="drop-zone-toggle-label">End-to-end</span><input type="checkbox" id="e2eToggle" class="rd-switch" role="switch"></label>
+      <label class="drop-zone-toggle"><span class="drop-zone-toggle-label">End-to-end</span><input type="checkbox" id="e2eToggle" class="rd-switch" role="switch" checked></label>
     </div>
   </div>
-  <p class="rd-uploader-trust"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>AES-256-GCM, the key stays in the link</p>
+  <p class="rd-uploader-trust" aria-live="polite"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span></span></p>
+  <p class="rd-uploader-keep">Deleted after 24 hours{% if not session.get('logged_in_user_id') %} and never backed up{% endif %}. Keep your own copy.</p>
+  {# Interrupted uploads of this browser (script.js) #}
+  <section class="upload-pending" id="uploadPending" aria-label="Unfinished uploads" hidden></section>
 </div>
 
 <script nonce="{{ csp_nonce }}">
   const MAX_GB = {{ temp_max_gb|default(1.0) }};
+  // The switch works before the lazy scripts arrive and is replaced on restore.
+  function syncUploaderEncryption(mode) {
+    var toggle = document.getElementById('e2eToggle');
+    var available = !!(window.crypto && window.crypto.subtle);
+    if (toggle && !available) {
+      toggle.checked = false;
+      toggle.closest('.drop-zone-toggle').style.display = 'none';
+    }
+    var on = available && (mode === undefined ? toggle.checked : mode);
+    var text = document.querySelector('.drop-zone-text');
+    var trust = document.querySelector('.rd-uploader-trust');
+    if (text) text.textContent = on ? 'Encrypted in your browser before upload' : 'Server-side encryption only';
+    trust.querySelector('svg').style.display = on ? '' : 'none';
+    trust.querySelector('span').textContent = on ? 'AES-256-GCM, the key stays in the link'
+      : available ? 'End-to-end encryption is off' : 'End-to-end encryption is unavailable in this browser';
+  }
+  document.getElementById('dropZone').addEventListener('change', function(e) {
+    if (e.target.id === 'e2eToggle') syncUploaderEncryption();
+  });
+  syncUploaderEncryption();
+
   var _pendingUploadRefresh = false;
   // Resolves once the manage modal (and previews) are loaded and set up.
   var _uploaderExtras = null;
@@ -63,6 +87,7 @@
     {'src': versioned_static('crypto.js'), 'data-hljs': versioned_static('vendor/highlight/highlight.min.js'), 'data-hljs-enhance': versioned_static('vendor/highlight/hljs-enhance.js')},
     {'src': versioned_static('thumbnail-gen.js')},
     {'src': versioned_static('temp-keychain.js')},
+    {'src': versioned_static('upload-session.js')},
     {'src': versioned_static('script.js')}
   ]|tojson }};
   var loading = null;
@@ -87,7 +112,7 @@
   function upload(getFiles) {
     dz.setAttribute('data-update-hold', '');
     load().then(getFiles).then(function(files) { return uploadFiles(files); }, function() {
-      if (typeof showToast === 'function') showToast('COULD NOT LOAD THE UPLOADER, TRY AGAIN', 'error');
+      if (typeof showToast === 'function') showToast('Could not load the uploader, try again', 'error');
     }).finally(function() { dz.removeAttribute('data-update-hold'); });
   }
 
@@ -149,6 +174,7 @@
 <script src="{{ versioned_static('crypto.js') }}" data-hljs="{{ versioned_static('vendor/highlight/highlight.min.js') }}" data-hljs-enhance="{{ versioned_static('vendor/highlight/hljs-enhance.js') }}" defer></script>
 <script src="{{ versioned_static('thumbnail-gen.js') }}" defer></script>
 <script src="{{ versioned_static('temp-keychain.js') }}" defer></script>
+<script src="{{ versioned_static('upload-session.js') }}" defer></script>
 {% if temp_files is defined and temp_files %}
 <script src="{{ versioned_static('manage-e2e.js') }}" defer></script>
 <script src="{{ versioned_static('manage-modal.js') }}" defer></script>
@@ -159,13 +185,6 @@
 <script nonce="{{ csp_nonce }}">
 document.addEventListener('DOMContentLoaded', function() {
   if (typeof initShareUpload === 'function') initShareUpload();
-
-  // E2E on by default (encrypt everything); hide the toggle where Web Crypto is unavailable.
-  var e2e = document.getElementById('e2eToggle');
-  if (e2e) e2e.checked = true;
-  if (!window.crypto || !window.crypto.subtle) {
-    if (e2e) { e2e.checked = false; var row = e2e.closest('.drop-zone-toggle'); if (row) row.style.display = 'none'; }
-  }
 
   initUploaderManage();
 });
@@ -180,8 +199,8 @@ function initUploaderManage() {
     domain: {{ domain|tojson }},
     getCSRFToken: function() { var t = document.getElementById('csrf_token'); return t ? t.value : ''; },
     onDelete: async function(type, data) {
-      var confirmed = await showConfirm(data.name || 'THIS FILE',
-        'This file will be permanently deleted. This action cannot be undone.', 'DELETE');
+      var confirmed = await showConfirm(data.name || 'This file',
+        'This file will be permanently deleted. This action cannot be undone.', 'Delete forever');
       if (!confirmed) return;
       _pendingUploadRefresh = false;
       var fd = new FormData();
@@ -191,10 +210,10 @@ function initUploaderManage() {
         var result = await response.json().catch(function() { return {}; });
         if (!response.ok || result.success !== true) throw new Error(result.error || ('HTTP ' + response.status));
         ManageModal.close();
-        if (typeof showToast === 'function') showToast('FILE DELETED', 'success');
+        if (typeof showToast === 'function') showToast('File deleted', 'success');
         window.location.reload();
       } catch (err) {
-        if (typeof showToast === 'function') showToast('FAILED TO DELETE FILE: ' + String(err.message || 'UNKNOWN ERROR'), 'error');
+        if (typeof showToast === 'function') showToast('Failed to delete file: ' + String(err.message || 'Unknown error'), 'error');
       }
     },
     onDownload: function(type, data) {

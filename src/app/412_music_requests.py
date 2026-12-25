@@ -402,17 +402,19 @@ def _music_resolved(track_ids, jobs=None):
 
 def _music_known_tracks(track_ids, jobs):
     """Track dicts for _music_held from what is known without asking Deezer: the
-    job's identity key, else the track as seen in a catalog answer, else a song
-    request of any user, else the id alone."""
+    job's identity key, else a song request's saved key, else a catalog answer
+    or an explicitly versioned legacy title, else the id alone."""
     reqs = {}
     for chunk in _music_chunks(track_ids):
         for row in db.session.query(MusicRequest.dz_id, MusicRequest.title, MusicRequest.artist_dz,
-                                    MusicRequest.duration_ms).filter(MusicRequest.kind == 'song',
-                                                                     MusicRequest.dz_id.in_(chunk)):
-            reqs.setdefault(row.dz_id, row)
+                                    MusicRequest.duration_ms, MusicRequest.norm_key, MusicRequest.state).filter(
+                MusicRequest.kind == 'song', MusicRequest.dz_id.in_(chunk)):
+            if row.norm_key or row.dz_id not in reqs:
+                reqs[row.dz_id] = row
     tracks = []
     for track_id in track_ids:
         job = jobs.get(track_id)
+        row = reqs.get(track_id)
         with _MUSIC_DZ_LOCK:
             seen = _MUSIC_TRACK_KEYS.get(track_id)
         if job is not None and job.norm_key:
@@ -421,10 +423,13 @@ def _music_known_tracks(track_ids, jobs):
             except ValueError:
                 duration = 0
             tracks.append({'id': track_id, '_key': job.norm_key, 'duration': duration})
+        elif row and row.norm_key:
+            tracks.append({'id': track_id, '_key': row.norm_key, 'duration': (row.duration_ms or 0) // 1000})
         elif seen:
             tracks.append({'id': track_id, '_key': seen[0], 'duration': seen[1]})
-        elif track_id in reqs:
-            row = reqs[track_id]
+        # Legacy requests lack album and title_version. Keep explicit approved
+        # copies (e.g. remasters), but never infer 'original' from a bare title.
+        elif row and row.state == 'approved' and any(tag_version(t) for t in split_title(row.title)[1]):
             tracks.append({'id': track_id, 'title': row.title, 'artist': {'id': row.artist_dz},
                            'duration': (row.duration_ms or 0) // 1000})
         else:
@@ -765,6 +770,7 @@ def _music_request_fields(req, fields, tracks):
     req.cover_url = fields['cover_url'] if _music_cdn_url(fields['cover_url'], _MUSIC_COVER_HOSTS) else None
     req.artist_dz = fields['artist_dz']
     req.duration_ms = fields['duration_ms']
+    req.norm_key = _music_track_key(tracks[0]) if req.kind == 'song' else None
     req.tracks_json = json.dumps([t['id'] for t in tracks])
 
 

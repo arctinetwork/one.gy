@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/tifuck/one.gy/client/internal/exec"
@@ -148,7 +149,8 @@ func (s *Service) syncsSetIgnoreRules(ctx context.Context, params json.RawMessag
 
 func (s *Service) transfersList(_ context.Context, params json.RawMessage) (any, error) {
 	var in struct {
-		State string `json:"state"`
+		State string   `json:"state"`
+		IDs   []string `json:"ids"`
 	}
 	if err := ipc.Params(params, &in); err != nil {
 		return nil, err
@@ -156,7 +158,11 @@ func (s *Service) transfersList(_ context.Context, params json.RawMessage) (any,
 	if !oneOf(in.State, "", exec.TActive, exec.TQueued, exec.TDone, exec.TFailed, exec.TPaused, exec.TCancelled) {
 		return nil, validationFailed([]problem{{Code: "invalid", Field: "state", Message: "state must be active, queued, done or failed"}})
 	}
-	return s.pool.List(in.State), nil
+	list := s.pool.List(in.State)
+	if in.IDs != nil {
+		list = slices.DeleteFunc(list, func(t exec.TransferView) bool { return !slices.Contains(in.IDs, t.ID) })
+	}
+	return list, nil
 }
 
 func (s *Service) transfersPause(params json.RawMessage, pause bool) (any, error) {
@@ -177,11 +183,18 @@ func (s *Service) transfersPause(params json.RawMessage, pause bool) (any, error
 }
 
 func (s *Service) transfersCancel(_ context.Context, params json.RawMessage) (any, error) {
-	var in idParam
+	var in struct {
+		ID   string `json:"id"`
+		Keep bool   `json:"keep"`
+	}
 	if err := ipc.Params(params, &in); err != nil {
 		return nil, err
 	}
-	if !s.pool.Cancel(in.ID) {
+	stop := s.pool.Cancel
+	if in.Keep {
+		stop = s.pool.Stop
+	}
+	if !stop(in.ID) {
 		for _, t := range s.pool.List("") {
 			if t.ID == in.ID {
 				return nil, validationFailed([]problem{{Code: "not_manual", Message: "only manual transfers can be cancelled; pause the sync instead"}})
@@ -270,40 +283,6 @@ func (s *Service) issuesResolveAll(ctx context.Context, params json.RawMessage) 
 		}
 	}
 	return map[string]int{"resolved": n}, nil
-}
-
-func (s *Service) manualUpload(ctx context.Context, params json.RawMessage) (any, error) {
-	var in struct {
-		Paths          []string `json:"paths"`
-		RemoteFolderID *int64   `json:"remote_folder_id"`
-	}
-	if err := ipc.Params(params, &in); err != nil {
-		return nil, err
-	}
-	folder := zeroIsRoot(in.RemoteFolderID)
-	if err := s.tree.EnsureSynced(ctx); err != nil {
-		return nil, err
-	}
-	if _, err := s.tree.FolderFresh(ctx, folder); err != nil {
-		return nil, err
-	}
-	var errs []problem
-	for _, p := range in.Paths {
-		if !filepath.IsAbs(p) {
-			errs = append(errs, problem{Code: "invalid", Field: "paths", Message: "paths must be absolute"})
-		}
-	}
-	if len(in.Paths) == 0 {
-		errs = append(errs, problem{Code: "invalid", Field: "paths", Message: "choose at least one file"})
-	}
-	if len(errs) > 0 {
-		return nil, validationFailed(errs)
-	}
-	ids, err := exec.ManualUpload(s.root(), s.xenv, s.opts.StateDir, in.Paths, folder)
-	if err != nil {
-		return nil, validationFailed([]problem{{Code: "invalid", Field: "paths", Message: err.Error()}})
-	}
-	return map[string]any{"transfer_ids": ids}, nil
 }
 
 func (s *Service) manualDownload(ctx context.Context, params json.RawMessage) (any, error) {

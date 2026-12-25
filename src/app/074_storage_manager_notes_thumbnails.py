@@ -546,6 +546,7 @@ class _StorageManagerNotesThumbnails:
         the irreversible local delete runs only after the DB commit succeeds, so
         a commit rollback can never leave a 'synced' replica row pointing at a
         note file that was already deleted."""
+        local_backend = self._require_local_backend()
         # AUDIT FIX P0-2: tombstone + replica-row deletion in one transaction so
         # a locally-deleted note can never be left without a remote-delete
         # tombstone AND without replica rows (untracked remote orphan).
@@ -562,7 +563,7 @@ class _StorageManagerNotesThumbnails:
             # Delete intent not durably recorded -- keep the note intact for retry.
             return False
         # Commit succeeded -- now remove the local disk copy + cache.
-        if not self._local_backend.delete('notes', note_id):
+        if not local_backend.delete('notes', note_id):
             print(f'[STORAGE] Local delete failed for notes/{note_id}; left as orphan for cleanup')
         self._invalidate_note_cache(note_id)
         cache_path = os.path.join(NOTES_DIR, f'.cache_{note_id}')
@@ -830,6 +831,7 @@ class _StorageManagerNotesThumbnails:
             're-surfaced after the commit attempt'), then deleted both replica
             rows and committed -- so a failed '.jpg' tombstone left that remote
             thumbnail object orphaned with no tombstone and no replica row."""
+        local_backend = self._require_local_backend()
         # AUDIT FIX P0-2: tombstones + replica-row deletion in one transaction.
         try:
             for ext in ('.jpg', '.e2e'):
@@ -847,7 +849,7 @@ class _StorageManagerNotesThumbnails:
         # Commit succeeded -- now remove the local disk copies + cache (best effort).
         for ext in ('.jpg', '.e2e'):
             thumb_id = f'{file_id}{ext}'
-            if not self._local_backend.delete('thumbnails', thumb_id):
+            if not local_backend.delete('thumbnails', thumb_id):
                 print(f'[STORAGE] Local delete failed for thumbnails/{thumb_id}; left as orphan for cleanup')
             cache_path = os.path.join(THUMBNAILS_DIR, f'.cache_{thumb_id}')
             try:

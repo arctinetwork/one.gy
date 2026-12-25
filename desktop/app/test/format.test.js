@@ -22,6 +22,24 @@ test('transferStatus: short, and no byte counts that change with the phase', asy
   assert.strictEqual(transferStatus({ ...t, state: 'queued', phase: '', note: 'Uploads are paused' }), 'Uploads are paused');
 });
 
+test('backupInfo: the engine\'s word for finished uploads only, unknown shows nothing', async () => {
+  const { backupInfo } = await load();
+  const t = { state: 'done', direction: 'up', result: { backup_status: 'size' } };
+  assert.strictEqual(backupInfo(t).label, 'Local only');
+  assert.strictEqual(backupInfo({ ...t, result: { backup_status: 'pending' } }).label, 'Backup pending');
+  for (const status of ['', 'new_word', 'constructor', undefined]) assert.strictEqual(backupInfo({ ...t, result: { backup_status: status } }), null);
+  assert.strictEqual(backupInfo({ ...t, result: undefined }), null);
+  assert.strictEqual(backupInfo({ ...t, state: 'active' }), null);
+  assert.strictEqual(backupInfo({ ...t, direction: 'down' }), null);
+});
+
+test('localOnlyNote: the site\'s words and units', async () => {
+  const { localOnlyNote } = await load();
+  assert.strictEqual(localOnlyNote(5 * 1024 ** 3), 'Local only — files over 5 GB are not remotely backed up. Keep another copy.');
+  assert.strictEqual(localOnlyNote(1.5 * 1024 ** 3), 'Local only — files over 1.5 GB are not remotely backed up. Keep another copy.');
+  assert.strictEqual(localOnlyNote(0), 'Local only — files are not remotely backed up. Keep another copy.');
+});
+
 test('keepSlots: rows keep their place, a new one takes a freed place', async () => {
   const { keepSlots } = await load();
   assert.deepStrictEqual(keepSlots([], ['a', 'b']), ['a', 'b']);

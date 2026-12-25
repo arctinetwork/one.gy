@@ -39,7 +39,7 @@ if((c==='1'&&(pg!=='notes'||localStorage.getItem('onegy_notes_open')))||(c===nul
   <link rel="icon" type="image/png" sizes="32x32" href="{{ versioned_static('logos/favicon-32x32.png') }}">
   <link rel="apple-touch-icon" sizes="180x180" href="{{ versioned_static('logos/apple-touch-icon.png') }}">
   <link rel="manifest" href="{{ versioned_static('manifest.webmanifest') }}">
-  <meta name="theme-color" content="#161616">
+  <meta name="theme-color">
   {# Same unversioned URL as the @font-face rules in core.css, or the preload is a second download.
      Only 400/600: more preloads delay first paint on slow links (~300 ms at 1.6 Mbps), and the
      metric-matched 'Inter Fallback' (core.css) keeps a late 500/700 from moving the layout. #}
@@ -67,7 +67,7 @@ if((c==='1'&&(pg!=='notes'||localStorage.getItem('onegy_notes_open')))||(c===nul
 
 <div class="toast-container" id="toastContainer"></div>
 <script nonce="{{ csp_nonce }}">
-  function showToast(message, category){var c=document.getElementById('toastContainer');if(!c){c=document.createElement('div');c.id='toastContainer';c.className='toast-container';document.body.appendChild(c);}var t=document.createElement('div');t.className='toast-message toast-'+(category||'error');t.textContent=String(message).toUpperCase().replace(/[.!?]+$/,'');c.appendChild(t);setTimeout(function(){t.style.opacity='0';setTimeout(function(){t.remove();},400);},3500);}
+  function showToast(message, category){var c=document.getElementById('toastContainer');if(!c){c=document.createElement('div');c.id='toastContainer';c.className='toast-container';document.body.appendChild(c);}var t=document.createElement('div');t.className='toast-message toast-'+(category||'error');t.textContent=String(message);c.appendChild(t);setTimeout(function(){t.style.opacity='0';setTimeout(function(){t.remove();},400);},3500);}
   function showFlash(m,c){showToast(m,c);}
 </script>
 {% with flashes = get_flashed_messages(with_categories=true) %}{% if flashes %}

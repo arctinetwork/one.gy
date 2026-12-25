@@ -286,14 +286,14 @@ _whenReady(async function() {
     const keyInfoResp = await fetch(`/f/${fileId}/key-info`)
     if (!keyInfoResp.ok) {
       _setView('bad', 'Could not load this file', 'The server answered HTTP ' + keyInfoResp.status + '. Refresh the page to try again.')
-      showFlash('FAILED TO LOAD FILE INFO (HTTP ' + keyInfoResp.status + ')', 'error')
+      showFlash('Failed to load file info (HTTP ' + keyInfoResp.status + ')', 'error')
       return
     }
     const keyInfo = await keyInfoResp.json()
 
     if (!keyInfo.is_e2e || (!keyInfo.has_file_key && !keyInfo.has_link_key && !keyInfo.has_folder_link_key)) {
       _setView('bad', 'This file cannot be decrypted', 'No decryption key is available for this link.')
-      showFlash('THIS FILE CANNOT BE DECRYPTED', 'error')
+      showFlash('This file cannot be decrypted', 'error')
       return
     }
 
@@ -364,12 +364,12 @@ _whenReady(async function() {
     // Case 3: Passphrase-wrapped file key but no passphrase in URL fragment
     // The share link must contain the decryption key — if it's missing, the link was truncated or corrupted
     _setView('bad', 'Decryption key missing', 'This link is incomplete and the key cannot be recovered. Ask the sender for a new link.')
-    showFlash('SHARE LINK IS MISSING ITS DECRYPTION KEY', 'error')
+    showFlash('Share link is missing its decryption key', 'error')
 
   } catch (err) {
     console.error('[E2E DOWNLOAD]', err)
     _setView('bad', 'Could not load encryption info', 'Refresh the page to try again.')
-    showFlash('FAILED TO LOAD FILE ENCRYPTION INFO', 'error')
+    showFlash('Failed to load file encryption info', 'error')
   }
 })
 
@@ -382,11 +382,11 @@ function _handleDecryptError(err, context, retryFn) {
     _errorProgress('Download failed')
     _setView('bad', 'Download failed', (err.message || 'Network error') + '. Retry, or refresh the page.')
     _showRetryButton(retryFn)
-    showFlash('DOWNLOAD FAILED: ' + err.message + '. TAP RETRY OR REFRESH THE PAGE.', 'error')
+    showFlash('Download failed: ' + err.message + '. Tap retry or refresh the page.', 'error')
   } else {
     _errorProgress('Decryption failed')
     _setView('bad', 'Decryption failed', err.message || 'Unknown error')
-    showFlash('DECRYPTION FAILED: ' + (err.message || 'UNKNOWN ERROR'), 'error')
+    showFlash('Decryption failed: ' + (err.message || 'Unknown error'), 'error')
   }
 }
 
@@ -415,7 +415,7 @@ async function decryptWithMasterKey(masterKey, keyInfo, pw) {
     _updateProgress('Saving…', 99, '')
     downloadDecryptedFile(decrypted, origName)
     _completeProgress()
-    showFlash('FILE DECRYPTED AND DOWNLOADED', 'success')
+    showFlash('File decrypted and downloaded', 'success')
     _warnLegacyContainer()
   } catch (err) {
     _handleDecryptError(err, 'MASTER KEY DECRYPT', () => decryptWithMasterKey(masterKey, keyInfo, pw))
@@ -433,7 +433,7 @@ async function decryptWithLinkKey(linkSecret, keyInfo, pw) {
   if (!wraps.length) {
     _errorProgress('No link key available')
     _setView('bad', 'This file cannot be decrypted', 'No link key is available for this file.')
-    showFlash('NO LINK KEY AVAILABLE FOR THIS FILE', 'error')
+    showFlash('No link key available for this file', 'error')
     return
   }
 
@@ -460,7 +460,7 @@ async function decryptWithLinkKey(linkSecret, keyInfo, pw) {
     _updateProgress('Saving…', 99, '')
     downloadDecryptedFile(decrypted, origName)
     _completeProgress()
-    showFlash('FILE DECRYPTED AND DOWNLOADED', 'success')
+    showFlash('File decrypted and downloaded', 'success')
     _warnLegacyContainer()
   } catch (err) {
     _handleDecryptError(err, 'LINK DECRYPT', () => decryptWithLinkKey(linkSecret, keyInfo, pw))
@@ -535,7 +535,7 @@ function setupPasswordUnlockFlow(keyInfo, pw) {
         errorEl.textContent = 'Could not unlock. Check your password and try again.'
         _enter(errorEl)
         passphraseInput.setAttribute('aria-invalid', 'true')
-        showFlash('FAILED TO UNLOCK. CHECK YOUR PASSWORD.', 'error')
+        showFlash('Failed to unlock. Check your password.', 'error')
       }
       btn.disabled = false
       btn.textContent = 'Unlock'
@@ -554,7 +554,7 @@ async function _doPassphraseDecrypt(passphrase, keyInfo, pw) {
   _updateProgress('Saving…', 99, '')
   downloadDecryptedFile(decrypted, origName)
   _completeProgress()
-  showFlash('FILE DECRYPTED AND DOWNLOADED', 'success')
+  showFlash('File decrypted and downloaded', 'success')
   _warnLegacyContainer()
 }
 
@@ -582,7 +582,7 @@ function _warnLegacyContainer() {
   try {
     if (OneGyCrypto && typeof OneGyCrypto.wasLastContainerLegacy === 'function' &&
         OneGyCrypto.wasLastContainerLegacy()) {
-      showFlash('FILE USES THE LEGACY V1 FORMAT: CHUNK ORDER AND TRUNCATION ARE NOT AUTHENTICATED. DOWNLOAD OK. RE-UPLOAD TO UPGRADE.', 'error')
+      showFlash('File uses the legacy v1 format: chunk order and truncation are not authenticated. Download OK. Re-upload to upgrade.', 'error')
     }
   } catch (e) { /* non-critical */ }
 }

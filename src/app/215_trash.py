@@ -370,7 +370,12 @@ def restore_folder_recursive(folder_id, user_folders=None):
         db.defer(File.thumbnail_data),
         db.defer(File.encrypted_thumbnail_data),
     ).all()
+    # Recheck the restored ancestry once per destination, not once per file.
+    destinations = {file.original_folder_id for file in rejoin_rows}
+    read_only = {fid for fid in destinations if _backup_read_only(fid)}
     for file in rejoin_rows:
+        if file.original_folder_id in read_only:
+            continue
         print(f'[TRASH] Re-joining file {file.id} to restored folder {file.original_folder_id} (retained breadcrumb)')
         file.folder_id = file.original_folder_id
         file.original_folder_id = None
@@ -382,6 +387,11 @@ def restore_folder_recursive(folder_id, user_folders=None):
         Folder.parent_id.is_(None),
         Folder.id != folder_id,
     ).all():
+        # A live subtree may have become a backup while its parent was trashed.
+        # Even the owning device cannot rejoin it inside another backup.
+        if (_backup_read_only(fld.id) or _backup_read_only(fld.original_parent_id)
+                or _backup_move_would_nest(fld, fld.original_parent_id)):
+            continue
         if _parent_would_form_cycle(fld.id, fld.original_parent_id):
             print(f'[TRASH] Not re-joining folder {fld.id} to restored folder {fld.original_parent_id}: it would form a cycle; '
                   f'keeping it at the drive root with its breadcrumb')

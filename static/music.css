@@ -148,8 +148,9 @@ html[data-rd-shell]{ scrollbar-gutter:auto; }
 .ui-v2 .mp-playlist-list, .ui-v2 .mp-devices-list{ padding:4px; }
 .ui-v2 .mp-playlist-item{
   display:grid; grid-template-columns:24px minmax(0,1fr) auto; align-items:center; gap:8px; min-height:40px;
-  padding:5px 10px 5px 4px; border-radius:7px; cursor:pointer; transition:background .1s;
+  width:100%; padding:5px 10px 5px 4px; border:0; border-radius:7px; background:none; font:inherit; text-align:left; cursor:pointer; transition:background .1s;
 }
+.ui-v2 :is(.mp-playlist-item, .mp-device-transfer):focus-visible{ outline-offset:-2px; }
 /* A long queue: rows off screen skip layout and paint */
 .ui-v2 .mp-playlist-item{ content-visibility:auto; contain-intrinsic-size:auto 40px; }
 .ui-v2 .mp-playlist-item:hover{ background:var(--hover); }
@@ -169,7 +170,9 @@ html[data-rd-shell]{ scrollbar-gutter:auto; }
 .ui-v2 .mp-sync-toggle::before{ content:""; position:absolute; top:2px; left:2px; width:16px; height:16px; border-radius:50%; background:var(--on-media); box-shadow:0 1px 3px rgba(0,0,0,.35); transition:transform .2s cubic-bezier(.3,1.3,.5,1); }
 .ui-v2 .mp-sync-toggle.mp-sync-on{ background:var(--accent); }
 .ui-v2 .mp-sync-toggle.mp-sync-on::before{ transform:translateX(14px); }
-.ui-v2 .mp-device-item{ display:flex; align-items:center; gap:10px; min-height:48px; padding:6px 8px; border-radius:8px; cursor:pointer; transition:background .1s; }
+.ui-v2 .mp-device-item{ position:relative; display:flex; align-items:center; gap:10px; min-height:48px; padding:6px 8px; border-radius:8px; transition:background .1s; }
+.ui-v2 .mp-device-transfer{ position:absolute; inset:0; border:0; border-radius:inherit; background:none; cursor:pointer; }
+.ui-v2 .mp-device-actions, .ui-v2 .mp-device-rename-input{ position:relative; }
 .ui-v2 .mp-device-item:hover{ background:var(--hover); }
 .ui-v2 .mp-device-icon{ width:32px; height:32px; flex:none; display:grid; place-items:center; border-radius:8px; background:var(--surface); color:var(--text-dim); }
 .ui-v2 .mp-device-icon svg{ width:16px; height:16px; }

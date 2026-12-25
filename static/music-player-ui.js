@@ -169,19 +169,19 @@
     _shownPlaying = playing
     if (mp.isPlaying) {
       mp.playBtn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>'
-      mp.playBtn.title = 'PAUSE'
+      mp.playBtn.title = 'Pause'
     } else {
       mp.playBtn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>'
-      mp.playBtn.title = 'PLAY'
+      mp.playBtn.title = 'Play'
     }
     // Sync mini play button icon
     if (mp.miniPlayBtn) {
       if (mp.isPlaying) {
         mp.miniPlayBtn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>'
-        mp.miniPlayBtn.title = 'PAUSE'
+        mp.miniPlayBtn.title = 'Pause'
       } else {
         mp.miniPlayBtn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>'
-        mp.miniPlayBtn.title = 'PLAY'
+        mp.miniPlayBtn.title = 'Play'
       }
     }
   }
@@ -269,11 +269,11 @@
         insertedDivider = true
       }
       var artistHtml = (track.artistName) ? `<span class="mp-playlist-artist">${_escMp(track.artistName)}</span>` : ''
-      html += `<div class="mp-playlist-item${track.suggested ? ' mp-playlist-suggested' : ''}" data-index="${i}">
+      html += `<button type="button" class="mp-playlist-item${track.suggested ? ' mp-playlist-suggested' : ''}" data-index="${i}">
         <span class="mp-playlist-num">${i + 1}</span>
         <span class="mp-playlist-name">${_escMp(nameparts.base)}<span class="mp-playlist-ext">${_escMp(nameparts.ext)}</span>${artistHtml}</span>
         ${track.isE2E ? '<span class="mp-playlist-e2e">E2E</span>' : ''}
-      </div>`
+      </button>`
     }
     if (html) list.insertAdjacentHTML('beforeend', html)
     _rowKeys = keys

@@ -13,7 +13,7 @@
     noteKey: null, meta: null, ver: null, titles: {}, dirty: false, saveTimer: null, saveBytes: 0,
     currentType: null, canvas: null, isSaving: false, saveAgain: false,
     editRevision: 0, openSeq: 0, pendingOpenId: null, saveFailures: 0, query: '',
-    trashCount: 0, editorReady: false, saveBlocked: false, forceVersion: false
+    trashCount: 0, editorReady: false, saveBlocked: false
   }
   var $ = function (id) { return document.getElementById(id) }
   var listEl, editorEl
@@ -433,7 +433,7 @@
   }
   async function openNoteLink (id) {
     if (!S.notes.some(function (n) { return n.id === id })) { S.view = 'all'; await loadNotes() }
-    if (S.notes.some(function (n) { return n.id === id })) { openNote(id); showEditorMobile() } else toast('THAT NOTE IS NO LONGER THERE', 'error')
+    if (S.notes.some(function (n) { return n.id === id })) { openNote(id); showEditorMobile() } else toast('That note is no longer there', 'error')
   }
   function followLink (url) { var id = noteLinkId(url); if (id) openNoteLink(id); else window.open(url, '_blank', 'noopener,noreferrer') }
 
@@ -548,7 +548,7 @@
   // the key material means saveNote() can no longer pass its preconditions.
   function resetOpenState (html) {
     clearTimeout(S.saveTimer); S.saveTimer = null
-    S.saveAgain = false; S.saveBlocked = false; S.forceVersion = false
+    S.saveAgain = false; S.saveBlocked = false
     S.editRevision++
     S.dirty = false
     destroyCanvas()
@@ -571,10 +571,13 @@
   // After this tab's own PUT the copy follows it (the fields written, the server's new tag); content: a content save's body.
   function cacheNoteWrite (id, fields, resp, content) {
     var hit = noteCache.get(id); if (!hit) return
-    if (!resp || !resp.etag) { dropCachedNote(id); return }
+    // The list may have refreshed past this body. Check before applyMetadataVersion mutates the shared metadata.
+    if (!resp || !resp.etag || hit.d.content_version !== fields.expected_content_version) { dropCachedNote(id); return }
     Object.keys(fields).forEach(function (key) { if (!/^(encrypted_content|encrypted_search_text|search_text_nonce|expected_content_version|force_version)$/.test(key)) hit.d[key] = fields[key] })
     hit.d.content_version = resp.content_version
     if (resp.updated_at) hit.d.updated_at = resp.updated_at
+    if (resp.position != null) hit.d.position = resp.position
+    if (resp.size != null) hit.d.size = resp.size
     hit.etag = resp.etag
     if (content != null) { noteCacheChars += content.length - hit.content.length; hit.content = content }
   }
@@ -1004,7 +1007,7 @@
     if (!typed && !link) return
     // A bare "example.com" used to resolve against this site and link to /example.com.
     var safe = safeUrl(/^(https?:\/\/|mailto:)/i.test(typed) ? typed : 'https://' + typed, false)
-    if (typed && !safe) { toast('THAT LINK IS NOT VALID', 'error'); return }
+    if (typed && !safe) { toast('That link is not valid', 'error'); return }
     body.focus()
     if (link) sel.selectAllChildren(link)
     else if (range) { sel.removeAllRanges(); sel.addRange(range) }
@@ -1048,7 +1051,7 @@
       { label: 'Increase indent', icon: '<path d="M4 6h16M11 12h9M4 18h16M4 9.5l3 2.5-3 2.5"/>', action: editAt(caret, function () { indentLine(1) }) },
       { label: 'Decrease indent', icon: '<path d="M4 6h16M11 12h9M4 18h16M7 9.5 4 12l3 2.5"/>', action: editAt(caret, function () { indentLine(-1) }) }
     ]
-    if (pre) items.push({ sep: true }, { label: 'Copy code block', icon: NI.duplicate, action: function () { navigator.clipboard.writeText(blockText(pre)).then(function () { toast('CODE COPIED', 'success') }, function () { toast('COULD NOT COPY', 'error') }) } })
+    if (pre) items.push({ sep: true }, { label: 'Copy code block', icon: NI.duplicate, action: function () { navigator.clipboard.writeText(blockText(pre)).then(function () { toast('Code copied', 'success') }, function () { toast('Could not copy', 'error') }) } })
     return items
   }
   function insertMenu () {
@@ -1298,16 +1301,16 @@
   function firstImageFile (files) { return imageFiles(files)[0] || null }
   function hasImageFile (files) { return !!firstImageFile(files) }
   function documentInlineSize () { var el = $('ntBody'); return el ? (el.innerHTML || '').length : 0 }
-  function budgetToast () { toast('NOTE IS FULL (LIMIT ' + mbLabel(NOTES_INLINE_BUDGET_BYTES) + '). REMOVE AN IMAGE FIRST', 'error') }
+  function budgetToast () { toast('Note is full (limit ' + mbLabel(NOTES_INLINE_BUDGET_BYTES) + '). Remove an image first', 'error') }
   // One after the other, so several pictures land in the order they were picked.
   async function insertDocumentImages (files) { for (var i = 0; i < files.length; i++) await insertDocumentImage(files[i]) }
   async function insertDocumentImage (file) {
-    if (!file || file.size > NOTES_IMAGE_MAX_BYTES) { toast('IMAGE TOO LARGE (MAX ' + mbLabel(NOTES_IMAGE_MAX_BYTES) + ')', 'error'); return }
+    if (!file || file.size > NOTES_IMAGE_MAX_BYTES) { toast('Image too large (max ' + mbLabel(NOTES_IMAGE_MAX_BYTES) + ')', 'error'); return }
     var sourceId = S.noteId, sourceSeq = S.openSeq, sourceBody = $('ntBody'), dataUrl = ''
     // Shrunk first (FxCanvas.shrinkImage): the picture is stored in the note body, which every save uploads whole.
     try { dataUrl = await (await loadCanvasEngine()).shrinkImage(file) } catch (e) {}
     if (S.noteId !== sourceId || S.openSeq !== sourceSeq || !sourceBody || !sourceBody.isConnected || sourceBody !== $('ntBody')) return
-    if (!dataUrl) { toast('COULD NOT READ IMAGE', 'error'); return }
+    if (!dataUrl) { toast('Could not read image', 'error'); return }
     // A per-image cap with no total budget lets a note grow past the server
     // limit one image at a time, and every save after that is a hard 413.
     if (documentInlineSize() + dataUrl.length > NOTES_INLINE_BUDGET_BYTES) { budgetToast(); return }
@@ -1382,14 +1385,14 @@
   }
   async function rescueUnsaved () {
     var payload = rescuePayload()
-    if (!payload) { toast('NOTHING TO EXPORT. THE EDITOR IS NOT MOUNTED', 'error'); return false }
+    if (!payload) { toast('Nothing to export. The editor is not mounted', 'error'); return false }
     var copied = false
     try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(payload.text); copied = true } } catch (e) { copied = false }
     var saved = downloadRescue(payload)
-    if (copied && saved) toast('UNSAVED NOTE COPIED TO THE CLIPBOARD AND DOWNLOADED', 'success')
-    else if (saved) toast('UNSAVED NOTE DOWNLOADED', 'success')
-    else if (copied) toast('UNSAVED NOTE COPIED TO THE CLIPBOARD', 'success')
-    else { toast('COULD NOT EXPORT THE UNSAVED NOTE', 'error'); return false }
+    if (copied && saved) toast('Unsaved note copied to the clipboard and downloaded', 'success')
+    else if (saved) toast('Unsaved note downloaded', 'success')
+    else if (copied) toast('Unsaved note copied to the clipboard', 'success')
+    else { toast('Could not export the unsaved note', 'error'); return false }
     return true
   }
   function clearDirtyAfterRescue () {
@@ -1478,7 +1481,7 @@
       setSaveState('Save failed')
       S.saveBlocked = true
       showBlockedState('The editor is not mounted, so this note was not saved.')
-      toast('EDITOR IS NOT READY. NOTE NOT SAVED', 'error')
+      toast('Editor is not ready. Note not saved', 'error')
       return
     }
     if (snap.type === 'canvas' && !validateCanvasData(canvasData)) {
@@ -1487,7 +1490,7 @@
       setSaveState('Save failed')
       S.saveBlocked = true
       showBlockedState('This canvas is over its size limits, so it was not saved. Remove some content or export it.')
-      toast('CANVAS IS OVER ITS SIZE LIMITS. NOTE NOT SAVED', 'error')
+      toast('Canvas is over its size limits. Note not saved', 'error')
       return
     }
     var title = titleValue(titleEl)
@@ -1519,14 +1522,12 @@
         var fields = {
           encrypted_title: titleEnc.encryptedName, title_nonce: titleEnc.nameNonce,
           encrypted_content: contentEnc, content_nonce: contentNonceOf(contentEnc), expected_content_version: snap.ver,
-          encrypted_search_text: textEnc.encryptedName, search_text_nonce: textEnc.nameNonce,
-          force_version: S.forceVersion ? true : undefined // restoring a version: the server keeps what this save replaces
+          encrypted_search_text: textEnc.encryptedName, search_text_nonce: textEnc.nameNonce
         }
         var r = await apiSend('PUT', '/notes/api/notes/' + encodeURIComponent(snap.id), fields)
-        S.forceVersion = false
         // Inside the queue, so the next queued write already sends this version.
-        applyMetadataVersion(snap.id, { content_version: r.content_version || (snap.ver + 1) })
         cacheNoteWrite(snap.id, fields, r, body)
+        applyMetadataVersion(snap.id, { content_version: r.content_version || (snap.ver + 1) })
         return r
       })
       if (!resp) { S.saveAgain = true; setSaveState('Unsaved'); return }
@@ -1579,7 +1580,7 @@
 
   async function createNote (type) {
     type = type === 'canvas' ? 'canvas' : 'document'
-    var mk = await masterKey(); if (!mk) { toast('UNLOCK YOUR KEYS FIRST', 'error'); return }
+    var mk = await masterKey(); if (!mk) { toast('Unlock your keys first', 'error'); return }
     showEditorMobile()
     try {
       var noteKey = await OneGyCrypto.generateFileKey()
@@ -1605,7 +1606,7 @@
       cacheNote(meta.id, resp.etag, meta, body)
       await openNote(meta.id, n, { d: meta, content: body })
       if (S.noteId === resp.id && S.editorReady) focusEditorBody()
-    } catch (e) { toast('COULD NOT CREATE NOTE', 'error'); if (!S.noteId) hideEditorMobile() }
+    } catch (e) { toast('Could not create note', 'error'); if (!S.noteId) hideEditorMobile() }
   }
   // The metadata the server holds for a note this tab just created (POST /notes/api/notes), as the list and GET return it.
   function createdNote (resp, payload) {
@@ -1643,7 +1644,7 @@
   }
 
   async function createNotebook (name) {
-    var mk = await masterKey(); if (!mk) { toast('UNLOCK YOUR KEYS FIRST', 'error'); return }
+    var mk = await masterKey(); if (!mk) { toast('Unlock your keys first', 'error'); return }
     try {
       var nameKey = await OneGyCrypto.generateFolderNameKey()
       var enc = await OneGyCrypto.encryptFolderName(name, nameKey)
@@ -1652,7 +1653,7 @@
         encrypted_name: enc.encryptedName, name_nonce: enc.nameNonce,
         encrypted_name_key: wrapped.encryptedNameKey, name_key_nonce: wrapped.nonce
       })
-      toast('NOTEBOOK CREATED', 'success')
+      toast('Notebook created', 'success')
       if (made.id == null) { loadAll(); return }
       // The new notebook joins the switcher as sent and opens (empty): only its note list is asked for.
       if (!S.notebooks.some(function (nb) { return String(nb.id) === String(made.id) })) {
@@ -1660,7 +1661,7 @@
           name_key_nonce: wrapped.nonce, color: null, system_key: made.system_key || null, position: made.position, note_count: 0, _name: name })
       }
       S.view = String(made.id); loadNotes()
-    } catch (e) { toast('COULD NOT CREATE NOTEBOOK', 'error') }
+    } catch (e) { toast('Could not create notebook', 'error') }
   }
 
   // The trashed note's own buttons in the editor head.
@@ -1685,8 +1686,9 @@
     return queueWrite(async function () {
       payload.expected_content_version = noteVersion(id)
       var resp = await apiSend('PUT', '/notes/api/notes/' + encodeURIComponent(id), payload)
-      applyMetadataVersion(id, resp)
       cacheNoteWrite(id, payload, resp)
+      // A note opened during this PUT may have a different body from the list version we pinned.
+      if (S.noteId !== id || S.ver === payload.expected_content_version) applyMetadataVersion(id, resp)
       return resp
     })
   }
@@ -1730,7 +1732,7 @@
     var n = noteById(id); if (!n) return
     var safe = normColor(color), was = n.color
     setNoteField(n, 'color', safe); patchRow(n)
-    try { await putMetadata(id, { color: safe }) } catch (e) { setNoteField(n, 'color', was); patchRow(n); toast('COULD NOT UPDATE COLOUR', 'error') }
+    try { await putMetadata(id, { color: safe }) } catch (e) { setNoteField(n, 'color', was); patchRow(n); toast('Could not update colour', 'error') }
   }
 
   async function togglePinById (id) {
@@ -1738,12 +1740,12 @@
     var np = !n.is_pinned
     // A pin moves the row between the sections, so the list is rebuilt.
     setNoteField(n, 'is_pinned', np); renderList()
-    try { await putMetadata(id, { is_pinned: np }) } catch (e) { setNoteField(n, 'is_pinned', !np); renderList(); toast('COULD NOT UPDATE PIN', 'error') }
+    try { await putMetadata(id, { is_pinned: np }) } catch (e) { setNoteField(n, 'is_pinned', !np); renderList(); toast('Could not update PIN', 'error') }
   }
 
   async function renameNoteById (id) {
     var n = noteById(id); if (!n) return
-    var mk = await masterKey(); if (!mk) { toast('UNLOCK YOUR KEYS FIRST', 'error'); return }
+    var mk = await masterKey(); if (!mk) { toast('Unlock your keys first', 'error'); return }
     var current = n._title || S.titles[id] || ''
     var next = await openPrompt('Rename note', 'Note title', current)
     if (next == null) return
@@ -1759,16 +1761,16 @@
       input(next)
       patchRow(n)
       await putMetadata(id, { encrypted_title: enc.encryptedName, title_nonce: enc.nameNonce })
-      toast('NOTE RENAMED', 'success')
+      toast('Note renamed', 'success')
     } catch (e) {
       if (applied) { n._title = current; S.titles[id] = current; if (S.noteId === id && $('ntTitle') && $('ntTitle').value === next) input(current); patchRow(n) }
-      toast('COULD NOT RENAME NOTE', 'error')
+      toast('Could not rename note', 'error')
     }
   }
 
   async function editTagsById (id) {
     var n = noteById(id); if (!n) return
-    var mk = await masterKey(); if (!mk) { toast('UNLOCK YOUR KEYS FIRST', 'error'); return }
+    var mk = await masterKey(); if (!mk) { toast('Unlock your keys first', 'error'); return }
     var typed = await openPrompt('Tags (separate with commas)', 'work, ideas, to read', (n._tags || []).join(', ')); if (typed == null) return
     var tags = typed.split(',').map(function (tag) { return tag.trim().replace(/^#/, '').slice(0, 40) }).filter(function (tag, i, all) { return tag && all.indexOf(tag) === i }).slice(0, 20)
     var was = n._tags || [], applied = false
@@ -1778,13 +1780,12 @@
       var enc = await OneGyCrypto.encryptFileName(JSON.stringify(tags.map(function (tag) { return { name: tag } })), nk)
       setTags(tags); applied = true
       await putMetadata(id, { encrypted_tags: enc.encryptedName, tags_nonce: enc.nameNonce })
-      toast('TAGS UPDATED', 'success')
-    } catch (e) { if (applied) setTags(was); toast('COULD NOT UPDATE TAGS', 'error') }
+      toast('Tags updated', 'success')
+    } catch (e) { if (applied) setTags(was); toast('Could not update tags', 'error') }
   }
 
   // ---- Version history -------------------------------------------------------
-  // The server keeps what a save replaces (360_notes.py _notes_snapshot_version); restoring loads one of those into the
-  // editor and saves it as a normal edit, so the content it replaces becomes a version too.
+  // A restore reuses the selected ciphertext and requires the server to keep what it replaces.
   async function versionMenu () {
     var id = S.noteId, x = S.menuX, y = S.menuY
     try {
@@ -1794,21 +1795,46 @@
         var when = new Date(v.created_at), label = when.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }) + ', ' + when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         return { label: label, icon: NI.restore, action: function () { restoreVersion(id, v.id, label) } }
       }) : [{ label: 'No earlier versions yet', disabled: true }]))
-    } catch (e) { toast('COULD NOT LOAD VERSIONS', 'error') }
+    } catch (e) { toast('Could not load versions', 'error') }
   }
   async function restoreVersion (id, versionId, label) {
+    var revision = S.editRevision, url = '/notes/api/notes/' + encodeURIComponent(id)
     if (!(await confirmDanger('Restore this version?', 'The note goes back to how it was on ' + label + '. What it holds now is kept as a version.', 'Restore'))) return
     try {
-      var d = await apiGet('/notes/api/notes/' + encodeURIComponent(id) + '/versions/' + versionId)
-      if (S.noteId !== id || !S.noteKey || !S.editorReady) return
-      var content = await decContent(d.encrypted_content, S.noteKey)
-      if (S.noteId !== id || !S.editorReady) return
-      if (S.currentType === 'canvas') {
+      if (S.noteId !== id || !S.noteKey || !S.editorReady || S.editRevision !== revision) return
+      if (!(await flushIfOpen(id))) { toast('Save the note before restoring a version', 'error'); return }
+      if (S.editRevision !== revision) return
+      var snap = saveSnapshot()
+      var d = await apiGet(url + '/versions/' + versionId)
+      var content = await decContent(d.encrypted_content, snap.key)
+      if (snap.type === 'canvas') {
         var data = validateCanvasData(JSON.parse(content || '{"blocks":[]}'), NOTES_INLINE_BUDGET_BYTES); if (!data) throw new Error('BAD CANVAS')
-        var title = titleValue($('ntTitle')); destroyCanvas(); renderCanvasNote(title, data, false)
-      } else { var body = $('ntBody'); body.innerHTML = ''; body.appendChild(sanitizeToFragment(content)); inkHighlights(body) }
-      S.forceVersion = true; markDirty(); saveNow(); toast('VERSION RESTORED', 'success')
-    } catch (e) { toast('COULD NOT RESTORE THAT VERSION', 'error') }
+      }
+      var text = searchText(plainText(snap.type, content)), textEnc = await OneGyCrypto.encryptFileName(text, snap.key)
+      await queueWrite(async function () {
+        if (!snapshotIsCurrent(snap) || S.editRevision !== revision) return
+        // Keep the editor intact until the server has committed both the snapshot and the replacement.
+        var fields = {
+          encrypted_content: d.encrypted_content, content_nonce: contentNonceOf(d.encrypted_content),
+          encrypted_search_text: textEnc.encryptedName, search_text_nonce: textEnc.nameNonce,
+          expected_content_version: snap.ver, force_version: true
+        }
+        var target = $(snap.type === 'canvas' ? 'ntCanvas' : 'ntBody'), resp
+        target.inert = true
+        try { resp = await apiSend('PUT', url, fields) } finally { target.inert = false }
+        if (!resp.success || !resp.content_version) throw new Error('RESTORE NOT CONFIRMED')
+        if (!snapshotIsCurrent(snap) || S.editRevision !== revision) { dropCachedNote(id); return }
+        cacheNoteWrite(id, fields, resp, content)
+        applyMetadataVersion(id, resp)
+        S.editRevision++; S.saveBytes = resp.size
+        if (snap.type === 'canvas') {
+          var title = titleValue($('ntTitle')); destroyCanvas(); renderCanvasNote(title, data, false)
+        } else { target.replaceChildren(sanitizeToFragment(content)); inkHighlights(target) }
+        noteSaved(id, text)
+        var n = noteById(id); if (n) patchSavedRow(n)
+        toast('Version restored', 'success')
+      })
+    } catch (e) { toast((e.body && e.body.error) || 'Could not restore that version', 'error') }
   }
 
   // ---- Export, print, find, outline (the open note) ----------------------------
@@ -1865,7 +1891,7 @@
   }
   function exportMenu () {
     var title = titleValue($('ntTitle')), doc = S.currentType === 'document' && $('ntBody')
-    var save = function (text, ext) { if (!downloadRescue({ text: text, name: fileStem(title) + ext })) toast('COULD NOT EXPORT THE NOTE', 'error') }
+    var save = function (text, ext) { if (!downloadRescue({ text: text, name: fileStem(title) + ext })) toast('Could not export the note', 'error') }
     RdMenu.open(S.menuX, S.menuY, [{ header: 'Export' }].concat(doc ? [
       { label: 'Web page (.html)', icon: NI.save, action: function () { save('<!doctype html>\n<meta charset="utf-8">\n<title>' + esc(title) + '</title>\n<h1>' + esc(title) + '</h1>\n' + sanitizeHtml(doc.innerHTML), '.html') } },
       { label: 'Markdown (.md)', icon: NI.save, action: function () { save('# ' + title + '\n\n' + toMarkdown(doc).replace(/\n{3,}/g, '\n\n').trim() + '\n', '.md') } }
@@ -1881,7 +1907,7 @@
     while (count < 5000 && window.find(find, false, false, false) && sel.anchorNode && body.contains(sel.anchorNode)) { if (repl) document.execCommand('insertText', false, repl); else document.execCommand('delete'); count++ }
     if (!body.contains(sel.anchorNode)) sel.collapse(body, 0)
     if (count) markDirty()
-    toast(count ? count + (count === 1 ? ' MATCH REPLACED' : ' MATCHES REPLACED') : 'NO MATCHES', count ? 'success' : 'error')
+    toast(count ? count + (count === 1 ? ' match replaced' : ' matches replaced') : 'No matches', count ? 'success' : 'error')
   }
   function outlineMenu () {
     var heads = Array.prototype.slice.call($('ntBody').querySelectorAll('h1,h2,h3')).filter(function (h) { return h.textContent.trim() })
@@ -1891,9 +1917,9 @@
   }
 
   async function duplicateNoteById (id) {
-    var mk = await masterKey(); if (!mk) { toast('UNLOCK YOUR KEYS FIRST', 'error'); return }
+    var mk = await masterKey(); if (!mk) { toast('Unlock your keys first', 'error'); return }
     try {
-      if (!(await flushIfOpen(id))) { toast('SAVE THE NOTE BEFORE DUPLICATING IT', 'error'); return }
+      if (!(await flushIfOpen(id))) { toast('Save the note before duplicating it', 'error'); return }
       var full = await apiGet('/notes/api/notes/' + encodeURIComponent(id))
       var srcKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(full.encrypted_note_key, full.note_key_nonce, mk)
       // Never swallow a decrypt failure here. Silently substituting 'Untitled'
@@ -1939,8 +1965,8 @@
       var resp = await apiSend('POST', '/notes/api/notes', payload)
       noteKeys.set(resp.id, { wrapped: payload.encrypted_note_key, key: noteKey })
       addNoteLocally(Object.assign({ _title: title + ' (copy)', _tags: [] }, createdNote(resp, payload)))
-      toast('NOTE DUPLICATED', 'success')
-    } catch (e) { toast('COULD NOT CONFIRM NOTE DUPLICATION. REFRESH TO CHECK', 'error') }
+      toast('Note duplicated', 'success')
+    } catch (e) { toast('Could not confirm note duplication. Refresh to check', 'error') }
   }
 
   async function moveNoteById (id, notebookId) {
@@ -1952,21 +1978,21 @@
     renderList()
     try {
       await putMetadata(id, { notebook_id: notebookId })
-      toast('NOTE MOVED', 'success')
-    } catch (e) { setNoteField(n, 'notebook_id', from); undo(); toast('COULD NOT MOVE NOTE', 'error') }
+      toast('Note moved', 'success')
+    } catch (e) { setNoteField(n, 'notebook_id', from); undo(); toast('Could not move note', 'error') }
   }
 
   async function trashNoteById (id) {
     var n = noteById(id); if (!n) return
-    if (!(await flushIfOpen(id))) { toast('SAVE THE NOTE BEFORE MOVING IT TO TRASH', 'error'); return }
+    if (!(await flushIfOpen(id))) { toast('Save the note before moving it to trash', 'error'); return }
     var undo = listSnapshot()
     dropFromList(id); S.trashCount++; nbCount(n.notebook_id, -1)
     renderList()
     try {
       await apiSend('DELETE', '/notes/api/notes/' + encodeURIComponent(id), null)
-      toast('MOVED TO TRASH', 'success')
+      toast('Moved to trash', 'success')
       clearEditorIfOpen(id); dropCachedNote(id)
-    } catch (e) { undo(); toast('COULD NOT DELETE NOTE', 'error') }
+    } catch (e) { undo(); toast('Could not delete note', 'error') }
   }
 
   function confirmDanger (title, message, action) {
@@ -1982,9 +2008,9 @@
     renderList()
     try {
       await apiSend('DELETE', '/notes/api/notes/' + encodeURIComponent(id) + '?permanent=true', null)
-      toast('NOTE DELETED', 'success')
+      toast('Note deleted', 'success')
       clearEditorIfOpen(id); dropCachedNote(id)
-    } catch (e) { undo(); toast('COULD NOT DELETE NOTE', 'error') }
+    } catch (e) { undo(); toast('Could not delete note', 'error') }
   }
 
   async function restoreNoteById (id) {
@@ -1995,9 +2021,9 @@
     renderList()
     try {
       await apiSend('POST', '/notes/api/notes/' + encodeURIComponent(id) + '/restore', {})
-      toast('NOTE RESTORED', 'success')
+      toast('Note restored', 'success')
       clearEditorIfOpen(id); dropCachedNote(id)
-    } catch (e) { undo(); toast('COULD NOT RESTORE', 'error') }
+    } catch (e) { undo(); toast('Could not restore', 'error') }
   }
 
   async function emptyTrash () {
@@ -2010,9 +2036,9 @@
     renderList()
     try {
       await apiSend('DELETE', '/notes/api/trash', null)
-      toast('TRASH EMPTIED', 'success')
+      toast('Trash emptied', 'success')
       trashed.forEach(clearEditorIfOpen); trashed.forEach(dropCachedNote)
-    } catch (e) { undo(); toast('COULD NOT EMPTY TRASH', 'error') }
+    } catch (e) { undo(); toast('Could not empty trash', 'error') }
   }
 
   // ---- Context menus -------------------------------------------------------
@@ -2065,7 +2091,7 @@
       { label: 'Version history', icon: NI.history, action: versionMenu },
       { label: 'Export or print…', icon: NI.save, action: exportMenu }
     ] : [], [
-      { label: 'Copy link to note', icon: TB.link, action: function () { navigator.clipboard.writeText(location.origin + '/notes#n=' + n.id).then(function () { toast('LINK COPIED', 'success') }, function () { toast('COULD NOT COPY THE LINK', 'error') }) } },
+      { label: 'Copy link to note', icon: TB.link, action: function () { navigator.clipboard.writeText(location.origin + '/notes#n=' + n.id).then(function () { toast('Link copied', 'success') }, function () { toast('Could not copy the link', 'error') }) } },
       { sep: true },
       { label: 'Move to trash', icon: NI.trash, danger: true, action: function () { trashNoteById(n.id) } }
     ])
@@ -2132,7 +2158,7 @@
     return items
   }
   async function renameNotebook (nb) {
-    var mk = await masterKey(); if (!mk) { toast('UNLOCK YOUR KEYS FIRST', 'error'); return }
+    var mk = await masterKey(); if (!mk) { toast('Unlock your keys first', 'error'); return }
     var next = ((await openPrompt('Rename notebook', 'Notebook name', nb._name)) || '').trim()
     if (!next || next === nb._name) return
     var was = { encrypted_name: nb.encrypted_name, name_nonce: nb.name_nonce, _name: nb._name }, applied = false
@@ -2142,13 +2168,13 @@
       nb.encrypted_name = enc.encryptedName; nb.name_nonce = enc.nameNonce; nb._name = next; applied = true
       renderList()
       await apiSend('PUT', '/notes/api/notebooks/' + nb.id, { encrypted_name: enc.encryptedName, name_nonce: enc.nameNonce })
-      toast('NOTEBOOK RENAMED', 'success')
-    } catch (e) { if (applied) { Object.assign(nb, was); renderList() } toast('COULD NOT RENAME NOTEBOOK', 'error') }
+      toast('Notebook renamed', 'success')
+    } catch (e) { if (applied) { Object.assign(nb, was); renderList() } toast('Could not rename notebook', 'error') }
   }
   async function setNotebookColor (nb, color) {
     var safe = normColor(color), was = nb.color
     nb.color = safe; renderList()
-    try { await apiSend('PUT', '/notes/api/notebooks/' + nb.id, { color: safe }) } catch (e) { nb.color = was; renderList(); toast('COULD NOT UPDATE COLOUR', 'error') }
+    try { await apiSend('PUT', '/notes/api/notebooks/' + nb.id, { color: safe }) } catch (e) { nb.color = was; renderList(); toast('Could not update colour', 'error') }
   }
   async function deleteNotebook (nb) {
     var count = nb.note_count || 0
@@ -2156,16 +2182,16 @@
     if (!(await confirmDanger('Delete “' + nb._name + '”?', message, 'Delete notebook'))) return
     // The open note may be about to move to the trash: save it, then close it.
     if (S.noteId && S.meta && String(S.meta.notebook_id) === String(nb.id)) {
-      if (!(await flushIfOpen(S.noteId))) { toast('SAVE THE OPEN NOTE BEFORE DELETING ITS NOTEBOOK', 'error'); return }
+      if (!(await flushIfOpen(S.noteId))) { toast('Save the open note before deleting its notebook', 'error'); return }
       closeEditor()
     }
     try {
       await apiSend('DELETE', '/notes/api/notebooks/' + nb.id, null)
-      toast('NOTEBOOK DELETED', 'success')
+      toast('Notebook deleted', 'success')
       // Its notes are in the trash now. Not optimistic: All notes can only be shown once the server has moved them.
       S.notebooks = S.notebooks.filter(function (x) { return x !== nb }); S.trashCount += count
       if (String(S.view) === String(nb.id)) { S.view = 'all'; loadNotes() } else { S.notes = S.notes.filter(function (n) { return String(n.notebook_id) !== String(nb.id) }); renderList() }
-    } catch (e) { toast('COULD NOT DELETE NOTEBOOK', 'error') }
+    } catch (e) { toast('Could not delete notebook', 'error') }
   }
 
   // RdMenu has no nested submenus, so "Move to…" swaps the menu contents in
@@ -2229,7 +2255,7 @@
   }
   async function unlockKeys (pw) {
     var kd = await apiGet('/api/keys')
-    if (!kd.has_e2ee_keys) { toast('THIS ACCOUNT HAS NO ENCRYPTION KEYS', 'error'); return null }
+    if (!kd.has_e2ee_keys) { toast('This account has no encryption keys', 'error'); return null }
     var wrap = pw, sk = null
     if (kd.split_key_version >= 1 && kd.auth_token_salt) { sk = await OneGyCrypto.deriveAuthAndWrappingKeys(pw, kd.auth_token_salt); wrap = sk.wrappingKey }
     // AUDIT FIX: only a failed unwrap means a wrong password; other failures throw.
@@ -2312,7 +2338,7 @@
       btn.disabled = false
       if (ok) unlocked(); else if (ok !== null) toast(failMsg, 'error')
     })
-    function unlocked () { $('ntUnlockPw').value = ''; toast('ENCRYPTION KEYS UNLOCKED', 'success'); loadAll() }
+    function unlocked () { $('ntUnlockPw').value = ''; toast('Encryption keys unlocked', 'success'); loadAll() }
     if (window.OneGyQuickUnlock && $('ntUnlockForm') && !haveKeys()) OneGyQuickUnlock.mount($('ntUnlockForm'), unlocked)
     window.addEventListener('beforeunload', function (e) { if (S.dirty) { e.preventDefault(); e.returnValue = '' } })
   }

@@ -66,12 +66,17 @@ def api_build():
     return jsonify(build=UI_BUILD, breaking=UI_BREAKING, age=int(time.time() - UI_BUILD_AT),
                    desktop_min=MIN_DESKTOP_CLIENT_VERSION)
 
+def _share_max_gb(user):
+    """Largest quick share of this visitor in GB, as GET /upload/limits says it
+    (max_bytes; not the smaller one-request limit)."""
+    return _upload_setting_gb('account_upload_max_gb' if user else 'temp_max_gb')
+
 @app.route('/')
 def index():
     landing_stats = get_public_landing_stats()
     return render_template('landing_frost_hybrid.html',
                            landing_stats=landing_stats, max_size_gb=max_gb,
-                           temp_max_gb=get_float_setting('temp_max_gb'))
+                           temp_max_gb=_share_max_gb(_current_session_user()))
 
 @app.route('/temp-upload')
 def temp_upload_redirect():
@@ -137,8 +142,9 @@ def share():
         'mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac',
         'mp4', 'webm', 'mov', 'm4v', 'mkv', 'pdf',
     ]
-    temp_max = get_float_setting('temp_max_gb')
-    return render_template('share.html', max_gb=max_gb, temp_max_gb=temp_max, temp_files=temp_files, previewable_exts=previewable_exts)
+    # Signed out, the page itself says that nothing is backed up.
+    backup_statuses = _file_backup_statuses(temp_files) if requesting_user else {}
+    return render_template('share.html', max_gb=max_gb, temp_max_gb=_share_max_gb(requesting_user), backup_statuses=backup_statuses, temp_files=temp_files, previewable_exts=previewable_exts)
 
 def generate_captcha_image(text):
     """Generate a captcha image with math expression text, returns PNG bytes"""

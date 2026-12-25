@@ -3,7 +3,7 @@
 import {
   h, icon, clear, append, pageHead,
 } from '../components/dom.js';
-import { promptDialog } from '../components/dialog.js';
+import { confirmDialog, promptDialog } from '../components/dialog.js';
 import { toast, toastError } from '../components/toast.js';
 import {
   bytes, dateTime, shortHash, basename, ISSUE_KINDS, ISSUE_ACTIONS,
@@ -32,13 +32,16 @@ function localPathOf(issue) {
   return [sync.local_path.replace(/[\\/]+$/, ''), ...String(issue.path || '').split('/').filter(Boolean)].join(sep);
 }
 
-async function resolve(issue, action) {
+async function resolve(issue, action, deleteLabel) {
   try {
     if (action === 'open') {
       const p = localPathOf(issue);
       if (p) await bridge('openPath', p);
       return;
     }
+    if (deleteLabel && !await confirmDialog({
+      title: 'Confirm deletion', message: issue.message, confirmLabel: deleteLabel, danger: true,
+    })) return;
     const params = { id: issue.id, action };
     if (action === 'rename') {
       const name = await promptDialog({ title: 'Rename', label: 'New name', value: basename(issue.path), confirmLabel: 'Rename' });
@@ -65,38 +68,54 @@ async function viewVersions(issue) {
   }
 }
 
-function massDeleteText(issue) {
-  const d = issue.detail || {};
-  if (!d.count) return null;
-  return `${d.count.toLocaleString('en-US')} items were deleted ${d.side === 'remote' ? 'on one.gy' : 'on this computer'}. Keep ${d.side === 'remote' ? 'one.gy' : 'this computer'} deletes them on the other side too. The other choice brings them back.`;
+function actionButton(issue, action) {
+  let label = ISSUE_ACTIONS[action];
+  if (!label) return null;
+  let deletes = false;
+  if (issue.kind === 'mass_delete' && action !== 'open') {
+    // detail.side is the side with missing items. Matching it deletes the other copies.
+    const side = issue.detail?.side;
+    if (side !== 'local' && side !== 'remote') return null;
+    const choice = { delete_remote: 'keep_local', restore_local: 'keep_remote' }[action] || action;
+    if (choice !== 'keep_local' && choice !== 'keep_remote') return null;
+    deletes = choice === `keep_${side}`;
+    if (side === 'local') label = deletes ? 'Move to one.gy trash' : 'Keep items on one.gy';
+    else label = deletes ? 'Delete from this computer' : 'Keep items on this computer';
+  }
+  const danger = issue.kind === 'mass_delete' ? deletes : DANGER.has(action);
+  return h('button', {
+    type: 'button',
+    class: `rd-btn rd-btn-sm ${PRIMARY.has(action) ? 'rd-btn-primary' : danger ? 'rd-btn-danger' : 'rd-btn-ghost'}`,
+    onclick: async (e) => {
+      e.currentTarget.disabled = true;
+      await resolve(issue, action, deletes && label);
+      render();
+    },
+  }, label);
 }
 
 function issueCard(issue) {
   const showSides = issue.local || issue.remote;
   const versions = issue.kind === 'conflict' && store.account && store.account.versioning;
-  const note = issue.kind === 'mass_delete' ? massDeleteText(issue)
-    : versions ? 'Previous versions are kept on one.gy.' : null;
+  const subject = issue.kind === 'mass_delete' ? 'Items in this sync' : issue.path || 'The sync folder itself';
   return h('li', { class: 'dk-issue' },
     h('div', { class: 'dk-issue-head' },
-      h('span', { class: 'dk-issue-path', title: issue.path }, issue.path || 'The sync folder itself'),
+      h('span', { class: 'dk-issue-path', title: issue.path }, subject),
       h('span', { class: 'dk-issue-msg' }, issue.message)),
     showSides ? h('div', { class: 'dk-sides' }, side('This computer', issue.local), side('one.gy', issue.remote)) : null,
-    note ? h('p', { class: 'rd-field-hint dk-issue-note' }, icon('info'), note) : null,
-    h('div', { class: 'dk-issue-actions' }, (issue.actions || []).filter((a) => ISSUE_ACTIONS[a]).map((a) => h('button', {
-      type: 'button',
-      class: `rd-btn rd-btn-sm ${PRIMARY.has(a) ? 'rd-btn-primary' : DANGER.has(a) ? 'rd-btn-danger' : 'rd-btn-ghost'}`,
-      onclick: (e) => { e.currentTarget.disabled = true; resolve(issue, a).finally(() => render()); },
-    }, ISSUE_ACTIONS[a])),
+    versions ? h('p', { class: 'rd-field-hint dk-issue-note' }, icon('info'), 'Previous versions are kept on one.gy.') : null,
+    h('div', { class: 'dk-issue-actions' }, (issue.actions || []).map((action) => actionButton(issue, action)),
     versions ? h('button', { type: 'button', class: 'rd-btn rd-btn-sm rd-btn-ghost', onclick: () => viewVersions(issue) }, icon('external'), 'View versions on one.gy') : null));
 }
 
 let render = () => {};
 
 export function mount(container) {
+  let resolving = false;
   const banner = h('div');
   const groups = h('div', { class: 'dk-issue-groups' });
   append(container,
-    pageHead('Issues', 'Decisions the sync leaves to you. Nothing is deleted while an issue is open.'),
+    pageHead('Issues', 'Review the changes that need your approval.'),
     banner, groups);
 
   render = () => {
@@ -110,21 +129,30 @@ export function mount(container) {
         h('p', { class: 'rd-empty-text' }, 'Everything is syncing on its own.')));
       return;
     }
-    const smart = issues.filter((i) => (store.syncs.get(i.sync_id) || {}).issue_mode !== 'advanced');
+    const smart = issues.filter((i) => i.sync_id && store.syncs.get(i.sync_id)?.issue_mode === 'smart'
+      && i.kind !== 'mass_delete' && i.actions?.some((a) => a === 'keep_both' || a === 'retry'));
     if (smart.length) {
       append(banner, h('div', { class: 'rd-callout is-accent dk-banner' }, icon('info'),
-        h('div', null, `${smart.length} issue${smart.length === 1 ? '' : 's'} can be resolved automatically. Conflicts keep both copies, so nothing is overwritten.`),
+        h('div', null, `${smart.length} issue${smart.length === 1 ? '' : 's'} in Smart mode can be resolved automatically. Keep both copies for conflicts and retry the rest.`),
         h('button', {
-          type: 'button', class: 'rd-btn rd-btn-primary rd-btn-sm',
+          type: 'button', class: 'rd-btn rd-btn-primary rd-btn-sm', disabled: resolving,
           onclick: async (e) => {
+            resolving = true;
             e.currentTarget.disabled = true;
             try {
-              const res = await rpc('issues.resolveAll', {});
-              toast(`${res.resolved} issue${res.resolved === 1 ? '' : 's'} resolved`, 'success');
+              let resolved = 0;
+              for (const id of new Set(smart.map((i) => i.sync_id))) {
+                if (store.syncs.get(id)?.issue_mode !== 'smart') continue;
+                const res = await rpc('issues.resolveAll', { sync_id: id });
+                resolved += res.resolved;
+              }
+              toast(`${resolved} issue${resolved === 1 ? '' : 's'} resolved`, 'success');
               await loadIssues();
             } catch (err) {
               toastError(err);
-              e.currentTarget.disabled = false;
+            } finally {
+              resolving = false;
+              render();
             }
           },
         }, 'Resolve all')));

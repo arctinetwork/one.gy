@@ -67,38 +67,52 @@ class Source:
         if self.day != today:
             self.day, self.used, self.errors, self.dirty = today, 0, 0, True
 
+    def _daily_cap(self):
+        # Settings may use the database. Never read them while holding the source lock.
+        return setting_int(self.daily_setting) if self.daily_setting else None
+
     def capped(self):
-        return bool(self.daily_setting) and self.used >= setting_int(self.daily_setting)
+        cap = self._daily_cap()
+        with self.lock:
+            self._roll_day()
+            return cap is not None and self.used >= cap
+
+    def _check_locked(self, cap):
+        self._roll_day()
+        if time.time() < self.paused_until:
+            raise SourcePaused(self.name, self.paused_until)
+        if cap is not None and self.used >= cap:
+            tomorrow = datetime.combine(self.day + timedelta(days=1), datetime.min.time(), timezone.utc)
+            raise SourcePaused(self.name, tomorrow.timestamp())
 
     def check(self):
         """Raise SourcePaused while paused or over the daily cap."""
+        cap = self._daily_cap()
         with self.lock:
-            self._roll_day()
-            if time.time() < self.paused_until:
-                raise SourcePaused(self.name, self.paused_until)
-        if self.capped():
-            tomorrow = datetime.combine(self.day + timedelta(days=1), datetime.min.time(), timezone.utc)
-            raise SourcePaused(self.name, tomorrow.timestamp())
+            self._check_locked(cap)
 
     def wait(self, priority=False):
         with self.turn:
             self.priority_waiting += priority
-            try:
-                while not STOP.is_set():
+        try:
+            while True:
+                cap = self._daily_cap()
+                with self.turn:
+                    self._check_locked(cap)
                     t = time.time()
                     delay = self.next_at - t
-                    if delay <= 0 and (priority or not self.priority_waiting):
-                        break
+                    if STOP.is_set() or (delay <= 0 and (priority or not self.priority_waiting)):
+                        spacing = self.interval * self.slow * (1 + random.uniform(-self.jitter, self.jitter))
+                        self.next_at = max(t, self.next_at) + spacing
+                        self.used += 1
+                        self.dirty = True
+                        return
                     # Short naps: a stop, a priority caller or a moved next_at is seen quickly.
                     self.turn.wait(min(max(delay, 0.05), 1.0))
-            finally:
+        finally:
+            with self.turn:
                 self.priority_waiting -= priority
-            t = time.time()
-            spacing = self.interval * self.slow * (1 + random.uniform(-self.jitter, self.jitter))
-            self.next_at = max(t, self.next_at) + spacing
-            self.used += 1
-            self.dirty = True
-            self.turn.notify_all()
+                self.turn.notify_all()
 
     def ok(self):
         with self.lock:

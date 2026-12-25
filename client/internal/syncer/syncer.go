@@ -223,25 +223,32 @@ func (r *Runner) State() string {
 	return r.state
 }
 
-func (r *Runner) setState(ctx context.Context, st string, synced bool) {
+func (r *Runner) setState(ctx context.Context, st string, synced bool) error {
 	r.mu.Lock()
 	changed := r.state != st
 	r.state = st
 	r.mu.Unlock()
 	if !changed && !synced {
-		return
+		return nil
 	}
 	cur, err := r.env.Exec.DB.GetSync(ctx, r.ID)
-	if err != nil || cur == nil {
-		return
+	if err != nil {
+		return err
+	}
+	if cur == nil {
+		return ErrGone
 	}
 	cur.State = st
 	if synced {
 		cur.LastSyncedAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	if err := r.env.Exec.DB.PutSync(ctx, cur); err == nil && r.env.Events.Sync != nil {
+	if err := r.env.Exec.DB.PutSync(ctx, cur); err != nil {
+		return err
+	}
+	if r.env.Events.Sync != nil {
 		r.env.Events.Sync(r.ID)
 	}
+	return nil
 }
 
 // Detail says why the sync waits (waiting) or what it is busy with, and
@@ -428,11 +435,10 @@ func (r *Runner) rounds(ctx context.Context, row *state.SyncRow, cfg Config, x *
 				r.mu.Lock()
 				delete(r.sticky, "sync_error|") // nothing left that could be stuck
 				r.mu.Unlock()
-				r.setState(ctx, r.idleState(plan), true)
-			} else {
-				r.setState(ctx, "syncing", false) // waiting: quiet period, retry backoff, held uploads/downloads
+				// A blocked plan can also be empty. Only convergence completes initialization.
+				return r.setState(ctx, r.idleState(plan), len(issues) == 0 && len(in.Local.Stalled) == 0)
 			}
-			return nil
+			return r.setState(ctx, "syncing", false) // waiting: quiet period, retry backoff, held uploads/downloads
 		}
 		sig := signature(run)
 		if sig == lastSig {
@@ -1036,7 +1042,8 @@ func (r *Runner) input(ctx context.Context, row *state.SyncRow, cfg Config) (*re
 	return &reconcile.Input{Config: reconcile.Config{Type: row.Type, ConflictPolicy: cfg.ConflictPolicy, IssueMode: cfg.IssueMode,
 		PropagateDeletes: cfg.PropagateDeletes, Versioning: caps.Versioning, KeepExecBit: cfg.KeepExecBit, MassDeleteCount: set.MassDeleteCount,
 		MassDeletePercent: set.MassDeletePercent, MassDeleteLocal: ml, MassDeleteRemote: mr, CaseSensitive: row.CaseSensitive,
-		FSKind: row.FSKind, Device: name, Now: time.Now(), Initial: cfg.Initial}, Local: tree, Remote: *rem, Base: base}, nil
+		FSKind: row.FSKind, Device: name, Now: time.Now(), Initial: cfg.Initial, Initialized: row.LastSyncedAt != ""},
+		Local: tree, Remote: *rem, Base: base}, nil
 }
 
 // scanned shows how far the scan is: reading every new or changed file

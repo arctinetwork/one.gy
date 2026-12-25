@@ -763,7 +763,7 @@
     // than accept content that can never be saved.
     function fitsLimits (next) {
       if (typeof opts.validate !== 'function' || opts.validate({ blocks: next })) return true
-      if (window.showToast) window.showToast('CANVAS IS OVER ITS SIZE LIMITS: NOT ADDED', 'error')
+      if (window.showToast) window.showToast('Canvas is over its size limits: not added', 'error')
       return false
     }
     function addBlock (block) { block.id = String(block.id || id()); block.zIndex = ++maxZ; block = normalize(block); clampBlockY(block); blocks.push(block); nextId = Math.max(+nextId || 1, blocks.length + 1); return blocks[blocks.length - 1] }
@@ -835,8 +835,8 @@
     }
     function insertImageFiles (files, point, replaceId) { files.forEach(function (file, index) { insertImageFile(file, point && { x: point.x + index * 24, y: point.y + index * 24 }, index ? null : replaceId, index * 24) }) }
     function insertImageFile (file, point, replaceId, nudge) {
-      if (!file || !/^image\/(png|jpeg|gif|webp|bmp)$/i.test(file.type || '')) { window.showToast && window.showToast('UNSUPPORTED IMAGE TYPE', 'error'); return }
-      if (file.size > 10 * 1024 * 1024) { window.showToast && window.showToast('IMAGE TOO LARGE (MAX 10MB)', 'error'); return }
+      if (!file || !/^image\/(png|jpeg|gif|webp|bmp)$/i.test(file.type || '')) { window.showToast && window.showToast('Unsupported image type', 'error'); return }
+      if (file.size > 10 * 1024 * 1024) { window.showToast && window.showToast('Image too large (max 10MB)', 'error'); return }
       shrinkImage(file).then(function (src) {
         if (destroyed) return
         var image = new Image()
@@ -852,7 +852,7 @@
           renderNode(block); selectBlock(block.id); commit(); setTool('select')
         }
         image.src = src
-      }, function () { window.showToast && window.showToast('COULD NOT READ IMAGE', 'error') })
+      }, function () { window.showToast && window.showToast('Could not read image', 'error') })
     }
 
     function menuItem (label, action, hint, danger) { return { label: label, action: action, hint: hint || '', danger: !!danger } }

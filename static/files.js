@@ -65,7 +65,7 @@
   async function errText (r) {
     var d = null
     try { d = await r.json() } catch (e) {}
-    return String((d && d.error) || ('HTTP ' + r.status)).toUpperCase()
+    return String((d && d.error) || ('HTTP ' + r.status))
   }
 
   var ICON = {
@@ -198,7 +198,7 @@
     var r = await fetch('/api/keys', { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
     if (!r.ok) throw new Error('keys')
     var kd = await r.json()
-    if (!kd.has_e2ee_keys) { toast('THIS ACCOUNT HAS NO ENCRYPTION KEYS', 'error'); return null }
+    if (!kd.has_e2ee_keys) { toast('This account has no encryption keys', 'error'); return null }
     var wrap = pw, sk = null
     if (kd.split_key_version >= 1 && kd.auth_token_salt) {
       sk = await OneGyCrypto.deriveAuthAndWrappingKeys(pw, kd.auth_token_salt)
@@ -767,7 +767,17 @@
     var b = ''
     if (!item.is_e2e && item.is_public) b += '<span class="fx-badge is-public">Public</span>'
     if (item.expires) b += '<span class="fx-badge is-exp">' + item.expires.value + item.expires.unit + '</span>'
-    return b
+    return b + (isFolder ? '' : backupMark(item))
+  }
+  // Remote backup of a file: words for the exceptions, a small icon for a
+  // finished backup. No remote backup at all is the server's setup, not a
+  // file's: that is in the details only.
+  function backupMark (item) {
+    var b = window.OneGyBackup && OneGyBackup.info(item.backup_status)
+    if (!b || item.backup_status === 'unavailable') return ''
+    var done = item.backup_status === 'backed_up'
+    return '<span class="fx-badge fx-backup' + (b.tone ? ' is-' + b.tone : '') + (done ? ' is-icon' : '') + '" data-backup="' + item.backup_status + '" title="' + esc(b.label + ': ' + b.note) + '"' +
+      (done ? ' role="img" aria-label="' + esc(b.label) + '"' : '') + '>' + b.icon + (done ? '' : '<span class="fx-backup-text">' + esc(b.label) + '</span>') + '</span>'
   }
 
   // A big listing renders RENDER_FIRST items, then RENDER_CHUNK more whenever
@@ -924,7 +934,7 @@
     return '<div class="fx-row' + selClass(k) + '" data-k="' + k + '" data-id="' + item.id + '" data-folder="' + isFolder + '" draggable="true">' +
       TICK +
       '<div class="fx-row-name">' + rowIco +
-      '<span class="fx-name">' + esc(nm) + '</span></div>' +
+      '<span class="fx-name">' + esc(nm) + '</span>' + (isFolder ? '' : backupMark(item)) + '</div>' +
       '<span class="fx-meta fx-list-type">' + esc(type) + '</span>' +
       '<span class="fx-meta fx-list-size">' + esc(size) + '</span>' +
       '<span class="fx-meta fx-list-date">' + esc(date) + '</span>' +
@@ -950,7 +960,7 @@
     return '<a class="fx-gal-item' + selClass(k) + '" data-k="' + k + '" data-id="' + f.id + '" data-folder="false" draggable="true">' +
       TICK +
       inner +
-      '<span class="fx-gal-cap"><span class="fx-name" title="' + esc(nm) + '">' + esc(nm) + '</span></span></a>'
+      '<span class="fx-gal-cap"><span class="fx-name" title="' + esc(nm) + '">' + esc(nm) + '</span>' + backupMark(f) + '</span></a>'
   }
 
   // COLUMNS (Miller) — renders current folder as a single column with a preview pane.
@@ -963,7 +973,7 @@
   }
   function colRow (item, isFolder) {
     var k = keyOf(item, isFolder), nm = esc(displayName(item, isFolder))
-    return '<button class="fx-col-row' + selClass(k) + '" data-k="' + k + '" data-id="' + item.id + '" data-folder="' + isFolder + '" draggable="true">' + TICK + colIcon(item, isFolder) + '<span class="fx-col-name" title="' + nm + '">' + nm + '</span>' + (isFolder ? '<span class="fx-col-chev">' + ICON.chev + '</span>' : '') + '</button>'
+    return '<button class="fx-col-row' + selClass(k) + '" data-k="' + k + '" data-id="' + item.id + '" data-folder="' + isFolder + '" draggable="true">' + TICK + colIcon(item, isFolder) + '<span class="fx-col-name" title="' + nm + '">' + nm + '</span>' + (isFolder ? '' : backupMark(item)) + (isFolder ? '<span class="fx-col-chev">' + ICON.chev + '</span>' : '') + '</button>'
   }
   function colIcon (item, isFolder) { return itemIcon(item, isFolder).replace('class="fx-ico"', 'class="fx-ico fx-col-ico"') }
   function itemCount (f) { var n = f.file_count || 0; return n + (n === 1 ? ' item' : ' items') }
@@ -1311,12 +1321,12 @@
       if (type === 'file' && data.needs_link_key && data.ancestor_share_token && data.file_id) linkRes = await genLinkKeys([data.file_id], 'folder', data.ancestor_share_token)
       if (linkRes && !linkRes.success) {
         var missed = Math.max((linkRes.total || 0) - (linkRes.keyed || 0), 1)
-        toast('MOVED, BUT SHARE-LINK KEYS FAILED FOR ' + missed + ' OF ' + (linkRes.total || missed) + ' FILE(S). RECIPIENTS CANNOT DECRYPT THEM' + (linkRes.error ? ' (' + linkRes.error + ')' : ''), 'error')
-      } else toast('MOVED', 'success')
+        toast('Moved, but share-link keys failed for ' + missed + ' of ' + (linkRes.total || missed) + ' file(s). Recipients cannot decrypt them' + (linkRes.error ? ' (' + linkRes.error + ')' : ''), 'error')
+      } else toast('Moved', 'success')
       if (type === 'folder') revealTreeBranch(targetId)
       reload()
       return true
-    } catch (e) { toast(e.message || 'MOVE FAILED', 'error'); return false }
+    } catch (e) { toast(e.message || 'Move failed', 'error'); return false }
   }
 
   // Folder keys ('root' | id) the given items cannot move into: a folder into
@@ -1357,13 +1367,13 @@
       clearSel()
       if (linkRes && !linkRes.success) {
         var missed = Math.max((linkRes.total || 0) - (linkRes.keyed || 0), 1)
-        toast('MOVED, BUT SHARE-LINK KEYS FAILED FOR ' + missed + ' OF ' + (linkRes.total || missed) + ' FILE(S). RECIPIENTS CANNOT DECRYPT THEM' + (linkRes.error ? ': ' + linkRes.error : ''), 'error')
+        toast('Moved, but share-link keys failed for ' + missed + ' of ' + (linkRes.total || missed) + ' file(s). Recipients cannot decrypt them' + (linkRes.error ? ': ' + linkRes.error : ''), 'error')
       }
-      else toast(expected === 1 ? 'MOVED' : ('MOVED ' + expected + ' ITEMS'), 'success')
+      else toast(expected === 1 ? 'Moved' : ('Moved ' + expected + ' items'), 'success')
       reload()
       return true
     } catch (e) {
-      toast(String(e.message || 'MOVE FAILED').toUpperCase(), 'error')
+      toast(String(e.message || 'Move failed'), 'error')
       reload({ keepSel: true })
       return false
     }
@@ -1417,9 +1427,12 @@
     row('Modified', isFolder ? item.updated_at : item.upload_date)
     row('Encryption', item.is_e2e ? 'End-to-end' : (item.is_public ? 'Public link' : 'Private'))
     if (item.expires) row('Expires', item.expires.value + item.expires.unit)
+    var backup = !isFolder && window.OneGyBackup && OneGyBackup.info(item.backup_status)
+    if (backup) row('Remote backup', backup.text)
     body.innerHTML = prev +
       '<div class="fx-dtitle">' + esc(nm) + '</div>' +
       '<dl class="fx-dl">' + rows + '</dl>' +
+      (backup && item.backup_status !== 'backed_up' ? '<p class="fx-dnote" data-backup="' + item.backup_status + '">' + backup.icon + '<span>' + esc(backup.note) + '</span></p>' : '') +
       '<div class="fx-drawer-actions">' +
       (isFolder ? '' : '<button class="rd-btn rd-btn-primary" data-act="download">Download</button>') +
       '<button class="rd-btn rd-btn-ghost" data-act="rename">Rename</button>' +
@@ -1440,7 +1453,7 @@
   function doAction (act, item, isFolder) {
     switch (act) {
       case 'open': isFolder ? loadFolder(item.id) : openDetails(item, false); break
-      case 'download': isFolder ? toast('FOLDER DOWNLOAD COMING SOON', 'error') : download(item); break
+      case 'download': isFolder ? toast('Folder download coming soon', 'error') : download(item); break
       case 'details': openDetails(item, isFolder); break
       case 'rename': renameItem(item, isFolder); break
       case 'delete': deleteItems([{ item: item, isFolder: isFolder }]); break
@@ -1450,8 +1463,8 @@
   async function download (f) {
     var nm = displayName(f, false)
     if (!f.is_e2e) { triggerDownload('/f/' + f.id + '/' + encodeURIComponent(nm), nm); return }
-    if (!haveKeys()) { toast('UNLOCK YOUR KEYS TO DOWNLOAD', 'error'); return }
-    var t = toast('DECRYPTING ' + nm.toUpperCase(), 'info')
+    if (!haveKeys()) { toast('Unlock your keys to download', 'error'); return }
+    var t = toast('Decrypting ' + nm, 'info')
     try {
       var masterKey = await OneGyCrypto.getMasterKeyFromSession()
       var r = await fetch('/f/' + f.id + '/encrypted')
@@ -1460,7 +1473,7 @@
       var dec = await OneGyCrypto.decryptResponse(r, fileKey)
       var url = URL.createObjectURL(new Blob([dec], { type: 'application/octet-stream' }))
       triggerDownload(url, nm); setTimeout(function () { URL.revokeObjectURL(url) }, 4000)
-    } catch (e) { toast('DOWNLOAD FAILED', 'error') }
+    } catch (e) { toast('Download failed', 'error') }
   }
   function triggerDownload (url, name) {
     var a = document.createElement('a'); a.href = url; a.download = name || 'file'; document.body.appendChild(a); a.click(); a.remove()
@@ -1491,9 +1504,9 @@
       }
       var failed = res.failed, firstErr = res.firstErr
       closeDrawer()
-      if (!failed) toast(list.length > 1 ? ('MOVED ' + list.length + ' ITEMS TO TRASH') : 'MOVED TO TRASH', 'success')
-      else if (failed < list.length) toast('MOVED ' + (list.length - failed) + ' OF ' + list.length + ' ITEMS TO TRASH: ' + failed + ' FAILED' + (firstErr ? ': ' + firstErr : ''), 'error')
-      else toast((list.length > 1 ? 'COULD NOT MOVE ITEMS TO TRASH' : 'COULD NOT MOVE TO TRASH') + (firstErr ? ': ' + firstErr : ''), 'error')
+      if (!failed) toast(list.length > 1 ? ('Moved ' + list.length + ' items to trash') : 'Moved to trash', 'success')
+      else if (failed < list.length) toast('Moved ' + (list.length - failed) + ' of ' + list.length + ' items to trash: ' + failed + ' failed' + (firstErr ? ': ' + firstErr : ''), 'error')
+      else toast((list.length > 1 ? 'Could not move items to trash' : 'Could not move to trash') + (firstErr ? ': ' + firstErr : ''), 'error')
       reload({ fallbackRoot: true })
     })
   }
@@ -1530,7 +1543,7 @@
       d = await r.json().catch(function () { return null })
     } catch (e) { return { failed: part.length, firstErr: 'NETWORK ERROR' } }
     if (r.status === 403) return trashEach(part)
-    if (!r.ok || !d || d.success !== true) return { failed: part.length, firstErr: String((d && d.error) || ('HTTP ' + r.status)).toUpperCase() }
+    if (!r.ok || !d || d.success !== true) return { failed: part.length, firstErr: String((d && d.error) || ('HTTP ' + r.status)) }
     var missing = part.length - Number(d.trashed_files || 0) - Number(d.deleted_folders || 0) - countInsideSelected(part, all)
     return missing > 0 ? { failed: missing, firstErr: 'NOT FOUND' } : { failed: 0, firstErr: '' }
   }
@@ -1553,9 +1566,9 @@
     try {
       var r = await fetch(url, { method: 'POST', headers: { 'X-CSRFToken': csrf(), 'X-Requested-With': 'XMLHttpRequest' } })
       var d = await r.json()
-      if (d && d.success) toast('RESTORED', 'success')
-      else toast(((d && d.error) || 'RESTORE FAILED').toUpperCase(), 'error')
-    } catch (e) { toast('RESTORE FAILED', 'error') }
+      if (d && d.success) toast('Restored', 'success')
+      else toast(((d && d.error) || 'Restore failed'), 'error')
+    } catch (e) { toast('Restore failed', 'error') }
     closeDrawer(); loadTrash()
   }
   function deleteForeverItems (list) {
@@ -1575,16 +1588,19 @@
         if (!r.ok) throw new Error(await errText(r))
         var d = null
         try { d = await r.json() } catch (e2) {}
-        if (!d || d.success !== true) throw new Error(String((d && d.error) || 'DELETE FAILED').toUpperCase())
-        toast(list.length > 1 ? ('DELETED ' + list.length + ' ITEMS FOREVER') : 'DELETED FOREVER', 'success')
-      } catch (e) { toast('DELETE FAILED: ' + String(e.message || 'UNKNOWN ERROR').toUpperCase(), 'error') }
+        if (!d || d.success !== true) throw new Error(String((d && d.error) || 'Delete failed'))
+        if (!Number.isInteger(d.deleted) || d.deleted < 0 || d.deleted > list.length) toast('Delete count unknown', 'error')
+        else if (!d.deleted) toast('No items deleted', 'error')
+        else if (d.deleted < list.length) toast('Deleted ' + d.deleted + ' of ' + list.length + ' items forever', 'error')
+        else toast(d.deleted > 1 ? ('Deleted ' + d.deleted + ' items forever') : 'Deleted forever', 'success')
+      } catch (e) { toast('Delete failed: ' + String(e.message || 'Unknown error'), 'error') }
       S.sel.clear(); closeDrawer(); loadTrash()
     })
   }
   function emptyTrash () {
     // The listing failed to load: an empty S.files here means "unknown", not
     // "nothing to delete", so refuse instead of silently doing nothing.
-    if (S.loadFailed) { toast('TRASH COULD NOT BE LOADED. RELOAD BEFORE EMPTYING IT', 'error'); return }
+    if (S.loadFailed) { toast('Trash could not be loaded. Reload before emptying it', 'error'); return }
     if (!S.files.length && !S.folders.length) return
     confirmThen('Empty trash', 'Permanently delete everything in the trash? This cannot be undone.', 'Empty trash', async function () {
       try {
@@ -1592,24 +1608,24 @@
         if (!r.ok) throw new Error(await errText(r))
         var d = null
         try { d = await r.json() } catch (e2) {}
-        if (!d || d.success !== true) throw new Error(String((d && d.error) || 'UNKNOWN ERROR').toUpperCase())
-        toast('TRASH EMPTIED', 'success')
-      } catch (e) { toast('COULD NOT EMPTY TRASH: ' + String(e.message || 'UNKNOWN ERROR').toUpperCase(), 'error') }
+        if (!d || d.success !== true) throw new Error(String((d && d.error) || 'Unknown error'))
+        toast('Trash emptied', 'success')
+      } catch (e) { toast('Could not empty trash: ' + String(e.message || 'Unknown error'), 'error') }
       S.sel.clear(); loadTrash()
     })
   }
   function restoreAll () {
-    if (S.loadFailed) { toast('TRASH COULD NOT BE LOADED. RELOAD BEFORE RESTORING IT', 'error'); return }
+    if (S.loadFailed) { toast('Trash could not be loaded. Reload before restoring it', 'error'); return }
     if (!S.files.length && !S.folders.length) return
     confirmThen('Restore all', 'Restore every item in the trash?', 'Restore all', async function () {
       try {
         var r = await fetch('/trash/restore-all', { method: 'POST', headers: { 'X-CSRFToken': csrf(), 'X-Requested-With': 'XMLHttpRequest' } })
         if (!r.ok) throw new Error(await errText(r))
         var d = await r.json()
-        if (!d || d.success !== true) throw new Error(String((d && d.error) || 'RESTORE FAILED').toUpperCase())
-        toast('RESTORED ' + Number(d.restored || 0) + ' ITEMS', 'success')
+        if (!d || d.success !== true) throw new Error(String((d && d.error) || 'Restore failed'))
+        toast('Restored ' + Number(d.restored || 0) + ' items', 'success')
         loadTrash()
-      } catch (e) { toast('RESTORE FAILED: ' + String(e.message || 'UNKNOWN ERROR').toUpperCase(), 'error') }
+      } catch (e) { toast('Restore failed: ' + String(e.message || 'Unknown error'), 'error') }
     })
   }
 
@@ -1620,7 +1636,7 @@
       // Zero-knowledge invariant: sending a plaintext `name` for an E2EE item
       // leaks the filename to the server AND leaves the stale encrypted_name in
       // place, so the listing keeps showing the old name. Refuse instead.
-      if (item.is_e2e && !haveKeys()) { toast('UNLOCK YOUR KEYS TO RENAME THIS ENCRYPTED ITEM', 'error'); return }
+      if (item.is_e2e && !haveKeys()) { toast('Unlock your keys to rename this encrypted item', 'error'); return }
       try {
         var fd = new FormData(); fd.append('csrf_token', csrf())
         if (item.is_e2e) {
@@ -1639,8 +1655,8 @@
         var url = isFolder ? ('/folder/' + item.id + '/rename') : ('/file/' + item.id + '/rename')
         var r = await fetch(url, { method: 'POST', body: fd, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
         if (!r.ok) throw new Error(await errText(r))
-        toast('RENAMED', 'success'); closeDrawer(); reload()
-      } catch (e) { toast('RENAME FAILED' + (e && e.message ? ': ' + e.message : ''), 'error') }
+        toast('Renamed', 'success'); closeDrawer(); reload()
+      } catch (e) { toast('Rename failed' + (e && e.message ? ': ' + e.message : ''), 'error') }
     })
   }
 
@@ -1650,7 +1666,7 @@
     // Zero-knowledge: a folder name is never sent in the clear. Same UX as upload.
     if (!haveKeys()) {
       var lb = $('fxLockBar'); if (lb) lb.hidden = false
-      toast('UNLOCK YOUR KEYS TO CREATE A FOLDER', 'error'); return
+      toast('Unlock your keys to create a folder', 'error'); return
     }
     openNameModal('New folder', '', 'Create', async function (name) {
       try {
@@ -1667,23 +1683,18 @@
         var r = await fetch('/folder/create', { method: 'POST', body: fd })
         if (!r.ok) throw new Error()
         revealTreeBranch(parent)
-        toast('FOLDER CREATED', 'success'); reload()
-      } catch (e) { toast('COULD NOT CREATE FOLDER', 'error') }
+        toast('Folder created', 'success'); reload()
+      } catch (e) { toast('Could not create folder', 'error') }
     })
   }
 
   // ---- Upload (E2E, reuses OneGyCrypto) ------------------------------------
-  var upQueue = []
   var upInFlight = 0
-  var UPLOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024
-  var UPLOAD_MAX_LABEL = '2 GB'
   var UPLOAD_MAX_RETRIES = 3
-  // Small files go up a few at a time; a large one holds its plaintext
-  // stream and whole ciphertext in memory, so those upload one at a time
-  // after (the next one encrypting meanwhile, within UPLOAD_AHEAD_MAX).
+  // Small files go up in one request each, a few at a time. Larger ones go one
+  // after the other in parts that can be resumed (upload-session.js).
   var UPLOAD_CONCURRENCY = 3
-  var UPLOAD_PARALLEL_MAX = 64 * 1024 * 1024
-  var UPLOAD_AHEAD_MAX = 1024 * 1024 * 1024
+  var UPLOAD_ONE_REQUEST_MAX = 64 * 1024 * 1024
   // dest: folder id to upload into (null = root); omitted = the open folder.
   async function uploadFiles (fileList, dest) {
     var files = Array.prototype.slice.call(fileList || [])
@@ -1695,77 +1706,261 @@
       // Reveal the unlock bar too — it is hidden when the folder holds no E2E
       // content, which would otherwise leave the user with no way to act.
       var lb = $('fxLockBar'); if (lb) lb.hidden = false
-      toast('UNLOCK YOUR KEYS TO UPLOAD', 'error'); return
+      toast('Unlock your keys to upload', 'error'); return
     }
     // Capture the destination ONCE. Encrypting a multi-GB file easily outlives
     // a folder navigation, and reading S.folderId at send time filed the upload
     // into whatever folder happened to be on screen when it finished.
     var destFolderId = dest === undefined ? S.folderId : dest
+    var jobs = await planUpload(files, destFolderId)
+    if (jobs) await runUploads(jobs, destFolderId)
+  }
+
+  // Size, quota and backup checks, before any work. Without an answer from
+  // /upload/limits the server's own checks decide. Returns [{ file, large,
+  // entry, tooLarge, localOnly }], or null when nothing is to be uploaded.
+  async function planUpload (files, destFolderId) {
+    var limits = null
+    try { limits = await OneGyUpload.limits() } catch (e) {}
+    if (limits && !limits.signed_in) { toast('Your session ended. Sign in again to upload', 'error'); return null }
+    var masterKey = await OneGyCrypto.getMasterKeyFromSession()
+    var max = limits ? limits.max_bytes : Infinity
+    var backupMax = limits ? limits.remote_backup_max_bytes : Infinity
+    var oneRequest = Math.min(UPLOAD_ONE_REQUEST_MAX, limits ? limits.oneshot_max_bytes - 1024 * 1024 : Infinity)
+    var jobs = []
+    for (var i = 0; i < files.length; i++) {
+      var f = files[i], job = { file: f, large: f.size > oneRequest, entry: null, localOnly: f.size > backupMax ? OneGyUpload.localOnlyNote(backupMax) : '' }
+      if (f.size > max) job.tooLarge = 'LARGER THAN THE ' + OneGyUpload.bytes(max) + ' UPLOAD LIMIT'
+      // Interrupted earlier: it goes on where it stopped, its space is reserved.
+      else if (job.large) job.entry = await OneGyUpload.find({ source: uploadSource(f), temp: false, mode: 'e2ee', folderId: destFolderId, masterKey: masterKey })
+      jobs.push(job)
+    }
+    var fresh = jobs.filter(function (j) { return !j.tooLarge && !j.entry })
+    var need = fresh.reduce(function (n, j) { return n + j.file.size }, 0)
+    if (limits && limits.account && need > limits.account.available_bytes) {
+      toast('Not enough storage: ' + OneGyUpload.bytes(need) + ' selected, ' + OneGyUpload.bytes(Math.max(0, limits.account.available_bytes)) + ' free', 'error')
+      return null
+    }
+    // With remote backup turned off no file is special: the rows say it, no question.
+    var local = backupMax > 0 ? fresh.filter(function (j) { return j.localOnly }) : []
+    if (local.length && window.showConfirm) {
+      var go = await window.showConfirm(local.length === 1 ? local[0].file.name : local.length + ' files', local[0].localOnly, 'Upload anyway', UP_WARN, 'confirm-warn')
+      if (!go) return null
+    }
+    return jobs
+  }
+  function uploadSource (file) { return { blob: file, name: file.name, size: file.size, stamp: String(file.lastModified) } }
+
+  async function runUploads (jobs, destFolderId) {
     var tray = $('fxUptray')
     tray.classList.add('is-open')
-    var list = $('fxUpList')
-    var ok = 0, failed = 0, firstErr = ''
+    var ok = 0, failed = 0, firstErr = '', linkIds = {}
     upInFlight++
+    setSpin(true)
     updateUnloadGuard()
-    function addRow (file, i) {
-      var rowId = 'up' + Date.now() + '_' + i
-      var row = document.createElement('div'); row.className = 'fx-up-row'; row.id = rowId
-      row.innerHTML = '<div class="fx-up-row-top"><span class="fx-name">' + esc(file.name) + '</span><span class="fx-up-pct">0%</span></div><div class="fx-up-bar"><div class="fx-up-bar-fill"></div></div>'
-      list.insertBefore(row, list.firstChild)
-      return row
-    }
-    function rowFailed (row, e) { failed++; failRow(row, e && e.message); if (!firstErr) firstErr = String((e && e.message) || 'UPLOAD FAILED').toUpperCase() }
-    async function one (file, i) {
-      var row = addRow(file, i)
-      try { await uploadOne(file, row, destFolderId); ok++ } catch (e) { rowFailed(row, e) }
-    }
-    // A large file starts encrypting while the one before it uploads (one
-    // ahead). Both ciphertexts are then in memory, so only when they fit in
-    // UPLOAD_AHEAD_MAX together.
-    function encryptAhead (file, i) {
-      var row = addRow(file, i)
-      var ready = encryptForUpload(file, row, destFolderId)
-      ready.catch(function () {})
-      return { row: row, ready: ready }
+    // Its row among the unfinished ones goes: from here on this one counts.
+    jobs.forEach(function (j) { if (j.entry) removePendingRow(j.entry.id) })
+    async function one (job) {
+      var row = job.row || addUpRow(job)
+      try {
+        if (job.tooLarge) throw new Error(job.tooLarge)
+        if (job.cancelled) throw cancelledError()
+        var result = await (job.large ? sendInParts(job, row, destFolderId) : uploadOne(job, row, destFolderId))
+        doneRow(row, result)
+        ok++
+        if (result && result.needs_link_key && result.ancestor_share_token) {
+          (linkIds[result.ancestor_share_token] = linkIds[result.ancestor_share_token] || []).push(result.file_id)
+        }
+      } catch (e) {
+        if (e && (e.cancelled || e.code === 'cancelled')) { cancelRow(row); return }
+        failed++
+        var retry = null
+        if (job.file) retry = job.tooLarge ? null : function () { row.remove(); uploadFiles([job.file], destFolderId) }
+        // Sent completely in an earlier visit: only finishing it is tried
+        // again, or the file asked for when the server lacks a part after all.
+        else if (e && e.code === 'need_file') { row.remove(); addPendingRow(job.entry); return }
+        else if (e && e.resumable) retry = function () { row.remove(); runUploads([{ name: job.name, entry: job.entry, large: true }], destFolderId) }
+        failRow(row, e && e.message, retry, e && e.resumable)
+        if (!firstErr) firstErr = String((e && e.message) || 'Upload failed')
+      }
     }
     try {
-      await runPool(files.filter(function (f) { return f.size <= UPLOAD_PARALLEL_MAX }), UPLOAD_CONCURRENCY, one)
-      var large = files.filter(function (f) { return f.size > UPLOAD_PARALLEL_MAX })
-      var ahead = null
-      for (var i = 0; i < large.length; i++) {
-        var cur = ahead || encryptAhead(large[i], files.length + i)
-        ahead = null
-        var send
-        try { send = await cur.ready } catch (e) { rowFailed(cur.row, e); continue }
-        if (i + 1 < large.length && large[i].size + large[i + 1].size <= UPLOAD_AHEAD_MAX) ahead = encryptAhead(large[i + 1], files.length + i + 1)
-        try { await send(); ok++ } catch (e) { rowFailed(cur.row, e) }
+      await runPool(jobs.filter(function (j) { return !j.large }), UPLOAD_CONCURRENCY, one)
+      var large = jobs.filter(function (j) { return j.large })
+      // All of them show (and can be cancelled) while they wait their turn.
+      large.forEach(function (j) { j.row = addUpRow(j) })
+      for (var i = 0; i < large.length; i++) await one(large[i])
+      // A file that lands in a shared folder opens there only once its key is
+      // wrapped for the folder's link.
+      for (var token in linkIds) {
+        var linkRes = await genLinkKeys(linkIds[token], 'folder', token)
+        if (!linkRes.success) toast('Uploaded, but share-link keys failed for ' + Math.max(linkRes.total - linkRes.keyed, 1) + ' file(s). Recipients cannot decrypt them', 'error')
       }
     } finally {
       upInFlight = Math.max(0, upInFlight - 1)
       updateUnloadGuard()
     }
     if (!upInFlight) setSpin(false)   // another batch may still be running
-    if (!failed) toast('UPLOAD COMPLETE', 'success')
-    else {
+    if (failed) {
       // The tray is collapsible — force it back open so the FAILED rows (and
       // their per-row reason) are actually on screen next to the toast.
-      tray.classList.add('is-open')
-      if (ok) toast('UPLOADED ' + ok + ' OF ' + files.length + ' FILES: ' + failed + ' FAILED' + (firstErr ? ': ' + firstErr : ''), 'error')
-      else toast((files.length > 1 ? 'ALL ' + files.length + ' UPLOADS FAILED' : 'UPLOAD FAILED') + (firstErr ? ': ' + firstErr : ''), 'error')
-    }
+      tray.classList.add('is-open'); tray.classList.remove('is-min'); foldLabel()
+      if (ok) toast('Uploaded ' + ok + ' of ' + jobs.length + ' files: ' + failed + ' failed' + (firstErr ? ': ' + firstErr : ''), 'error')
+      else toast((failed > 1 ? 'All ' + failed + ' uploads failed' : 'Upload failed') + (firstErr ? ': ' + firstErr : ''), 'error')
+    } else if (ok) toast('Upload complete', 'success')
+    else toast('Upload cancelled', 'info')
+    if (!ok) return
     searchIndex = null
     // Only refresh if the user is still looking at the folder we uploaded into
     // (or at its parent, whose tile shows the item count).
     var isChild = S.folders.some(function (f) { return String(f.id) === String(destFolderId) })
     if (!S.trashMode && (S.searchQ || String(S.folderId) === String(destFolderId) || isChild)) reload({ keepSel: true })
   }
-  function setPct (row, p) { row.querySelector('.fx-up-bar-fill').style.transform = 'scaleX(' + (p / 100) + ')'; row.querySelector('.fx-up-pct').textContent = Math.round(p) + '%' }
-  function failRow (row, reason) {
-    row.classList.add('is-err')
-    row.querySelector('.fx-up-pct').textContent = 'FAILED'
-    if (reason) row.title = String(reason)
+
+  // ---- Upload tray rows ----------------------------------------------------
+  var UP_WARN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>'
+  function addUpRow (job) {
+    var row = document.createElement('div'); row.className = 'fx-up-row'
+    row.innerHTML = '<div class="fx-up-row-top"><span class="fx-name"></span><span class="fx-up-pct">0%</span>' +
+      '<button type="button" class="fx-up-x" title="Cancel"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>' +
+      '<div class="fx-up-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="fx-up-bar-fill"></div></div>' +
+      '<div class="fx-up-sub"></div>' +
+      '<div class="fx-up-note" hidden>' + UP_WARN + '<span></span></div>' +
+      '<div class="fx-up-actions" hidden></div>'
+    var name = job.name || job.file.name
+    row.querySelector('.fx-name').textContent = row.querySelector('.fx-name').title = name
+    row.querySelector('.fx-up-bar').setAttribute('aria-label', name)
+    row.querySelector('.fx-up-x').setAttribute('aria-label', 'Cancel upload of ' + name)
+    row.querySelector('.fx-up-x').onclick = function () {
+      if (job.stop) {
+        if (!job.stop()) { toast('Already sent. The server is saving it, it can no longer be cancelled', 'error'); return }
+        setSub(row, 'Cancelling…')
+      } else { job.cancelled = true; cancelRow(row) }
+    }
+    if (job.large) setSub(row, 'Waiting')
+    if (job.localOnly) {
+      row.querySelector('.fx-up-note span').textContent = job.localOnly
+      row.querySelector('.fx-up-note').hidden = false
+    }
+    var list = $('fxUpList')
+    list.insertBefore(row, list.firstChild)
+    return row
   }
-  function setSpin (on) { $('fxUpSpin').style.display = on ? '' : 'none'; $('fxUpTitle').textContent = on ? 'Uploading' : 'Done' }
+  function setPct (row, p) {
+    row.querySelector('.fx-up-bar-fill').style.transform = 'scaleX(' + (p / 100) + ')'
+    row.querySelector('.fx-up-pct').textContent = Math.round(p) + '%'
+    row.querySelector('.fx-up-bar').setAttribute('aria-valuenow', Math.round(p))
+  }
+  function setSub (row, text) { row.querySelector('.fx-up-sub').textContent = text || '' }
+  function endRow (row, cls) { row.classList.add(cls); row.querySelector('.fx-up-x').hidden = true }
+  function doneRow (row, result) {
+    setPct(row, 100)
+    endRow(row, 'is-done')
+    var backup = result && window.OneGyBackup && OneGyBackup.info(result.backup_status)
+    setSub(row, backup ? 'Uploaded. Remote backup: ' + backup.text.charAt(0).toLowerCase() + backup.text.slice(1) : 'Uploaded')
+  }
+  function failRow (row, reason, retry, resumable) {
+    endRow(row, 'is-err')
+    row.querySelector('.fx-up-pct').textContent = 'FAILED'
+    setSub(row, (reason || 'Upload failed') + (resumable ? '. What was sent is kept' : ''))
+    if (reason) row.title = String(reason)
+    if (retry) rowAction(row, resumable ? 'Resume' : 'Try again', retry)
+  }
+  function cancelRow (row) {
+    endRow(row, 'is-off')
+    row.querySelector('.fx-up-pct').textContent = 'Cancelled'
+    setSub(row, '')
+  }
+  function rowAction (row, label, fn) {
+    var box = row.querySelector('.fx-up-actions'), b = document.createElement('button')
+    b.type = 'button'; b.className = 'rd-btn rd-btn-ghost rd-btn-sm'; b.textContent = label; b.onclick = fn
+    box.appendChild(b); box.hidden = false
+  }
+  function setSpin (on) {
+    $('fxUpSpin').style.display = on ? '' : 'none'; $('fxUpTitle').textContent = on ? 'Uploading' : 'Done'
+    $('fxUptray').classList.toggle('is-busy', on)
+    if (!on) $('fxUptray').classList.remove('is-min')
+    foldLabel()
+  }
+  function foldLabel () {
+    var t = $('fxUptray').classList
+    $('fxUpClose').setAttribute('aria-label', !t.contains('is-busy') ? 'Hide' : t.contains('is-min') ? 'Show uploads' : 'Fold uploads')
+  }
+  function cancelledError () { var err = new Error('UPLOAD CANCELLED'); err.cancelled = true; return err }
+
+  // ---- Large files: in parts, resumable --------------------------------------
+  async function sendInParts (job, row, destFolderId) {
+    if (!haveKeys()) throw new Error('ENCRYPTION KEYS ARE LOCKED')
+    var up = OneGyUpload.start({
+      source: job.file ? uploadSource(job.file) : null, entry: job.entry,
+      temp: false, mode: 'e2ee', folderId: destFolderId,
+      masterKey: await OneGyCrypto.getMasterKeyFromSession(),
+      thumb: job.file ? OneGyCrypto.generateThumbnail(job.file) : null,
+      onProgress: function (p) {
+        var d = OneGyUpload.describe(p)
+        setPct(row, d.percent)
+        setSub(row, p.phase === 'uploading' ? d.detail + (p.speed ? ' · ' + d.speed : '') : d.status + ' ' + d.detail)
+        row.querySelector('.fx-up-x').setAttribute('aria-disabled', String(!p.canCancel))
+      }
+    })
+    job.stop = up.cancel
+    if (job.cancelled) up.cancel()
+    var sent = await up.done
+    await up.forget()
+    return sent.result
+  }
+
+  async function restartChanged (entry, file) {
+    try { await OneGyUpload.discard(entry) } catch (e) { toast(String(e.message), 'error'); return }
+    removePendingRow(entry.id)
+    toast('The file changed, so it is uploaded from the start', 'info')
+    uploadFiles([file], entry.folderId)
+  }
+
+  // Uploads interrupted earlier in this browser, in the tray: the file has to
+  // be selected again. One the server has completely is just finished.
+  var pendingShown = false
+  var pendingRows = {}       // upload id -> row
+  function removePendingRow (id) {
+    if (pendingRows[id]) pendingRows[id].remove()
+    delete pendingRows[id]
+  }
+  async function showPendingUploads () {
+    if (pendingShown || !haveKeys()) return
+    pendingShown = true
+    var entries = await OneGyUpload.pending({ temp: false, masterKey: await OneGyCrypto.getMasterKeyFromSession() })
+    if (!entries.length) return
+    entries.filter(function (e) { return e.ready }).forEach(function (e) { runUploads([{ name: e.name, entry: e, large: true }], e.folderId) })
+    var open = entries.filter(function (e) { return !e.ready })
+    if (!open.length) return
+    open.forEach(addPendingRow)
+    if (!upInFlight) { $('fxUpSpin').style.display = 'none'; $('fxUpTitle').textContent = 'Unfinished uploads' }
+    $('fxUptray').classList.add('is-open')
+  }
+  function addPendingRow (entry) {
+    removePendingRow(entry.id)
+    var row = pendingRows[entry.id] = addUpRow({ name: entry.name })
+    row.classList.add('is-paused')
+    row.querySelector('.fx-up-x').hidden = true
+    setPct(row, Math.floor((entry.sent || 0) / entry.size * 100))
+    setSub(row, 'Interrupted' + (entry.sent == null ? '' : ', ' + OneGyUpload.bytes(entry.sent) + ' of ' + OneGyUpload.bytes(entry.size) + ' sent') + '. Select the same file to continue')
+    rowAction(row, 'Select file', function () {
+      var input = document.createElement('input'); input.type = 'file'
+      input.onchange = function () {
+        var file = input.files[0]
+        if (!file) return
+        var is = OneGyUpload.compare(entry, uploadSource(file))
+        if (is === 'other') { toast('This is not the same file', 'error'); return }
+        if (is === 'changed') { restartChanged(entry, file); return }
+        runUploads([{ file: file, entry: entry, large: true }], entry.folderId)
+      }
+      input.click()
+    })
+    rowAction(row, 'Discard', async function () {
+      try { await OneGyUpload.discard(entry); removePendingRow(entry.id) } catch (e) { toast(String(e.message), 'error') }
+      if (!$('fxUpList').children.length) $('fxUptray').classList.remove('is-open')
+    })
+  }
 
   // A multi-GB transfer is silently aborted by a stray navigation otherwise.
   var unloadGuard = null
@@ -1779,17 +1974,19 @@
     }
   }
 
-  async function uploadOne (file, row, destFolderId) {
-    await (await encryptForUpload(file, row, destFolderId))()
-  }
-
-  // Encrypts file for upload; resolves to the function that sends it.
-  async function encryptForUpload (file, row, destFolderId) {
-    setSpin(true)
+  // A small file: encrypted whole, sent in one request. Resolves to the
+  // server's answer.
+  async function uploadOne (job, row, destFolderId) {
+    var file = job.file
+    job.stop = function () {
+      if (job.bodySent) return false
+      job.cancelled = true
+      if (job.xhr) job.xhr.abort()
+      return true
+    }
     // Never silently downgrade encryption: a file we cannot end-to-end encrypt
     // is rejected outright, never uploaded in the clear.
     if (!haveKeys()) throw new Error('ENCRYPTION KEYS ARE LOCKED')
-    if (file.size > UPLOAD_MAX_BYTES) throw new Error('LARGER THAN THE ' + UPLOAD_MAX_LABEL + ' ENCRYPTED UPLOAD LIMIT')
     var uid = OneGyCrypto.randomUUID()
     var masterKey = await OneGyCrypto.getMasterKeyFromSession()
     var fileKey = await OneGyCrypto.generateFileKey()
@@ -1830,29 +2027,39 @@
     }
     // Bounded retry with exponential backoff, mirroring static/script.js.
     // 4xx is a client error (quota, validation) and is never retried.
-    return async function send () {
-      for (var attempt = 1; attempt <= UPLOAD_MAX_RETRIES; attempt++) {
-        try { await sendUpload(buildForm(), row); return } catch (err) {
-          var retryable = !!(err && (err.retryable || (err.status && err.status >= 500)))
-          if (!retryable || attempt === UPLOAD_MAX_RETRIES) throw err
-          row.querySelector('.fx-up-pct').textContent = 'RETRY ' + attempt
-          await new Promise(function (r) { setTimeout(r, Math.pow(2, attempt) * 1000) })
-          setPct(row, 0)
-        }
+    for (var attempt = 1; ; attempt++) {
+      if (job.cancelled) throw cancelledError()
+      try { return await sendUpload(buildForm(), row, job) } catch (err) {
+        if (job.cancelled) throw cancelledError()
+        var retryable = !!(err && (err.retryable || (err.status && err.status >= 500)))
+        if (!retryable || attempt === UPLOAD_MAX_RETRIES) throw err
+        row.querySelector('.fx-up-pct').textContent = 'RETRY ' + attempt
+        await new Promise(function (r) { setTimeout(r, Math.pow(2, attempt) * 1000) })
+        setPct(row, 0)
       }
     }
   }
 
-  function sendUpload (fd, row) {
+  function sendUpload (fd, row, job) {
     return new Promise(function (resolve, reject) {
-      var xhr = new XMLHttpRequest()
-      xhr.upload.onprogress = function (e) { if (e.lengthComputable) setPct(row, 60 + (e.loaded / e.total) * 40) }
+      var xhr = job.xhr = new XMLHttpRequest()
+      xhr.upload.onprogress = function (e) {
+        if (!e.lengthComputable) return
+        setPct(row, 60 + (e.loaded / e.total) * 40)
+        // From here on the server may already have stored the file.
+        if (e.loaded === e.total) job.bodySent = true
+      }
       xhr.onload = function () {
-        if (xhr.status === 200) { setPct(row, 100); row.classList.add('is-done'); resolve(); return }
+        if (xhr.status === 200) {
+          var result = null
+          try { result = JSON.parse(xhr.responseText) } catch (e) {}
+          resolve(result); return
+        }
         var msg = 'UPLOAD FAILED (HTTP ' + xhr.status + ')'
-        try { var d = JSON.parse(xhr.responseText); if (d && d.error) msg = String(d.error).toUpperCase() } catch (e) {}
+        try { var d = JSON.parse(xhr.responseText); if (d && d.error) msg = String(d.error) } catch (e) {}
         var err = new Error(msg); err.status = xhr.status; reject(err)
       }
+      xhr.onabort = function () { reject(cancelledError()) }
       xhr.onerror = function () { var err = new Error('NETWORK ERROR DURING UPLOAD'); err.retryable = true; reject(err) }
       xhr.ontimeout = function () { var err = new Error('UPLOAD TIMED OUT'); err.retryable = true; reject(err) }
       // Header copy of upload_id: lets the server return an already-committed
@@ -1977,14 +2184,14 @@
                   body: JSON.stringify({ file_ids: files.slice(i, i + BULK_MAX), folder_ids: folders.slice(i, i + BULK_MAX) })
                 })
                 var d = await r.json().catch(function () { return {} })
-                if (!r.ok || d.success !== true) err = String(d.error || ('HTTP ' + r.status)).toUpperCase()
+                if (!r.ok || d.success !== true) err = String(d.error || ('HTTP ' + r.status))
                 else restored += Number(d.restored || 0)
               } catch (e) { err = 'NETWORK ERROR' }
             }
             var why = err ? 'FAILED: ' + err : (items.length - restored) + ' WERE NO LONGER IN THE TRASH'
-            if (!err && restored >= items.length) toast('RESTORED ' + restored + ' ITEMS', 'success')
-            else if (restored) toast('RESTORED ' + restored + ' OF ' + items.length + '. ' + why, 'error')
-            else toast('RESTORE FAILED FOR ALL ' + items.length + ' ITEMS: ' + (err || 'NO LONGER IN THE TRASH'), 'error')
+            if (!err && restored >= items.length) toast('Restored ' + restored + ' items', 'success')
+            else if (restored) toast('Restored ' + restored + ' of ' + items.length + '. ' + why, 'error')
+            else toast('Restore failed for all ' + items.length + ' items: ' + (err || 'No longer in the trash'), 'error')
             S.sel.clear()
             loadTrash()
           })()
@@ -2023,16 +2230,16 @@
       if (!response.ok) throw new Error('SHARE DETAILS UNAVAILABLE')
       var d = await response.json()
       var shared = isFolder ? (d.is_browsable || d.is_link_shared || d.inherited_browsable) : (d.is_public || d.is_link_shared || d.parent_is_browsable)
-      if (!shared) { toast('ENABLE SHARING IN MANAGE TO GET A LINK', 'error'); return }
+      if (!shared) { toast('Enable sharing in manage to get a link', 'error'); return }
       if (d.is_e2e || d.is_e2e_encrypted || item.is_e2e) {
-        toast('COPY THE COMPLETE ENCRYPTED LINK FROM MANAGE', 'error')
+        toast('Copy the complete encrypted link from manage', 'error')
         return
       }
       var link = d.share_url || d.public_url || d.link || d.url || ''
       if (!link && d.share_token) link = window.location.origin + '/f/' + d.share_token
-      if (!link) { toast('ENABLE SHARING IN MANAGE TO GET A LINK', 'error'); return }
-      await navigator.clipboard.writeText(link); toast('LINK COPIED', 'success')
-    } catch (e) { toast('COULD NOT COPY LINK', 'error') }
+      if (!link) { toast('Enable sharing in manage to get a link', 'error'); return }
+      await navigator.clipboard.writeText(link); toast('Link copied', 'success')
+    } catch (e) { toast('Could not copy link', 'error') }
   }
 
   // ---- On-demand modules ---------------------------------------------------
@@ -2124,7 +2331,7 @@
       onFileIdChanged: function () { reload({ keepSel: true }) },
       onDelete: async function (type, data) {
         var ok = window.showConfirm
-          ? await window.showConfirm((data && data.name ? data.name : 'THIS ITEM'), 'This will be moved to trash and auto-deleted after 48 hours.', 'DELETE')
+          ? await window.showConfirm((data && data.name ? data.name : 'This item'), 'This will be moved to trash and auto-deleted after 48 hours.', 'Move to trash')
           : window.confirm('Move to trash?')
         if (!ok) return
         ManageModal.close()
@@ -2132,13 +2339,13 @@
         try {
           var r = await fetch(url, { method: 'POST', headers: { 'X-CSRFToken': csrf(), 'X-Requested-With': 'XMLHttpRequest' } })
           if (!r.ok) throw new Error(await errText(r))
-          toast('MOVED TO TRASH', 'success')
-        } catch (e) { toast('DELETE FAILED' + (e && e.message ? ': ' + e.message : ''), 'error') }
+          toast('Moved to trash', 'success')
+        } catch (e) { toast('Delete failed' + (e && e.message ? ': ' + e.message : ''), 'error') }
         reload({ fallbackRoot: true })
       },
       onDownload: function (type, data) {
         ManageModal.close()
-        if (type === 'folder') { toast('FOLDER DOWNLOAD COMING SOON', 'info'); return }
+        if (type === 'folder') { toast('Folder download coming soon', 'info'); return }
         var f = itemById(data.id, false) || data
         download(f)
       }
@@ -2445,7 +2652,7 @@
     $('fxDrawerClose').onclick = closeDrawer
 
     // E2EE unlock
-    function unlocked () { $('fxUnlockPw').value = ''; $('fxLockBar').hidden = true; toast('ENCRYPTION KEYS UNLOCKED', 'success'); reload() }
+    function unlocked () { $('fxUnlockPw').value = ''; $('fxLockBar').hidden = true; toast('Encryption keys unlocked', 'success'); reload(); showPendingUploads() }
     $('fxUnlockForm').addEventListener('submit', async function (e) {
       e.preventDefault()
       var pw = $('fxUnlockPw').value; if (!pw) return
@@ -2465,7 +2672,11 @@
     $('fxNameSave').onclick = function () { var v = $('fxNameInput').value.trim(); if (!v) return; var cb = nameCb; closeNameModal(); if (cb) cb(v) }
     $('fxNameInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('fxNameSave').click() })
     document.querySelectorAll('#fxNameModal [data-rd-modal-close]').forEach(function (b) { b.onclick = closeNameModal })
-    $('fxUpClose').onclick = function () { $('fxUptray').classList.remove('is-open') }
+    // While something uploads the tray only folds, so its rows (and Cancel) stay in reach.
+    $('fxUpClose').onclick = function () {
+      if (upInFlight) { $('fxUptray').classList.toggle('is-min'); foldLabel() }
+      else $('fxUptray').classList.remove('is-open')
+    }
 
     // Global: ESC (RdMenu dismisses itself), arrows, Enter, Space, Delete, Ctrl+A
     document.addEventListener('keydown', function (e) {
@@ -2643,11 +2854,12 @@
   function filesKeysBlocked (e) {
     var t = e.target
     if (t && (t.isContentEditable || /input|textarea|select/i.test(t.tagName))) return true
+    if ((e.key === 'Enter' || e.key === ' ') && t && t.closest('button, a[href]')) return true
     if (document.querySelector('#previewModal.preview-visible')) return true
     if (document.querySelector('.manage-modal-visible')) return true
     if (document.querySelector('.rd-cmenu.is-open')) return true
     if (document.querySelector('#ucmOverlay.ucm-visible')) return true
-    var nm = $('fxNameModal'); if (nm && nm.classList.contains('rd-open')) return true
+    if (document.querySelector('.rd-modal.rd-open')) return true
     var lock = $('fxLockBar'); if (lock && !lock.hidden) return true
     return false
   }
@@ -2841,6 +3053,7 @@
       loadFolder(init != null ? init : null, { noPush: true }).then(function () {
         var f = keep && keep.preview && itemById(keep.preview, false)
         if (f) openPreview(f)
+        showPendingUploads()
       })
     }
   }

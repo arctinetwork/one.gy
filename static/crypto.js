@@ -1014,6 +1014,82 @@ const OneGyCrypto = (function() {
     return offset
   }
 
+  /**
+   * Part-by-part encryption for resumable uploads (upload-session.js): the
+   * header plus the frame of every chunk, in order, is the container
+   * encryptFileData() produces. Never seal two different plaintexts with the
+   * same key, header and index.
+   */
+  function newFileHeader(totalSize) {
+    const header = new Uint8Array(HEADER_SIZE)
+    header[0] = FILE_FORMAT_VERSION
+    new DataView(header.buffer).setUint32(1, Math.ceil(totalSize / CHUNK_SIZE) || 1, false)
+    header.set(randomNonce(), 5)
+    return header
+  }
+
+  /**
+   * The bytes of one upload part and their SHA-256: { data, sha256 (hex) }.
+   * Read once: check them against what this part held before, then seal this
+   * very buffer.
+   */
+  async function readFilePart(blob) {
+    let r
+    try { r = await _workerCall('readFilePart', { blob: blob }) } catch (err) {
+      // As in encryptFileData: only a missing worker falls back.
+      if (err && err.workerOpFailed) throw err
+      r = await _readFilePartMainThread(blob)
+    }
+    return { data: r.encrypted, sha256: r.sha256 }
+  }
+
+  /**
+   * Frame `index` of a container (length prefix, ciphertext, tag) and the
+   * SHA-256 of the frame: { data, sha256 (hex) }.
+   *
+   * @param {ArrayBuffer} data - plaintext of this chunk; taken (detached)
+   * @param {number} index - chunk index
+   * @param {Uint8Array} header - from newFileHeader()
+   * @param {CryptoKey} fileKey
+   */
+  async function sealFilePart(data, index, header, fileKey) {
+    const size = data.byteLength
+    let r
+    try {
+      const fileKeyRaw = toBase64(await crypto.subtle.exportKey('raw', fileKey))
+      r = await _workerCall('sealFilePart', { data: data, index: index, header: header, fileKeyRaw: fileKeyRaw }, [data])
+    } catch (err) {
+      // A worker that died after taking the buffer left nothing to fall back on.
+      if ((err && err.workerOpFailed) || data.byteLength !== size) throw err
+      r = await _sealFilePartMainThread(data, index, header, fileKey)
+    }
+    return { data: r.encrypted, sha256: r.sha256 }
+  }
+
+  async function _sha256Hex(data) {
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', data))
+    return Array.from(hash, (b) => b.toString(16).padStart(2, '0')).join('')
+  }
+
+  async function _readFilePartMainThread(blob) {
+    const data = await blob.arrayBuffer()
+    if (data.byteLength !== blob.size) throw new Error('file part could not be read completely')
+    return { encrypted: data, sha256: await _sha256Hex(data) }
+  }
+
+  async function _sealFilePartMainThread(data, index, header, fileKey) {
+    const chunkCount = new DataView(header.buffer, header.byteOffset).getUint32(1, false)
+    const sealed = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: deriveChunkNonce(header.subarray(5, HEADER_SIZE), index), tagLength: 128, additionalData: chunkAAD(header[0], chunkCount, index) },
+      fileKey,
+      data
+    )
+    const frame = new Uint8Array(4 + sealed.byteLength)
+    new DataView(frame.buffer).setUint32(0, sealed.byteLength, false)
+    frame.set(new Uint8Array(sealed), 4)
+    return { encrypted: frame.buffer, sha256: await _sha256Hex(frame.buffer) }
+  }
+
   async function _encryptFileDataMainThread(data, fileKey, onProgress) {
     const plaintext = new Uint8Array(data)
     const totalSize = plaintext.length
@@ -1176,7 +1252,8 @@ const OneGyCrypto = (function() {
         if (await fill(chunk) < chunkLen) throw new Error('unexpected end of data at chunk ' + i)
         await opening
         opening = _openChunk(Object.assign({ index: i, data: chunk }, base), fileKey)
-          .then(function(plain) { parts.push(plain) })
+          // As a Blob each: the browser can move those out of memory.
+          .then(function(plain) { parts.push(new Blob([plain])) })
         // Awaited on the next turn or after the loop; this only keeps a failure
         // from being reported as unhandled while the next chunk downloads.
         opening.catch(function() {})
@@ -1324,6 +1401,13 @@ const OneGyCrypto = (function() {
     // handle and is read one CHUNK_SIZE slice at a time.
     async encryptFileBlob(d, onProgress) {
       return { encrypted: await _encryptBlobMainThread(d.blob, await _importFileKey(d.fileKeyRaw, 'encrypt'), onProgress) }
+    },
+    // One part of a resumable upload.
+    async readFilePart(d) {
+      return _readFilePartMainThread(d.blob)
+    },
+    async sealFilePart(d) {
+      return _sealFilePartMainThread(d.data, d.index, d.header, await _importFileKey(d.fileKeyRaw, 'encrypt'))
     },
     async decryptFileData(d, onProgress) {
       return { decrypted: await _decryptFileDataMainThread(d.data, await _importFileKey(d.fileKeyRaw, 'decrypt'), onProgress) }
@@ -2187,6 +2271,9 @@ const OneGyCrypto = (function() {
 
     // File encryption/decryption
     encryptFileData,
+    newFileHeader,
+    readFilePart,
+    sealFilePart,
     decryptFileData,
     decryptResponse,
 
