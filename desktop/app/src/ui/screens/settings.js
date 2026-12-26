@@ -12,7 +12,7 @@
 import {
   h, icon, clear, append, fill, field, row, select, switchInput, pageHead, nextId,
 } from '../components/dom.js';
-import { confirmDialog } from '../components/dialog.js';
+import { confirmDialog, openDialog } from '../components/dialog.js';
 import {
   pinDialog, removePinDialog, pinSummary, systemUnlockDialog, systemSummary, SYSTEM_LABEL,
 } from '../components/pin.js';
@@ -190,32 +190,80 @@ const notifications = () => [notifyPanel(SYNC_NOTIFY, 'Update and device notific
 
 function server() {
   const current = store.app.server_url;
-  const input = h('input', { class: 'form-input', type: 'url', value: current, spellcheck: 'false' });
-  const result = h('p', { class: 'rd-field-hint', 'aria-live': 'polite' });
-  const check = button('Check and use', async () => {
-    result.textContent = 'Checking…';
-    const res = await bridge('probeServer', input.value).catch((e) => ({ ok: false, message: e.message }));
-    result.textContent = res.message;
-    if (!res.ok || res.origin === current) return;
+  const servers = [...store.app.saved_servers];
+  if (!servers.some((s) => s.url === current)) {
+    servers.unshift({ name: new URL(current).host, url: current });
+  }
+  const section = panel('Server', 'Switching websites does not change which server syncs your files.');
+  const body = section.querySelector('.rd-panel-body');
+  const status = h('p', { class: 'rd-field-hint', role: 'status' });
+
+  async function check(address) {
+    const res = await bridge('probeServer', address);
+    if (!res.ok) throw new Error(res.message);
+    return res.origin;
+  }
+
+  async function save(list, url = current) {
+    store.app = await appSettings.set({ saved_servers: list, server_url: url });
+    section.replaceWith(server());
+    if (url !== current) navigate('close');
+  }
+
+  async function activate(item) {
+    const controls = section.querySelectorAll('button');
+    for (const b of controls) b.disabled = true;
+    status.textContent = `Checking ${item.name}…`;
     try {
-      store.app = await appSettings.set({ server_url: res.origin });
+      const url = await check(item.url);
+      if (section.isConnected) await save(servers, url);
     } catch (err) {
-      result.textContent = `Could not save the address: ${err.message}`;
-      return;
+      status.textContent = err.message;
+    } finally {
+      for (const b of controls) b.disabled = false;
     }
-    input.value = res.origin;
-    result.textContent = `${res.message} The website now loads from ${res.origin}.`;
-  });
-  const form = h('div', { class: 'dk-row-form', hidden: true },
-    h('p', { class: 'rd-field-hint' }, 'For self-hosted one.gy servers. The address must use https. Sync keeps using the server this computer was set up with until you sign out of sync.'),
-    h('div', { class: 'dk-inline' }, field('New address', input), check),
-    result);
-  const toggle = button('Change…', () => {
-    form.hidden = !form.hidden;
-    toggle.textContent = form.hidden ? 'Change…' : 'Cancel';
-    if (!form.hidden) input.focus();
-  });
-  return panel('Server', null, action('Server address', current, toggle), form);
+  }
+
+  function edit(item) {
+    const name = h('input', { class: 'form-input', maxlength: 64, value: item?.name || '' });
+    const address = h('input', { class: 'form-input', type: 'url', spellcheck: 'false', placeholder: 'https://one.gy', value: item?.url || '' });
+    const active = item?.url === current;
+    const dlg = openDialog({
+      title: item ? 'Edit server' : 'Add server',
+      body: [field('Name', name), field('Server address', address, active ? 'Changing this address switches the active website.' : 'Use an HTTPS address.')],
+      actions: [
+        { label: 'Cancel', kind: 'ghost' },
+        { label: active ? 'Save and use' : 'Save', kind: 'primary', run: async () => {
+          const label = name.value.trim();
+          if (!label) throw new Error('Enter a server name.');
+          const raw = address.value.trim();
+          const url = raw === item?.url ? raw : await check(raw);
+          if (!dlg.el.open || address.value.trim() !== raw || name.value.trim() !== label) return true;
+          if (servers.some((s) => s !== item && s.url === url)) throw new Error('This server is already saved.');
+          const next = { name: label, url };
+          await save(item ? servers.map((s) => s === item ? next : s) : [...servers, next], active ? url : current);
+        } },
+      ],
+    });
+    name.focus();
+  }
+
+  async function remove(item) {
+    if (!await confirmDialog({ title: 'Remove server?', message: `Remove ${item.url} from saved servers?`, confirmLabel: 'Remove', danger: true })) return;
+    try { await save(servers.filter((s) => s !== item)); } catch (err) { toastError(err); }
+  }
+
+  for (const item of servers) {
+    const active = item.url === current;
+    body.append(action(active ? `${item.name} · Active` : item.name, item.url,
+      active ? button('Open', () => navigate('close', { path: '/files' }))
+        : button('Switch', () => activate(item), 'primary'),
+      button('Edit', () => edit(item)),
+      !active && button('Remove', () => remove(item))));
+  }
+  body.append(status);
+  if (servers.length < 64) body.append(button('Add server', () => edit(null), 'ghost', 'plus'));
+  return section;
 }
 
 // Signs this computer out of sync. The engine signs out here even when one.gy
