@@ -191,7 +191,7 @@ UI_BUILD_AT = time.time()
 # Bump when pages of the previous build break against the new backend (an API
 # contract change): open pages then reload as soon as nothing is in progress,
 # even while someone is looking at them.
-UI_BREAKING = 1
+UI_BREAKING = 2
 app.jinja_env.globals.update(ui_build=UI_BUILD, ui_breaking=UI_BREAKING)
 
 _secret_key = os.environ.get('SECRET_KEY', '')
@@ -257,7 +257,7 @@ try:
 except ValueError:
     TRUSTED_PROXY_HOPS = 0
 
-# Optional TRUSTED_PROXY_IPS (comma-separated IPs/CIDRs): when set, the
+# TRUSTED_PROXY_IPS (comma-separated IPs/CIDRs) is required for proxy mode. The
 # X-Forwarded-* headers are honoured only for connections whose peer address is
 # in the list; any other peer is served with its raw REMOTE_ADDR.
 _TRUSTED_PROXY_IPS_RAW = (os.environ.get('TRUSTED_PROXY_IPS', '') or '').strip()
@@ -265,7 +265,10 @@ _TRUSTED_PROXY_NETWORKS = []
 for _proxy_entry in _TRUSTED_PROXY_IPS_RAW.split(','):
     if _proxy_entry.strip():
         try:
-            _TRUSTED_PROXY_NETWORKS.append(ipaddress.ip_network(_proxy_entry.strip(), strict=False))
+            _network = ipaddress.ip_network(_proxy_entry.strip())
+            if not _network.prefixlen:
+                raise ValueError('unrestricted proxy range')
+            _TRUSTED_PROXY_NETWORKS.append(_network)
         except ValueError:
             print(f'[WARNING] Ignoring invalid TRUSTED_PROXY_IPS entry: {_proxy_entry.strip()!r}')
 
@@ -286,7 +289,7 @@ if TRUSTED_PROXY_HOPS > 0:
         x_proto=TRUSTED_PROXY_HOPS,
         x_host=TRUSTED_PROXY_HOPS,
     )
-    if _TRUSTED_PROXY_IPS_RAW:
+    if _TRUSTED_PROXY_NETWORKS:
         _direct_wsgi_app = app.wsgi_app
 
         def _trusted_proxy_wsgi_app(environ, start_response):
@@ -296,7 +299,7 @@ if TRUSTED_PROXY_HOPS > 0:
 
         app.wsgi_app = _trusted_proxy_wsgi_app
     else:
-        app.wsgi_app = _proxy_fixed_wsgi_app
+        print('[WARNING] Ignoring forwarded headers: set TRUSTED_PROXY_IPS to trusted proxy addresses')
 
 # Force HTTPS: redirect HTTP requests to HTTPS.
 # SESSION_COOKIE_SECURE=True requires HTTPS — without this redirect, users arriving

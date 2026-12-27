@@ -42,12 +42,14 @@ class Source:
     pauses the source (Retry-After, else 60 s doubling up to 6 h) and halves
     its rate, down to 1/MAX_SLOW; each hour without errors doubles it back."""
 
-    def __init__(self, name, per_second, jitter=0.0, daily_setting=None):
+    def __init__(self, name, per_second, jitter=0.0, daily_setting=None, egress=None):
         self.name = name
         self.interval = 1.0 / per_second
         self.jitter = jitter
         self.daily_setting = daily_setting
-        self.lock = threading.Lock()
+        self.egress = egress
+        # Egress pauses and source reservations must have the same lock.
+        self.lock = egress.lock if egress else threading.Lock()
         self.turn = threading.Condition(self.lock)
         self.priority_waiting = 0
         self.next_at = 0.0
@@ -67,38 +69,49 @@ class Source:
         if self.day != today:
             self.day, self.used, self.errors, self.dirty = today, 0, 0, True
 
-    def capped(self):
+    def _capped(self):
         return bool(self.daily_setting) and self.used >= setting_int(self.daily_setting)
 
-    def check(self):
-        """Raise SourcePaused while paused or over the daily cap."""
+    def capped(self):
         with self.lock:
             self._roll_day()
-            if time.time() < self.paused_until:
-                raise SourcePaused(self.name, self.paused_until)
-        if self.capped():
+            return self._capped()
+
+    def _check_locked(self):
+        self._roll_day()
+        paused = max(self.paused_until, self.egress.paused_until if self.egress else 0.0)
+        if time.time() < paused:
+            raise SourcePaused(self.name, paused)
+        if self._capped():
             tomorrow = datetime.combine(self.day + timedelta(days=1), datetime.min.time(), timezone.utc)
             raise SourcePaused(self.name, tomorrow.timestamp())
+        if STOP.is_set():
+            raise SourcePaused(self.name, time.time() + 5)
+
+    def check(self):
+        """Advisory only: wait() checks again when reserving the slot."""
+        with self.lock:
+            self._check_locked()
 
     def wait(self, priority=False):
         with self.turn:
             self.priority_waiting += priority
             try:
-                while not STOP.is_set():
+                while True:
+                    self._check_locked()
                     t = time.time()
                     delay = self.next_at - t
                     if delay <= 0 and (priority or not self.priority_waiting):
-                        break
+                        spacing = self.interval * self.slow * (1 + random.uniform(-self.jitter, self.jitter))
+                        self.next_at = t + spacing
+                        self.used += 1
+                        self.dirty = True
+                        return
                     # Short naps: a stop, a priority caller or a moved next_at is seen quickly.
                     self.turn.wait(min(max(delay, 0.05), 1.0))
             finally:
                 self.priority_waiting -= priority
-            t = time.time()
-            spacing = self.interval * self.slow * (1 + random.uniform(-self.jitter, self.jitter))
-            self.next_at = max(t, self.next_at) + spacing
-            self.used += 1
-            self.dirty = True
-            self.turn.notify_all()
+                self.turn.notify_all()
 
     def ok(self):
         with self.lock:
@@ -121,6 +134,7 @@ class Source:
             self.errors += 1
             self.last_error = str(reason)[:300]
             self.dirty = True
+            self.turn.notify_all()
         log(f'{self.name}{" via " + label if label else ""}: rate limited ({reason}); paused {int(pause)} s, rate x{1 / self.slow:.2f}')
         raise SourcePaused(self.name, self.paused_until)
 
@@ -163,12 +177,12 @@ class Egress:
         self.key = key
         self.proxy = proxy
         self.label = label
-        self.sources = {name: Source(name, *spec) for name, spec in SOURCE_SPECS.items()}
+        self.lock = threading.Lock()
+        self.sources = {name: Source(name, *spec, egress=self) for name, spec in SOURCE_SPECS.items()}
         self.session = requests.Session()
         self.session.headers['User-Agent'] = USER_AGENT
         if proxy:
             self.session.proxies = {'http': proxy, 'https': proxy}
-        self.lock = threading.Lock()
         self.paused_until = 0.0
         self.strikes = 0
         self.status = 'new' if proxy else 'ok'
@@ -220,17 +234,16 @@ def egress_refresh():
                 wanted[f'p{row.id}'] = (fernet.decrypt(row.url_enc.encode()).decode(), row.label)
             except Exception:
                 log(f'proxy {row.label}: stored URL cannot be decrypted; skipped')
-    added = []
     with EGRESS_LOCK:
         for key in list(EGRESSES):
             if key not in wanted or EGRESSES[key].proxy != wanted[key][0]:
                 del EGRESSES[key]
         for key, (proxy, label) in wanted.items():
             if key not in EGRESSES:
-                EGRESSES[key] = Egress(key, proxy, label)
-                added.append(EGRESSES[key])
-    for egress in added:
-        load_budgets(egress)
+                egress = Egress(key, proxy, label)
+                # Never expose a fresh zero counter before restoring today's usage.
+                load_budgets(egress)
+                EGRESSES[key] = egress
     return len(wanted)
 
 

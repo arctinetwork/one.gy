@@ -7,7 +7,8 @@
 ;(function(mp) {
   'use strict'
 
-  const { _jsonHeaders, _ssGet, _ssSet, _ssRemove, audio } = mp
+  const { _jsonHeaders, _lsGet, _ssGet, _ssSet, _ssRemove, audio } = mp
+  const _PRIVATE_KEY = 'onegy_music_private_until'
 
   const _BACKLOG_KEY = 'mp_listen_backlog'  // reports that failed, sent with the next one
   const _BATCH_MAX = 20     // listens per request (server cap)
@@ -18,6 +19,19 @@
   var _play = null          // the play in progress
   var _lastPos = -1         // audio.currentTime at the last timeupdate (-1: take the next one as it is)
   var _lastInputAt = Date.now()
+  var _privateUntil = Date.parse(_lsGet(_PRIVATE_KEY)) || 0
+
+  // Discard the whole play when privacy starts. Ending the session cannot
+  // resurrect it in a checkpoint, a restored player or the retry backlog.
+  function _listenPrivacy(until) {
+    _privateUntil = Date.parse(until) || Math.min(_privateUntil, Date.now())
+    if (_play && _play.started_at < _privateUntil) _play = null
+  }
+
+  document.addEventListener('musicplayer:privacy', function(e) { _listenPrivacy(e.detail) })
+  window.addEventListener('storage', function(e) {
+    if (e.key === _PRIVATE_KEY) _listenPrivacy(e.newValue)
+  })
 
   function _reportable() {
     return mp._context === 'music-library' && !mp._syncPhantomMode && !mp._syncRemoteTarget && !mp._syncPhantomKeepaliveActive
@@ -47,14 +61,17 @@
     _listenEnd(_END_FOR_START[reason] || 'pick')
     _lastPos = -1
     if (!track || !_reportable()) return
+    mp._loadAutoplayPref()
+    heardMs = heardMs > 0 ? heardMs : 0
+    var started = Date.now() - Math.round(heardMs)
+    if (started < _privateUntil) return
     // The queue's suggested part reached without picking it: the algorithm's choice
     if (track.suggested && (reason === 'auto' || reason === 'next')) reason = 'autoplay'
-    heardMs = heardMs > 0 ? heardMs : 0
     _play = {
       client_id: _uuid(),
       song_id: String(track.id),
       album_id: track.albumId != null ? String(track.albumId) : null,
-      started_at: Date.now() - Math.round(heardMs),
+      started_at: started,
       ms_played: heardMs,
       duration_ms: track.durationMs > 0 ? Math.round(track.durationMs) : 0,
       seek_fwd: 0,
@@ -122,7 +139,8 @@
     _lastPos = -1
     if (!saved || !track || typeof saved.client_id !== 'string' || saved.song_id !== String(track.id) ||
         typeof saved.ms_played !== 'number' || !_reportable()) return
-    _play = saved
+    mp._loadAutoplayPref()
+    if (saved.started_at >= _privateUntil) _play = saved
   }
 
   function _record(play, endReason, final) {
@@ -132,6 +150,7 @@
       album_id: play.album_id,
       device_id: mp._syncDeviceId || null,
       started_at: play.started_at,
+      ended_at: Date.now(),
       ms_played: Math.round(play.ms_played),
       duration_ms: play.duration_ms || null,
       seek_fwd: play.seek_fwd,
@@ -188,6 +207,7 @@
   })
 
   Object.assign(mp, {
+    _listenPrivacy,
     _listenInput,
     _listenStart,
     _listenTick,

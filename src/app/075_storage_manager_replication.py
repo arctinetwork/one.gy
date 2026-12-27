@@ -18,7 +18,10 @@ class _StorageManagerReplication:
             if resource_type == 'file':
                 fid = resource_id.replace('.enc', '') if resource_id.endswith('.enc') else resource_id
                 file_size = self._tracked_file_size_bytes(fid)
-                file_checksum = self._tracked_file_checksum_hex(fid)
+                authority = self._tracked_file_checksum_hex(fid, exclude_node_id=node_id, allow_local=False)
+                file_checksum = authority or self._tracked_file_checksum_hex(fid)
+                confirmed = bool(authority and node_id == self._local_node_id and self._local_backend
+                                 and self._local_backend.checksum('files', f'{fid}.enc') == authority)
                 file_obj = db.session.get(File, fid)
                 if file_obj and file_checksum and not file_obj.payload_checksum:
                     file_obj.payload_checksum = file_checksum
@@ -30,12 +33,13 @@ class _StorageManagerReplication:
                     replica.verified_at = datetime.now(timezone.utc)
                     if file_size is not None:
                         replica.size_bytes = file_size
-                    if file_checksum:
-                        replica.checksum = file_checksum
+                    replica.checksum = file_checksum
+                    replica.checksum_verified = confirmed
                 else:
                     db.session.add(FileReplica(
                         file_id=fid, node_id=node_id, status='synced',
                         verified_at=datetime.now(timezone.utc), size_bytes=file_size, checksum=file_checksum,
+                        checksum_verified=confirmed,
                     ))
             elif resource_type == 'note':
                 note_obj = db.session.get(Note, resource_id)
@@ -47,6 +51,7 @@ class _StorageManagerReplication:
                     replica.synced_version = note_version
                     replica.target_version = note_version
                     replica.checksum = note_checksum
+                    replica.checksum_verified = False
                     replica.error_count = 0
                     replica.last_error = None
                     replica.verified_at = datetime.now(timezone.utc)
@@ -77,8 +82,8 @@ class _StorageManagerReplication:
                     replica.verified_at = datetime.now(timezone.utc)
                     if thumb_size is not None:
                         replica.size_bytes = thumb_size
-                    if thumb_checksum:
-                        replica.checksum = thumb_checksum
+                    replica.checksum = thumb_checksum
+                    replica.checksum_verified = False
                 else:
                     db.session.add(ThumbnailReplica(
                         file_id=fid, thumb_type=ttype, node_id=node_id, status='synced',
@@ -208,13 +213,7 @@ class _StorageManagerReplication:
             expected_size = int(note_obj.size) if note_obj.size is not None else None
             expected_checksum = note_obj.content_checksum
             if not expected_checksum:
-                try:
-                    local_path = local_backend.get_path('notes', disk_id)
-                    if os.path.isfile(local_path):
-                        expected_checksum = self._sha256_file(local_path)
-                        note_obj.content_checksum = expected_checksum
-                except Exception:
-                    expected_checksum = None
+                return False
         else:
             disk_id = f'{item_id}.{"e2e" if thumb_type == "e2e" else "jpg"}'
             expected_size = self._thumbnail_size_bytes(item_id, thumb_type or 'jpg')
@@ -579,11 +578,9 @@ class _StorageManagerReplication:
         }
         try:
             enabled_node_ids = [n.id for n in StorageNode.query.filter_by(is_enabled=True).all()]
-            if len(enabled_node_ids) < 2:
-                # Single-node deployment: "one copy" is the configured topology,
-                # not a replication failure. Nothing to alert on.
-                return result
-            result['multi_node'] = True
+            # One copy is expected on a single node. Zero current copies is
+            # still a problem, even when every node has been disabled.
+            result['multi_node'] = len(enabled_node_ids) >= 2
             try:
                 alert_after = max(0, get_numeric_setting('single_copy_alert_seconds',
                                                          default=self.SINGLE_COPY_ALERT_AFTER_SECONDS))
@@ -592,43 +589,31 @@ class _StorageManagerReplication:
             result['single_copy_alert_after_seconds'] = alert_after
             cutoff = datetime.now(timezone.utc) - timedelta(seconds=int(alert_after))
 
-            file_sub = db.session.query(FileReplica.file_id.label('rid')).filter(
-                FileReplica.status == 'synced',
-                FileReplica.node_id.in_(enabled_node_ids),
-            ).group_by(FileReplica.file_id).having(
-                db.func.count(db.distinct(FileReplica.node_id)) < 2
-            ).subquery()
-            result['single_copy_files'] = db.session.query(db.func.count()).select_from(file_sub).scalar() or 0
-            result['aged_single_copy_files'] = File.query.filter(
-                File.id.in_(db.session.query(file_sub.c.rid)),
-                File.upload_time.isnot(None),
-                File.upload_time < cutoff,
-            ).count()
-            result['zero_copy_files'] = File.query.filter(
-                ~File.id.in_(db.session.query(FileReplica.file_id).filter(
-                    FileReplica.status == 'synced',
-                    FileReplica.node_id.in_(enabled_node_ids),
-                ))
-            ).count()
-
-            note_sub = db.session.query(NoteReplica.note_id.label('rid')).filter(
-                NoteReplica.status == 'synced',
-                NoteReplica.node_id.in_(enabled_node_ids),
-            ).group_by(NoteReplica.note_id).having(
-                db.func.count(db.distinct(NoteReplica.node_id)) < 2
-            ).subquery()
-            result['single_copy_notes'] = db.session.query(db.func.count()).select_from(note_sub).scalar() or 0
-            result['aged_single_copy_notes'] = Note.query.filter(
-                Note.id.in_(db.session.query(note_sub.c.rid)),
-                Note.updated_at.isnot(None),
-                Note.updated_at < cutoff,
-            ).count()
-            result['zero_copy_notes'] = Note.query.filter(
-                ~Note.id.in_(db.session.query(NoteReplica.note_id).filter(
-                    NoteReplica.status == 'synced',
-                    NoteReplica.node_id.in_(enabled_node_ids),
-                ))
-            ).count()
+            for kind, model, replica, rid, stamp, current in (
+                ('files', File, FileReplica, FileReplica.file_id, File.upload_time,
+                 db.or_(File.payload_checksum.is_(None), FileReplica.checksum == File.payload_checksum)),
+                ('notes', Note, NoteReplica, NoteReplica.note_id, Note.updated_at,
+                 db.and_(NoteReplica.synced_version == Note.content_version,
+                         db.or_(Note.content_checksum.is_(None), NoteReplica.checksum == Note.content_checksum))),
+            ):
+                # Keep the generation checks in the join so stale replicas do
+                # not hide a payload with no usable copy. Ignore orphan rows.
+                copies = db.session.query(
+                    stamp.label('stamp'), db.func.count(db.distinct(replica.node_id)).label('n'),
+                ).select_from(model).outerjoin(replica, db.and_(
+                    rid == model.id, replica.status == 'synced', replica.node_id.in_(enabled_node_ids), current,
+                )).group_by(model.id, stamp).subquery()
+                zero, one, aged = db.session.query(
+                    db.func.count(db.case((copies.c.n == 0, 1))),
+                    db.func.count(db.case((copies.c.n == 1, 1))),
+                    db.func.count(db.case((db.and_(copies.c.n == 1, copies.c.stamp < cutoff), 1))),
+                ).one()
+                result[f'zero_copy_{kind}'] = zero
+                result[f'single_copy_{kind}'] = one
+                if result['multi_node']:
+                    result[f'aged_single_copy_{kind}'] = aged
+            if not result['multi_node']:
+                return result
 
             thumb_sub = db.session.query(
                 ThumbnailReplica.file_id, ThumbnailReplica.thumb_type
@@ -672,7 +657,7 @@ class _StorageManagerReplication:
         self._single_copy_audit_at = now
         try:
             snap = self._single_copy_snapshot(force=True)
-            if not snap.get('multi_node'):
+            if snap.get('status_unavailable'):
                 return
             zero_total = snap.get('zero_copy_files', 0) + snap.get('zero_copy_notes', 0)
             if zero_total:
@@ -680,6 +665,8 @@ class _StorageManagerReplication:
                       f'{snap.get("zero_copy_notes", 0)} note(s) have NO synced replica on any enabled '
                       f'storage node — these payloads are untracked on every mirror and may be '
                       f'unrecoverable if the local disk is lost')
+            if not snap.get('multi_node'):
+                return
             aged = snap.get('aged_single_copy_files', 0) + snap.get('aged_single_copy_notes', 0)
             if aged:
                 print(f'[WARNING] [STORAGE] {snap.get("aged_single_copy_files", 0)} file(s) and '
@@ -957,6 +944,9 @@ class _StorageManagerReplication:
                 # put_hash: hash of the bytes in src_path when they differ from
                 # the cycle's source (the stale-put repair re-uploads newer bytes).
                 expected_hash = put_hash if put_hash is not None else source_checksum
+                if category == 'files' and isinstance(target_backend, _DiskBackend):
+                    target_backend.put_verified_file(disk_id, src_path, os.path.getsize(src_path), expected_hash)
+                    return True
                 if isinstance(target_backend, _SSHBackend):
                     return bool(target_backend.put(category, disk_id, src_path,
                                        use_thread_conn=use_thread_conn,
@@ -1217,7 +1207,11 @@ class _StorageManagerReplication:
                 result['status'] = 'stale'
                 result['error'] = f'NOTE VERSION ADVANCED DURING REPLICATION: expected v{expected_version}, now v{current_version}'
                 return None
-            if current_checksum and expected_checksum and current_checksum != expected_checksum:
+            if not current_checksum:
+                result['status'] = 'error'
+                result['error'] = f'NO AUTHORITATIVE CHECKSUM FOR NOTE: {item_id}'
+                return None
+            if current_checksum != expected_checksum:
                 result['status'] = 'stale'
                 result['error'] = f'NOTE CHECKSUM ADVANCED DURING REPLICATION: {item_id}'
                 return None

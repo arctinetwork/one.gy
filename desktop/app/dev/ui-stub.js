@@ -63,6 +63,7 @@
     },
     probeServer: (url) => ok({ ok: true, origin: url, message: 'Server supports desktop sync.' }),
     pickFolder: () => ok('/srv/alice/Projects'),
+    readIgnoreRules: () => ok(null),
     pickFiles: () => ok(['/srv/alice/Desktop/slides.pdf']),
     openPath: () => ok(true),
     openExternal: () => ok(true),

@@ -100,8 +100,8 @@ func cmdUpload(filePath string, insecure bool) error {
 
 	fmt.Fprintf(os.Stderr, "done\nUploading... ")
 
-	// 4. Stream encrypted data into a multipart upload body. Transport and
-	// response-read ambiguity gets one retry with the same idempotency key and
+	// 4. Stream encrypted data into a multipart upload body. Only retry an
+	// ambiguous response with the same guest identity, idempotency key and
 	// crypto metadata; each attempt must recreate its one-shot stream.
 	//
 	// A failure inside encryptFileStream (e.g. the source file shrank or grew
@@ -118,29 +118,9 @@ func cmdUpload(filePath string, insecure bool) error {
 	// part once that boundary has been seen, so /upload observes zero files and
 	// returns 400 without writing a payload or committing a File row — no
 	// partial upload can be left behind.
-	client := httpClient(insecure)
-	var result uploadResponse
-	jar, err := cookiejar.New(nil)
+	result, err := sendUpload(httpClient(insecure), filePath, info, crypt)
 	if err != nil {
-		return fmt.Errorf("could not create upload cookie jar: %w", err)
-	}
-	client.Jar = jar
-
-	const maxUploadAttempts = 2
-	for attempt := 1; attempt <= maxUploadAttempts; attempt++ {
-		attemptResult, retryErr, err := sendUploadAttempt(client, filePath, info, attempt, crypt)
-		if err != nil {
-			return err
-		}
-		if retryErr != nil {
-			if attempt < maxUploadAttempts {
-				time.Sleep(500 * time.Millisecond)
-				continue
-			}
-			return retryErr
-		}
-		result = attemptResult
-		break
+		return err
 	}
 
 	canonicalDownloadURL, err := validateUploadResponse(result)
@@ -210,6 +190,43 @@ func newUploadCrypto(origName string) (*uploadCrypto, error) {
 		storedExtension: storedExtension,
 		uploadID:        hex.EncodeToString(uploadIDBytes),
 	}, nil
+}
+
+func sendUpload(client *http.Client, filePath string, info os.FileInfo, crypt *uploadCrypto) (uploadResponse, error) {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return uploadResponse{}, fmt.Errorf("could not create upload cookie jar: %w", err)
+	}
+	client.Jar = jar
+	const maxUploadAttempts = 2
+	for attempt := 1; ; attempt++ {
+		result, retryErr, err := sendUploadAttempt(client, filePath, info, attempt, crypt)
+		if err != nil || retryErr == nil {
+			return result, err
+		}
+		if attempt == maxUploadAttempts {
+			return result, retryErr
+		}
+		time.Sleep(500 * time.Millisecond)
+		if !hasUploadIdentity(jar) {
+			return result, fmt.Errorf("%w; not retrying without a guest identity", retryErr)
+		}
+	}
+}
+
+// The server scopes upload_id to the owner. Without a server-issued
+// cookie valid for /upload, replay would create a second guest upload.
+func hasUploadIdentity(jar http.CookieJar) bool {
+	u, err := url.Parse(baseURL() + "/upload")
+	if err != nil {
+		return false
+	}
+	for _, c := range jar.Cookies(u) {
+		if c.Value != "" && (c.Name == "onegy_manager" || c.Name == "session") {
+			return true
+		}
+	}
+	return false
 }
 
 // sendUploadAttempt streams one upload attempt. err is final; retryErr is an
@@ -289,6 +306,10 @@ func sendUploadAttempt(client *http.Client, filePath string, info os.FileInfo, a
 	return result, nil, nil
 }
 
+func sameUploadSource(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
 // writeUploadBody encrypts the source into the multipart body (file part
 // first, then the crypto metadata fields) for one attempt.
 func writeUploadBody(writer *multipart.Writer, filePath string, info os.FileInfo, attempt int, crypt *uploadCrypto) uploadStreamResult {
@@ -307,7 +328,7 @@ func writeUploadBody(writer *multipart.Writer, filePath string, info os.FileInfo
 	if !st.Mode().IsRegular() {
 		return uploadStreamResult{fmt.Errorf("not a regular file: %s", filePath), true}
 	}
-	if !os.SameFile(info, st) || st.Size() != info.Size() || !st.ModTime().Equal(info.ModTime()) {
+	if !sameUploadSource(info, st) {
 		return uploadStreamResult{fmt.Errorf("source file changed before upload attempt %d; upload aborted", attempt), true}
 	}
 
@@ -320,6 +341,20 @@ func writeUploadBody(writer *multipart.Writer, filePath string, info os.FileInfo
 		return uploadStreamResult{fmt.Errorf("encryption failed: %w", err), trackedPart.writeErr == nil}
 	}
 
+	// Check both the open inode and its name before WriteField closes the
+	// file part. Equal-length edits and atomic replacements evade byte counts.
+	after, err := in.Stat()
+	if err != nil {
+		return uploadStreamResult{fmt.Errorf("could not recheck open file: %w", err), true}
+	}
+	current, err := os.Stat(filePath)
+	if err != nil {
+		return uploadStreamResult{fmt.Errorf("could not recheck source file: %w", err), true}
+	}
+	if !sameUploadSource(st, after) || !sameUploadSource(st, current) {
+		return uploadStreamResult{fmt.Errorf("source file changed during upload attempt %d; upload aborted", attempt), true}
+	}
+
 	fields := [][2]string{
 		{"e2e", "true"},
 		{"encrypted_file_key", e2ee.EncodeBase64(crypt.wrappedKey)},
@@ -330,7 +365,6 @@ func writeUploadBody(writer *multipart.Writer, filePath string, info os.FileInfo
 		{"stored_extension", crypt.storedExtension},
 		{"is_temp", "true"},
 		{"upload_id", crypt.uploadID},
-		{"user_id", crypt.uploadID},
 	}
 	for _, field := range fields {
 		if err := writer.WriteField(field[0], field[1]); err != nil {

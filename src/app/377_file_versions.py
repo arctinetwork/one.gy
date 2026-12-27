@@ -34,7 +34,7 @@ def _link_or_copy(src, dst):
     _fsync_path(os.path.dirname(dst), kind='dir')
 
 
-def _snapshot_file_version(file, new_disk_size):
+def _snapshot_file_version(file, new_disk_size, *, required=False):
     """Before a content rewrite of file commits (the caller holds its rewrite and
     quota locks and has not changed its columns yet): keep the current payload as
     a version when the owner keeps versions and the new payload fits beside it.
@@ -86,7 +86,11 @@ def _snapshot_file_version(file, new_disk_size):
         expires_at=None,
         upload_time=datetime.now(timezone.utc),
     )
-    _link_or_copy(src, storage._local_backend.get_path('files', version.filename))
+    dst = storage._local_backend.get_path('files', version.filename)
+    _link_or_copy(src, dst)
+    if required and (not file.payload_checksum or storage._sha256_file(dst) != file.payload_checksum):
+        _file_version_discard(version)
+        return None
     db.session.add(version)
     return version
 
@@ -109,16 +113,18 @@ def _finish_committed_rewrite(filename, file_id, version, action_label):
     """After a staged rewrite of file_id committed: swap the staged payload in,
     requeue replication and record the version. The commit cannot be undone, so
     a failed swap is logged and left (.new + .committed + .meta) for
-    _startup_recover_staged_files() instead of failing the request."""
+    _startup_recover_staged_files(). Return False until publication is durable."""
     storage.mark_staged_file_committed(filename)
     try:
         storage.finalize_staged_file(filename)
     except OSError as e:
         print(f'[ERROR] [{action_label}] File {file_id} committed new content but its staged payload '
               f'could not be swapped in; left for startup recovery: {e}')
-    else:
-        _commit_file_post_finalize_state(file_id, action_label)
+        _file_version_committed(version)
+        return False
+    _commit_file_post_finalize_state(file_id, action_label)
     _file_version_committed(version)
+    return True
 
 
 def _file_version_discard(version):
@@ -277,6 +283,8 @@ def _restore_file_version(user_id, file_id, version_id, body, label):
         version = _versions_load(live.id, version_id) if live else None
         if not version:
             return _sync_error(404, 'not_found', 'Version not found'), None
+        if _staged_rewrite_pending(live):
+            return _sync_busy(_REWRITE_PENDING_ERROR), None
         error, _same_key = _restore_check(user_id, live, version, body, base_version)
         if error:
             return error, None
@@ -350,7 +358,8 @@ def _restore_file_version(user_id, file_id, version_id, body, label):
             storage.rollback_staged_file(filename)
             _file_version_discard(new_version)
             raise
-        _finish_committed_rewrite(filename, file_id, new_version, label)
+        if not _finish_committed_rewrite(filename, file_id, new_version, label):
+            return _sync_busy(_REWRITE_PENDING_ERROR), None
         delete_thumbnail_from_disk(file_id)
     finally:
         _release_lifecycle_lock(lifecycle_lock)
@@ -495,27 +504,55 @@ def file_version_delete(file_id, version_id):
 def _cleanup_file_versions():
     """Delete versions beyond file_version_retention_count per file, older than
     file_version_retention_days, or whose live file is gone."""
-    keep = max(0, get_numeric_setting('file_version_retention_count'))
-    days = max(0, get_numeric_setting('file_version_retention_days'))
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days else None
-    live = db.aliased(File)
+    doomed, rank, previous = [], 0, None
     try:
-        # ponytail: scans every version row per tick; page by version_of_id if versions reach millions.
-        rows = db.session.query(File.id, File.version_of_id, File.upload_time, live.id).outerjoin(
+        # Read both limits together, uncached. Only absent settings may use
+        # defaults: a cached zero or a parse fallback could destroy history.
+        limits = {'file_version_retention_count': 100, 'file_version_retention_days': 3650}
+        policy = dict(db.session.query(AppSetting.key, AppSetting.value).filter(
+            AppSetting.key.in_(list(limits))).all())
+        for key, maximum in limits.items():
+            raw = policy.get(key, _SETTING_DEFAULTS[key])
+            if not re.fullmatch(r'[0-9]+', raw) or int(raw) > maximum:
+                raise ValueError(f'Invalid {key}; skipping version cleanup')
+            policy[key] = int(raw)
+        keep = policy['file_version_retention_count']
+        days = policy['file_version_retention_days']
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days else None
+
+        live = db.aliased(File)
+        query = db.session.query(File.id, File.version_of_id, File.content_version,
+                                 File.upload_time, live.id).outerjoin(
             live, live.id == File.version_of_id
         ).filter(File.version_of_id.isnot(None)).order_by(
-            File.version_of_id, File.content_version.desc(), File.upload_time.desc()).all()
+            File.version_of_id, File.content_version.desc(), File.upload_time.desc(), File.id)
+        page = query
+        while len(doomed) <= CLEANUP_DELETE_BATCH_SIZE:
+            rows = page.limit(CLEANUP_DELETE_BATCH_SIZE).all()
+            for version_id, live_id, revision, uploaded, live_exists in rows:
+                rank = rank + 1 if live_id == previous else 1
+                previous = live_id
+                if live_exists is None or rank > keep or (cutoff and uploaded and _sync_aware(uploaded) < cutoff):
+                    doomed.append((version_id, live_id))
+                    if len(doomed) > CLEANUP_DELETE_BATCH_SIZE:
+                        break
+            if len(rows) < CLEANUP_DELETE_BATCH_SIZE or len(doomed) > CLEANUP_DELETE_BATCH_SIZE:
+                break
+            # Carry rank across pages, even for ties and NULL legacy timestamps
+            # (NULL sorts last in descending order on SQLite and MySQL).
+            later = db.and_(File.upload_time == uploaded, File.id > version_id)
+            if uploaded is not None:
+                later = db.or_(File.upload_time < uploaded, File.upload_time.is_(None), later)
+            page = query.filter(db.or_(
+                File.version_of_id > live_id,
+                db.and_(File.version_of_id == live_id, File.content_version < revision),
+                db.and_(File.version_of_id == live_id, File.content_version == revision, later),
+            ))
         db.session.rollback()
     except Exception as e:
         db.session.rollback()
         print(f'[VERSIONS] Retention scan failed: {e}')
         return 0
-    doomed, rank, previous = [], 0, None
-    for version_id, live_id, uploaded, live_exists in rows:
-        rank = rank + 1 if live_id == previous else 1
-        previous = live_id
-        if live_exists is None or rank > keep or (cutoff and uploaded and _sync_aware(uploaded) < cutoff):
-            doomed.append((version_id, live_id))
     removed = 0
     for version_id, live_id in _take_capped_batch(doomed, 'file versions past retention'):
         rewrite_lock = _acquire_file_rewrite_lock(live_id)

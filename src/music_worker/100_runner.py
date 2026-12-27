@@ -214,6 +214,8 @@ def acquire_loop(index, requests_only=False):
                              else f'Waiting for YouTube until {_until(e.until)}')
                 _wait_paused(e, cap=60)
                 continue
+            if STOP.is_set():
+                break
             jobs = jobs_lease(1, requests_only)
             if not jobs:
                 set_activity('Idle: no requests' if requests_only else 'Idle: nothing queued')
@@ -374,6 +376,7 @@ def _out(text):
 def main():
     args = sys.argv[1:] or ['run']
     command = args[0]
+    leased = []
     lib_init()
     egress_refresh()
     try:
@@ -396,9 +399,7 @@ def main():
                 job = MusicJob.query.filter_by(dedupe_key=key).first()
                 if job.state not in OPEN_STATES:
                     raise SystemExit(f'track already handled: {job.state} {job.song_id or ""} {job.error_code or ""}')
-                job.state, job.run_after = 'ready', None
-                db.session.commit()
-            leased = [j for j in jobs_lease(5) if j['payload'].get('track_id') == int(args[1])]
+            leased = jobs_lease(dedupe_key=key)
             if not leased:
                 raise SystemExit('could not lease the job (another worker has it?)')
             acquire(leased[0])
@@ -410,5 +411,8 @@ def main():
             _out(__doc__)
             raise SystemExit(2)
     finally:
-        jobs_release_mine()
+        if command == 'run':
+            jobs_release_mine()
+        elif leased:
+            jobs_release_mine(leased[0])
         flush_budgets()

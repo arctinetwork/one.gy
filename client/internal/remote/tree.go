@@ -1,7 +1,7 @@
 // Package remote owns the cached remote tree (plan 7.3-7.4): the initial
 // /tree snapshot, incremental /changes (including tombstones and
-// cursor_expired resnapshots), name decryption with an LRU of unwrapped keys,
-// folder listing and creation, and the adaptive poller.
+// resnapshots on expired cursors or oversized batches), name decryption with
+// an LRU of unwrapped keys, folder listing and creation, and the adaptive poller.
 package remote
 
 import (
@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -78,10 +79,16 @@ func (t *Tree) Sync(ctx context.Context) (changed bool, err error) {
 	if err != nil || a == nil {
 		return false, err
 	}
-	if a.RemoteCursor == nil {
-		return true, t.snapshot(ctx, c)
+	if a.RemoteCursor != nil {
+		changed, err = t.catchUp(ctx, c, *a.RemoteCursor)
+		if !api.IsCode(err, "cursor_expired") && !errors.Is(err, api.ErrResponseTooLarge) {
+			return changed, err
+		}
+		slog.Info("change feed requires a new snapshot", "err", err)
 	}
-	return t.catchUp(ctx, c, *a.RemoteCursor)
+	// At most one snapshot per Sync. If another whole seq outgrows the
+	// limit while paging, the next poll can recover from the new cursor.
+	return true, t.snapshot(ctx, c)
 }
 
 // Cursor returns the stored change-feed position (nil before the first snapshot).
@@ -100,12 +107,19 @@ func (t *Tree) snapshot(ctx context.Context, c *api.Client) error {
 	var asOf int64
 	token := ""
 	seen := map[string]bool{}
-	for page := 0; ; page++ {
-		tr, err := c.Tree(ctx, 0, token, 2000)
+	limit := 2000
+	for {
+		tr, err := c.Tree(ctx, 0, token, limit)
+		if errors.Is(err, api.ErrResponseTooLarge) && limit > 1 {
+			// Tree tokens mark a position, not a page number. Retry the
+			// same position and keep the smaller limit for later pages.
+			limit /= 2
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		if page == 0 {
+		if token == "" {
 			asOf = tr.AsOfSeq
 		}
 		err = t.db.Tx(ctx, func(tx *sql.Tx) error {
@@ -144,10 +158,6 @@ func (t *Tree) catchUp(ctx context.Context, c *api.Client, cursor int64) (bool, 
 	changed := false
 	for {
 		ch, err := c.Changes(ctx, cursor, 1000)
-		if api.IsCode(err, "cursor_expired") {
-			slog.Info("change cursor expired, taking a new snapshot", "cursor", cursor)
-			return true, t.snapshot(ctx, c)
-		}
 		if err != nil {
 			return changed, err
 		}
@@ -330,13 +340,20 @@ func (t *Tree) EnsureSynced(ctx context.Context) error {
 
 // Listing is the remote.list result.
 type Listing struct {
-	Folder  map[string]any   `json:"folder"`
-	Folders []map[string]any `json:"folders"`
-	Files   []map[string]any `json:"files"`
+	Folder     map[string]any   `json:"folder"`
+	Folders    []map[string]any `json:"folders"`
+	Files      []map[string]any `json:"files"`
+	NextOffset int              `json:"next_offset,omitempty"`
 }
 
 // List returns the decrypted children of a folder (nil = drive root).
 func (t *Tree) List(ctx context.Context, folderID *int64) (*Listing, error) {
+	return t.ListPage(ctx, folderID, 0, 0, false)
+}
+
+// ListPage pages the same stable, case-insensitive name order as List, folders
+// first. A zero limit preserves the complete listing for non-paging callers.
+func (t *Tree) ListPage(ctx context.Context, folderID *int64, offset, limit int, foldersOnly bool) (*Listing, error) {
 	if err := t.EnsureSynced(ctx); err != nil {
 		return nil, err
 	}
@@ -355,7 +372,7 @@ func (t *Tree) List(ctx context.Context, folderID *int64) (*Listing, error) {
 	for _, n := range kids {
 		if n.Kind == "folder" {
 			out.Folders = append(out.Folders, t.View(n))
-		} else {
+		} else if !foldersOnly {
 			out.Files = append(out.Files, t.View(n))
 		}
 	}
@@ -366,7 +383,39 @@ func (t *Tree) List(ctx context.Context, folderID *int64) (*Listing, error) {
 	}
 	byName(out.Folders)
 	byName(out.Files)
+	if limit > 0 {
+		out.page(offset, limit)
+	}
 	return out, nil
+}
+
+func (l *Listing) page(offset, limit int) {
+	// Entries have variable JSON sizes. Leave room for the parent and RPC
+	// envelope. Always try one entry; the IPC guard handles an oversized node.
+	remaining := 12 << 20
+	total := len(l.Folders) + len(l.Files)
+	offset = min(max(offset, 0), total)
+	end := offset
+	for end < total && end-offset < limit {
+		var node map[string]any
+		if end < len(l.Folders) {
+			node = l.Folders[end]
+		} else {
+			node = l.Files[end-len(l.Folders)]
+		}
+		b, _ := json.Marshal(node)
+		remaining -= len(b) + 1
+		if remaining < 0 && end > offset {
+			break
+		}
+		end++
+	}
+	if end < total {
+		l.NextOffset = end
+	}
+	n := len(l.Folders)
+	l.Folders = l.Folders[min(offset, n):min(end, n)]
+	l.Files = l.Files[max(0, offset-n):max(0, end-n)]
 }
 
 // Path returns "/A/B" for a folder (nil = "/"), from the cache.

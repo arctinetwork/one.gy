@@ -75,7 +75,11 @@ func (x *Executor) downloadSteps(ctx context.Context, j *job, t *Transfer) error
 		}
 		x.finishPlain(plain, got.meta)
 		j.rec.SHA256, j.rec.Seq, j.rec.E2EE = got.sha, n.Seq, n.IsE2E
-		if err := j.set(ctx, state.OpStaged); err != nil {
+		if o.Local != nil && !o.Local.Absent {
+			if err := j.stageDebris(ctx); err != nil {
+				return err
+			}
+		} else if err := j.set(ctx, state.OpStaged); err != nil {
 			return err
 		}
 	}
@@ -98,11 +102,6 @@ func (x *Executor) downloadSteps(ctx context.Context, j *job, t *Transfer) error
 	row.RemoteID, row.RemoteName, row.PlainSHA256 = o.RemoteID, o.RemoteName, j.rec.SHA256
 	row.RemoteContentVersion, row.RemoteChangeSeq, row.E2EE = o.ContentVersion, j.rec.Seq, j.rec.E2EE
 	return j.commit(ctx, func(tx *sql.Tx) error {
-		if j.rec.Debris != "" {
-			if err := state.AddDebris(tx, x.s.ID, o.Path, j.rec.Debris, "replaced by a download"); err != nil {
-				return err
-			}
-		}
 		if err := state.PutRemoteHash(tx, o.RemoteID, o.PayloadChecksum, j.rec.SHA256); err != nil {
 			return err
 		}
@@ -149,31 +148,35 @@ func (x *Executor) place(ctx context.Context, j *job) error {
 		// Renamed before a crash?
 		if sum, err := HashFile(x.abs(o.Path)); err == nil && sum == j.rec.SHA256 {
 			return nil
+		} else if errors.Is(err, os.ErrNotExist) && j.hasDebris() {
+			if err := x.undoDebris(ctx, j); err != nil {
+				return err
+			}
 		}
 		return ErrSuperseded
+	} else if err != nil {
+		return err
 	}
 	in, there, err := x.stat(o.Path)
 	if err != nil {
 		return err
 	}
-	if there && (o.Local == nil || o.Local.Absent || !sameEntry(in, o.Local, x.s.FSKind)) {
+	if there && (j.hasDebris() || o.Local == nil || o.Local.Absent || !sameEntry(in, o.Local, x.s.FSKind)) {
 		return ErrSuperseded // changed here since the plan: the next pass makes a conflict
 	}
 	if !x.parentDirOK(o.Path) {
 		return ErrSuperseded
 	}
 	if there {
-		d, err := localfs.MoveToDebris(x.s.Root, o.Path, time.Now())
-		if err != nil {
-			return permIssue(err, o.Path)
+		if err := j.moveToDebris(ctx); err != nil {
+			return err
 		}
-		j.rec.Debris = d
 		if err := j.set(ctx, state.OpStaged); err != nil {
 			return errors.Join(err, x.undoDebris(ctx, j)) // AUDIT FIX: never leave the old file in unrecorded debris
 		}
 	}
 	err = renamed(plain, localfs.RenameNoReplace(plain, x.abs(o.Path)))
-	if err != nil && j.rec.Debris != "" {
+	if err != nil && j.hasDebris() {
 		if rerr := x.undoDebris(ctx, j); rerr != nil {
 			return rerr
 		}
@@ -207,21 +210,11 @@ func (x *Executor) undoDebris(ctx context.Context, j *job) error {
 	d := j.rec.Debris
 	rerr := renamed(x.abs(d), localfs.RenameNoReplace(x.abs(d), x.abs(o.Path)))
 	if rerr != nil {
-		if err := x.env.DB.Tx(ctx, func(tx *sql.Tx) error {
-			return state.AddDebris(tx, x.s.ID, o.Path, d, "replaced by a download that could not be applied")
-		}); err != nil {
-			return err
-		}
-	}
-	j.rec.Debris = ""
-	if err := j.set(ctx, state.OpStaged); err != nil {
-		return err
-	}
-	if rerr != nil {
 		return issuef("sync_error", o.Path, "The download could not be put in place and the previous version could not be moved back ("+
 			rerr.Error()+"); it is kept in "+d+".", "retry")
 	}
-	return nil
+	j.rec.Debris = ""
+	return j.set(ctx, state.OpStaged)
 }
 
 // verifyLink records the remote hash and links when it equals the local one.

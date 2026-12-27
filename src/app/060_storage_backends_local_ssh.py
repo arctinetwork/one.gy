@@ -28,8 +28,8 @@ class _StorageBackend:
         return None
 
 
-class _LocalBackend(_StorageBackend):
-    """Local disk storage backend."""
+class _FilesystemBackend(_StorageBackend):
+    """Shared on-disk operations for the canonical store and mounted replicas."""
 
     def __init__(self, base_paths):
         self._paths = base_paths
@@ -105,6 +105,32 @@ class _LocalBackend(_StorageBackend):
         except OSError:
             pass
         return tmp_path
+
+    def put_verified_file(self, filename, source, size, checksum, published=None):
+        """Verify a private sibling before publishing. New uploads never replace a key."""
+        dest = self._resolve('files', filename)
+        tmp = self._new_staging_path(dest)
+        try:
+            shutil.copyfile(source, tmp)
+            self._fsync_file(tmp)
+            identity = os.stat(tmp)
+            if identity.st_size != size or not checksum or _sha256_file(tmp) != checksum:
+                raise OSError(f'Payload verification failed for {filename}')
+            # Recheck mounted storage before publication, after a potentially long copy.
+            self._resolve('files', filename)
+            if published is None:
+                os.replace(tmp, dest)  # replication may repair an older version
+            else:
+                os.link(tmp, dest)
+                published.append((dest, identity))
+            self._fsync_dir(os.path.dirname(dest))
+            if not os.path.samestat(identity, os.lstat(self._resolve('files', filename))):
+                raise OSError(f'Published payload changed for {filename}')
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
 
     def put(self, category, file_id, local_path):
         # AUDIT FIX P1-2: atomic write via .tmp + os.replace so a crash or
@@ -352,6 +378,54 @@ class _LocalBackend(_StorageBackend):
         # published) keeps the old mtime but updates ctime, so use the newer.
         st = os.stat(self._resolve(category, file_id))
         return max(st.st_mtime, st.st_ctime)
+
+
+class _LocalBackend(_FilesystemBackend):
+    """Canonical store. Only this backend can bypass verified failover staging."""
+
+
+class _DiskBackend(_FilesystemBackend):
+    """Operator-provisioned replica. Never create paths on an absent mount."""
+
+    def __init__(self, root, primary):
+        if not root or not os.path.isabs(root) or os.path.normpath(root) != root:
+            raise ValueError('An absolute replica directory is required')
+        self._mount = os.path.dirname(root)
+        self._primary = primary
+        self._directories = {
+            'files': os.path.join(root, 'uploads'),
+            'notes': os.path.join(root, 'notes'),
+            'thumbnails': os.path.join(root, 'thumbnails'),
+        }
+
+    @property
+    def _paths(self):
+        # Recheck during I/O, not just at worker startup: USB media can disappear.
+        if not os.path.ismount(self._mount):
+            raise OSError('Replica storage is not mounted')
+        device = os.stat(self._mount).st_dev
+        if device == os.stat(self._primary).st_dev:
+            raise OSError('Replica storage aliases the primary disk')
+        for path in self._directories.values():
+            if (os.path.realpath(path) != path or not os.path.isdir(path)
+                    or os.stat(path).st_dev != device):
+                raise OSError('Missing or redirected replica directory')
+        return self._directories
+
+    def health_check(self):
+        try:
+            return all(os.access(p, os.R_OK | os.W_OK | os.X_OK) for p in self._paths.values())
+        except OSError:
+            return False
+
+    def delete(self, category, file_id):
+        # Deferred deletion treats exceptions as retryable, not a False return.
+        path = self._resolve(category, file_id)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return True
 
 
 def _serialize_shared_ssh_connection(use_thread_position=None):

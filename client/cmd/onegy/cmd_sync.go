@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/tifuck/one.gy/client/internal/config"
@@ -30,7 +31,8 @@ const syncUsage = `Folder sync (needs a running engine: onegy daemon, see client
   onegy logout [--keep-device]     Sign out, pause syncs, wipe keys (files stay)
   onegy status                     Account, keys and every sync
   onegy sync list
-  onegy sync add <local dir> [<one.gy folder>] [--type two_way|backup|mirror|archive|full]
+  onegy sync add <local dir> [<one.gy folder> | --remote-id ID]
+                 [--type two_way|backup|mirror|archive|full]
                  [--initial merge|local_source|remote_source] [--name NAME] [--yes]
                                    Preview, then create (missing one.gy folders are created)
   onegy sync remove <id> [--release-backup]   Stop syncing (local files stay)
@@ -219,7 +221,7 @@ func syncCommand(cmd string, args []string) error {
 	case "logout":
 		bools = []string{"keep-device"}
 	case "sync":
-		valued, bools = []string{"type", "initial", "name"}, []string{"yes", "release-backup"}
+		valued, bools = []string{"type", "initial", "name", "remote-id"}, []string{"yes", "release-backup"}
 	}
 	a, err := parseArgs(args, valued, bools)
 	if err != nil {
@@ -361,6 +363,9 @@ func cmdSync(e engine, a cliArgs) error {
 		return fmt.Errorf("missing subcommand\n%s", syncUsage)
 	}
 	sub, rest := a.pos[0], a.pos[1:]
+	if _, byID := a.flags["remote-id"]; byID && sub != "add" {
+		return fmt.Errorf("--remote-id is only valid for sync add")
+	}
 	id := map[string]any{}
 	if len(rest) > 0 {
 		id["id"] = rest[0]
@@ -401,7 +406,7 @@ func syncAdd(e engine, a cliArgs, rest []string) error {
 		typ = "two_way"
 	}
 	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("usage: onegy sync add <local dir> [<one.gy folder>] [--type ...]")
+		return fmt.Errorf("usage: onegy sync add <local dir> [<one.gy folder> | --remote-id ID] [--type ...]")
 	}
 	local, err := filepath.Abs(rest[0])
 	if err != nil {
@@ -411,7 +416,17 @@ func syncAdd(e engine, a cliArgs, rest []string) error {
 	if a.flags["name"] != "" {
 		cfg["name"] = a.flags["name"]
 	}
+	remoteID, byID := a.flags["remote-id"]
 	switch {
+	case byID:
+		if len(rest) == 2 || typ == "full" {
+			return fmt.Errorf("--remote-id cannot be combined with a one.gy path or --type full")
+		}
+		id, err := strconv.ParseInt(remoteID, 10, 64)
+		if err != nil || id <= 0 {
+			return fmt.Errorf("--remote-id must be a positive folder ID")
+		}
+		cfg["remote_folder_id"] = id
 	case typ == "full":
 		cfg["remote_folder_id"] = nil
 	case len(rest) == 2:
@@ -494,23 +509,38 @@ func (e engine) remoteFolder(path string) (*int64, error) {
 	parts := strings.FieldsFunc(path, func(r rune) bool { return r == '/' })
 	var id *int64
 	for i, name := range parts {
-		var ls struct {
-			Folders []struct {
-				ID   int64  `json:"id"`
-				Name string `json:"name"`
-			} `json:"folders"`
-		}
-		if err := e.call("remote.list", map[string]any{"folder_id": id}, &ls); err != nil {
-			return nil, err
-		}
-		var next *int64
-		for _, f := range ls.Folders {
-			if f.Name == name {
-				next = &f.ID
+		var matches []int64
+		for offset := 0; ; {
+			var ls struct {
+				Folders []struct {
+					ID   int64  `json:"id"`
+					Name string `json:"name"`
+				} `json:"folders"`
+				NextOffset *int `json:"next_offset"`
+			}
+			params := map[string]any{"folder_id": id, "folders_only": true, "limit": 10000, "offset": offset}
+			err := e.call("remote.list", params, &ls)
+			if offset == 0 && errCode(err) == "validation_failed" { // older engines reject pagination params
+				err = e.call("remote.list", map[string]any{"folder_id": id}, &ls)
+			}
+			if err != nil {
+				return nil, err
+			}
+			for _, f := range ls.Folders {
+				if f.Name == name {
+					matches = append(matches, f.ID)
+				}
+			}
+			if ls.NextOffset == nil {
 				break
 			}
+			if *ls.NextOffset <= offset || *ls.NextOffset-offset != len(ls.Folders) {
+				return nil, fmt.Errorf("invalid remote.list page offset")
+			}
+			offset = *ls.NextOffset
 		}
-		if next == nil {
+		switch len(matches) {
+		case 0:
 			var f struct {
 				ID int64 `json:"id"`
 			}
@@ -518,9 +548,12 @@ func (e engine) remoteFolder(path string) (*int64, error) {
 				return nil, err
 			}
 			fmt.Printf("Created the one.gy folder /%s\n", strings.Join(parts[:i+1], "/"))
-			next = &f.ID
+			id = &f.ID
+		case 1:
+			id = &matches[0]
+		default:
+			return nil, fmt.Errorf("ambiguous one.gy folder /%s (IDs %v); use --remote-id with the target folder ID instead of a path", strings.Join(parts[:i+1], "/"), matches)
 		}
-		id = next
 	}
 	return id, nil
 }

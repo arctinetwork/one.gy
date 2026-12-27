@@ -3,13 +3,14 @@ package reconcile
 import (
 	"container/heap"
 	"sort"
+	"strings"
 
 	"github.com/tifuck/one.gy/client/internal/localfs"
 )
 
 // order sorts a plan: structural ops in dependency order, then content ops
 // (small files first), then deletes.
-func order(ops []Op) []Op {
+func order(ops []Op, childrenFirst bool) []Op {
 	var structural, content, deletes []Op
 	for _, o := range ops {
 		switch o.Kind {
@@ -24,11 +25,20 @@ func order(ops []Op) []Op {
 		case Upload, Download, VerifyLink, SetModeRemote, SetModeLocal:
 			content = append(content, o)
 		default:
+			if o.Kind == DeleteLocal && o.EntryKind == localfs.KindDir && o.Base == nil {
+				childrenFirst = true // remote_source needs the same empty-folder ordering as mirror
+			}
 			deletes = append(deletes, o)
 		}
 	}
 	sort.SliceStable(content, func(i, j int) bool { return content[i].Size < content[j].Size })
-	sort.SliceStable(deletes, func(i, j int) bool { return deletes[i].Path < deletes[j].Path })
+	sort.SliceStable(deletes, func(i, j int) bool {
+		a, b := deletes[i].Path, deletes[j].Path
+		if da, db := strings.Count(a, "/"), strings.Count(b, "/"); childrenFirst && da != db {
+			return da > db
+		}
+		return a < b
+	})
 	out := topo(structural)
 	out = append(out, content...)
 	return append(out, deletes...)

@@ -426,7 +426,29 @@ func (s *Server) mutate(w http.ResponseWriter, r *http.Request, kind, id, action
 		} else {
 			n.Name = str("name")
 		}
-	case "trash":
+	case "trash-checked", "trash":
+		_, guarded := in["if_subtree"]
+		if action == "trash-checked" || guarded || kind == "folder" && in["if_seq"] != nil {
+			guard := str("if_subtree")
+			if action == "trash" && !guarded {
+				guard = "empty" // legacy if_seq alone
+			}
+			if kind != "folder" || in["if_seq"] == nil || guard == "" {
+				fail(w, 400, "bad_request")
+				return
+			}
+			root, _ := strconv.ParseInt(id, 10, 64)
+			var subtree api.Subtree
+			for _, child := range s.all() {
+				if !child.IsTrashed && s.below(child.Parent(), root) {
+					subtree.Add(child.Type, child.IDString(), strconv.FormatInt(*child.Parent(), 10), child.Seq)
+				}
+			}
+			if subtree.Guard() != guard {
+				failCurrent(w, 412, "precondition_failed", n)
+				return
+			}
+		}
 		s.setTrashed(kind, id, true, s.seq+1)
 		s.nextSeq()
 		s.refreshLinks()

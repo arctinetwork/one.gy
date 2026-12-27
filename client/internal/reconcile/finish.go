@@ -86,7 +86,7 @@ func (r *run) survivors() {
 			continue
 		}
 		switch {
-		case o.Base == nil:
+		case o.Base == nil || !r.k.up:
 			o.Kind = ""
 			continue
 		case o.Kind == TrashRemote: // deleted here: keep the one.gy folder, re-create it here
@@ -129,10 +129,14 @@ func (r *run) survivors() {
 // whole on the same side (the folder op covers them, rows included).
 func (r *run) suppressSubtreeDeletes() {
 	local, remote := map[string]bool{}, map[string]bool{}
-	for _, o := range r.ops {
+	for i, o := range r.ops {
 		if o.EntryKind == localfs.KindDir && o.Kind == DeleteLocal {
-			local[o.Path] = true
-		} else if o.EntryKind == localfs.KindDir && o.Kind == TrashRemote {
+			// Mirror deletes must handle changed children separately. With
+			// no base (including remote_source), the folder must be empty.
+			if r.k.up && o.Base != nil {
+				local[o.Path] = true
+			}
+		} else if o.EntryKind == localfs.KindDir && o.Kind == TrashRemote && (o.Base != nil || r.newDeletes[i]) {
 			remote[o.Path] = true
 		}
 	}
@@ -169,60 +173,63 @@ func (r *run) suppressSubtreeDeletes() {
 // row covers (mirror reverts, initial source) count too; on a first run the
 // percentage is of the items on the side being deleted.
 func (r *run) massDelete() {
-	sorted := func(ps []string) []string { sort.Strings(ps); return ps }
-	var basePaths, localPaths, remotePaths []string
-	for _, b := range r.base {
-		basePaths = append(basePaths, b.RelPath)
-	}
-	for p := range r.local.Entries {
-		localPaths = append(localPaths, p)
-	}
-	for _, rn := range r.remote {
-		remotePaths = append(remotePaths, rn.path)
-	}
-	basePaths, localPaths, remotePaths = sorted(basePaths), sorted(localPaths), sorted(remotePaths)
-	below := func(paths []string, p string) int {
-		i := sort.SearchStrings(paths, p+"/")
-		j := sort.SearchStrings(paths, p+"0") // '0' follows '/'
-		return j - i
-	}
 	counted := func(o *Op, i int, kind OpKind) bool {
-		return o.Kind == kind && (o.Base != nil || r.newDeletes[i])
+		// Every local deletion counts, including a directory replaced by a
+		// remote file. Remote duplicate cleanup is not a propagated delete.
+		return o.Kind == kind && (kind == DeleteLocal || o.Base != nil || r.newDeletes[i])
 	}
 	for _, side := range []struct {
 		kind      OpKind
 		name, ans string
 		msg, new  string
 		actions   []string
-		paths     []string // the items on the side the deletes happen
+		total     int // the items on the side the deletes happen
 	}{
 		{TrashRemote, "local", r.cfg.MassDeleteLocal, "%d items were deleted on this computer. Delete them on one.gy too?",
-			"%d items on one.gy are not on this computer. Move them to the one.gy trash?", []string{"keep_local", "keep_remote", "open"}, remotePaths},
+			"%d items on one.gy are not on this computer. Move them to the one.gy trash?", []string{"keep_local", "keep_remote", "open"}, len(r.remote)},
 		{DeleteLocal, "remote", r.cfg.MassDeleteRemote, "%d items were deleted on one.gy. Delete them on this computer too?",
-			"%d items on this computer are not on one.gy. Delete them here?", []string{"keep_remote", "keep_local", "open"}, localPaths},
+			"%d items on this computer are not on one.gy. Delete them here?", []string{"keep_remote", "keep_local", "open"}, len(r.local.Entries)},
 	} {
-		n, nNew := 0, 0
+		// Count the actual items, not old base rows. A mirror may have
+		// separate ops for a folder and its edited children: count each once.
+		targets := map[string]any{}
+		dirs := map[string]bool{}
+		allNew := true
 		for i := range r.ops {
 			o := &r.ops[i]
 			if !counted(o, i, side.kind) {
 				continue
 			}
-			c := 1
-			if o.EntryKind == localfs.KindDir {
-				if o.Base != nil {
-					c += below(basePaths, o.Path)
-				} else {
-					c += below(side.paths, o.Path)
+			allNew = allNew && o.Base == nil
+			if side.kind == TrashRemote {
+				if n := r.remote[o.RemoteID]; n != nil {
+					r.remoteTargets(targets, n.RemoteNode, o.Path)
+				}
+			} else {
+				targets[o.Path] = o.Local
+				if o.EntryKind == localfs.KindDir {
+					dirs[o.Path] = true
 				}
 			}
-			n += c
-			if o.Base == nil {
-				nNew += c
+		}
+		if side.kind == DeleteLocal && len(targets) != 0 {
+			for p, e := range r.local.Entries {
+				to := r.lp(p)
+				if _, ok := targets[to]; ok {
+					targets[to] = e
+					continue
+				}
+				for q := parentOf(to); q != ""; q = parentOf(q) {
+					if dirs[q] {
+						targets[to] = e
+						break
+					}
+				}
 			}
 		}
-		total := len(r.base)
+		n, total := len(targets), len(r.base)
 		if total == 0 {
-			total = len(side.paths)
+			total = side.total
 		}
 		if side.ans == "restore" { // decide restored what it could; nothing counted is deleted (a mirror cannot write to one.gy)
 			for i := range r.ops {
@@ -241,10 +248,22 @@ func (r *run) massDelete() {
 			}
 		}
 		msg := side.msg
-		if nNew == n {
+		if allNew {
 			msg = side.new
 		}
 		r.issues = append(r.issues, Issue{Kind: "mass_delete", Message: fmt.Sprintf(msg, n), Actions: side.actions,
-			Detail: map[string]any{"side": side.name, "count": n}})
+			Detail: map[string]any{"side": side.name, "count": n, "snapshot": snapshot(targets)}})
+	}
+}
+
+// Include actual descendants, even those not placed because their names are
+// unreadable. A folder's sequence alone need not change when a child changes.
+func (r *run) remoteTargets(targets map[string]any, n *RemoteNode, p string) {
+	if _, seen := targets[n.ID]; seen {
+		return
+	}
+	targets[n.ID] = []any{p, n}
+	for _, c := range r.kids[n.ID] {
+		r.remoteTargets(targets, c, join(p, c.Name))
 	}
 }

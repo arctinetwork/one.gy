@@ -95,7 +95,8 @@ def _startup_recover_staged_files(file_replication_requeue_ids):
     staged_recovered = 0
     staged_discarded = 0
     try:
-        for staged_file in os.listdir(uploads_dir):
+        entries = set(os.listdir(uploads_dir))
+        for staged_file in entries:
             if staged_file.endswith('.new'):
                 base_filename = staged_file[:-4]
                 staged_path = os.path.join(uploads_dir, staged_file)
@@ -111,6 +112,7 @@ def _startup_recover_staged_files(file_replication_requeue_ids):
                     final_path = os.path.join(uploads_dir, base_filename)
                     try:
                         os.replace(staged_path, final_path)
+                        _fsync_path(uploads_dir, kind='dir')
                         staged_recovered += 1
                         if base_filename.endswith('.enc'):
                             file_replication_requeue_ids.add(base_filename[:-4])
@@ -146,21 +148,20 @@ def _startup_recover_staged_files(file_replication_requeue_ids):
                             os.remove(meta_path)
                     except OSError:
                         pass
-            elif staged_file.endswith('.committed'):
-                # The matching .new branch consumes its marker; only remove orphans.
-                if not os.path.exists(os.path.join(uploads_dir, staged_file[:-10] + '.new')):
+            elif staged_file.endswith(('.committed', '.meta')):
+                base = staged_file.rsplit('.', 1)[0]
+                if base + '.new' not in entries:
                     try:
+                        _fsync_path(uploads_dir, kind='dir')
+                        if base.endswith('.enc') and base[:-4] not in file_replication_requeue_ids:
+                            # The swap can survive a crash before replica requeue.
+                            final = os.path.join(uploads_dir, base)
+                            row = db.session.get(File, base[:-4])
+                            if row and row.payload_checksum and storage._sha256_file(final) == row.payload_checksum:
+                                file_replication_requeue_ids.add(row.id)
                         os.remove(os.path.join(uploads_dir, staged_file))
-                    except OSError:
-                        pass
-            elif staged_file.endswith('.meta'):
-                # The matching .new file handles metadata cleanup above. Remove stale leftovers.
-                base_filename = staged_file[:-5]
-                if not os.path.exists(os.path.join(uploads_dir, base_filename + '.new')):
-                    try:
-                        os.remove(os.path.join(uploads_dir, staged_file))
-                    except OSError:
-                        pass
+                    except OSError as e:
+                        print(f'[STARTUP] Could not retire recovery marker {staged_file}: {e}')
     except Exception as e:
         print(f'[STARTUP] Error during staged file recovery scan: {e}')
     if staged_recovered > 0:
@@ -173,7 +174,8 @@ def _startup_recover_staged_notes():
     note_staged_recovered = 0
     note_staged_discarded = 0
     try:
-        for staged_note in os.listdir(NOTES_DIR):
+        entries = set(os.listdir(NOTES_DIR))
+        for staged_note in entries:
             if staged_note.endswith('.new'):
                 staged_base = staged_note[:-4]
                 note_id = staged_base.rsplit('.', 1)[0]
@@ -190,6 +192,7 @@ def _startup_recover_staged_notes():
                     final_note_path = os.path.join(NOTES_DIR, note_id)
                     try:
                         os.replace(staged_note_path, final_note_path)
+                        _fsync_path(NOTES_DIR, kind='dir')
                         note_staged_recovered += 1
                         print(f'[STARTUP] Recovered staged note: {note_id} (metadata; finalized .new -> original)')
                     except OSError as e:
@@ -217,18 +220,14 @@ def _startup_recover_staged_notes():
                             os.remove(meta_note_path)
                     except OSError:
                         pass
-            elif staged_note.endswith('.committed'):
-                try:
-                    os.remove(os.path.join(NOTES_DIR, staged_note))
-                except OSError:
-                    pass
-            elif staged_note.endswith('.meta'):
-                staged_base = staged_note[:-5]
-                if not os.path.exists(os.path.join(NOTES_DIR, staged_base + '.new')):
+            elif staged_note.endswith(('.committed', '.meta')):
+                base = staged_note.rsplit('.', 1)[0]
+                if base + '.new' not in entries:
                     try:
+                        _fsync_path(NOTES_DIR, kind='dir')
                         os.remove(os.path.join(NOTES_DIR, staged_note))
-                    except OSError:
-                        pass
+                    except OSError as e:
+                        print(f'[STARTUP] Could not retire recovery marker {staged_note}: {e}')
     except Exception as e:
         print(f'[STARTUP] Error during staged note recovery scan: {e}')
     if note_staged_recovered > 0:
@@ -248,16 +247,11 @@ def _startup_reconcile_note_state():
     # written/changed since the last successful pass (plus any note whose content
     # state is still incomplete). Notes below the watermark are owned by the
     # periodic integrity scrub, which already audits and repairs replica rows.
-    note_state_backfilled = 0
     note_replication_requeued = 0
-    note_pass_started_at = time.time()
     try:
         note_watermark_epoch = _load_job_timestamp('startup_note_reconcile_at')
-        note_cursor_epoch = _load_job_timestamp('startup_note_reconcile_cursor')
         # Only the columns actually used -- never the full ORM row.
-        note_query = db.session.query(
-            Note.id, Note.size, Note.content_version, Note.content_checksum, Note.created_at
-        )
+        note_query = db.session.query(Note.id, Note.created_at)
         if note_watermark_epoch > 0:
             # Steady state: only notes touched since the last complete pass, plus
             # any note whose content state is still incomplete.
@@ -271,12 +265,8 @@ def _startup_reconcile_note_state():
                 Note.size.is_(None),
                 Note.content_version < 1,
             ))
-        elif note_cursor_epoch > 0:
-            # Cold start that was capped on a previous boot: resume where it
-            # stopped so successive boots make guaranteed forward progress
-            # instead of re-walking the same first N rows forever.
-            note_query = _startup_cursor_resume(
-                note_query, Note.created_at, Note.id, 'startup_note_reconcile_cursor', note_cursor_epoch)
+        note_query, pos = _startup_cursor_resume(
+            note_query, Note.created_at, Note.id, 'startup_note_reconcile')
         note_rows = note_query.order_by(Note.created_at.asc(), Note.id.asc()).limit(
             STARTUP_RECONCILE_MAX_ROWS + 1).all()
         note_pass_complete = len(note_rows) <= STARTUP_RECONCILE_MAX_ROWS
@@ -286,61 +276,24 @@ def _startup_reconcile_note_state():
                   f'it will resume from the cursor on the next boot')
         last_note_created_at = None
         last_note_id = None
-        for idx, (note_id, note_size, note_version, note_checksum, note_created_at) in enumerate(note_rows, start=1):
-            last_note_created_at = note_created_at
+        for note_id, last_note_created_at in note_rows:
             last_note_id = note_id
             try:
-                source_path = storage.get_note_path(note_id)
-                if source_path and os.path.isfile(source_path):
-                    disk_size = os.path.getsize(source_path)
-                    # AUDIT FIX (O1): only fill NULL fields. A recorded checksum is never
-                    # replaced by the local hash: on mismatch the DB stays as-is, so
-                    # queue_note_replication pulls a verified remote instead of
-                    # spreading corrupt local bytes over good replicas.
-                    local_checksum = None
-                    if not note_checksum or note_size is None:
-                        local_checksum = storage._sha256_file(source_path)
-                    needs_version = (not note_version) or int(note_version) < 1
-                    needs_checksum = (not note_checksum and bool(local_checksum)
-                                      and (note_size is None or int(note_size) == int(disk_size)))
-                    checksum = local_checksum if needs_checksum else note_checksum
-                    needs_size = note_size is None and (needs_checksum or local_checksum == note_checksum)
-                    if needs_version or needs_checksum or needs_size:
-                        # Only materialise the ORM row when something actually changes.
-                        note_obj = db.session.get(Note, note_id)
-                        if note_obj:
-                            if needs_version:
-                                note_obj.content_version = 1
-                            if needs_checksum:
-                                note_obj.content_checksum = checksum
-                            if needs_size:
-                                note_obj.size = int(disk_size)
-                            note_state_backfilled += 1
+                # Replication owns checksum and size backfill, including corroboration.
                 repaired = storage.queue_note_replication(note_id, verified_at=datetime.now(timezone.utc))
-                if repaired and (repaired['remote_reset'] > 0 or repaired.get('source_node_id') is not None):
+                db.session.commit()
+                if not repaired:
+                    pos['failed'] = True
+                elif repaired['remote_reset'] > 0 or repaired.get('source_node_id') is not None:
                     note_replication_requeued += 1
-            except OSError as e:
-                # AUDIT FIX E7: one bad row must not abort (and so repeat) the whole pass.
-                print(f'[STARTUP] Skipping note reconcile for {note_id}: {e}')
-                continue
             except Exception as e:
                 db.session.rollback()
+                pos['failed'] = True
                 print(f'[STARTUP] Skipping note reconcile for {note_id}: {e}')
-                continue
-            if idx % 100 == 0:
-                db.session.commit()
-        db.session.commit()
-        if note_state_backfilled > 0 or note_replication_requeued > 0:
-            print(
-                f'[DB] Backfilled {note_state_backfilled} note content state row(s) '
-                f'and reconciled replication state for {note_replication_requeued} note(s)'
-            )
-        if note_pass_complete:
-            _persist_job_timestamp('startup_note_reconcile_at', note_pass_started_at)
-            if note_cursor_epoch > 0:
-                _persist_job_timestamp('startup_note_reconcile_cursor', 0)
-        elif last_note_created_at is not None:
-            _persist_startup_cursor('startup_note_reconcile_cursor', last_note_created_at, last_note_id)
+        if note_replication_requeued:
+            print(f'[DB] Reconciled replication state for {note_replication_requeued} note(s)')
+        _persist_startup_cursor('startup_note_reconcile', pos, note_pass_complete,
+                                last_note_created_at, last_note_id)
     except Exception as e:
         print(f'[DB] Note replication backfill failed (non-critical): {e}')
         try:
@@ -407,9 +360,7 @@ def _startup_reconcile_file_disk_state(file_replication_requeue_ids):
         # corruption into an unreadable file on every node. We only FILL a
         # field that is unset, only when a replica on another node corroborates
         # the local bytes, and we never silently rewrite a differing value.
-        file_pass_started_at = time.time()
         file_watermark_epoch = _load_job_timestamp('startup_file_state_reconcile_at')
-        file_cursor_epoch = _load_job_timestamp('startup_file_state_reconcile_cursor')
         payload_query = db.session.query(
             File.id, File.filename, File.disk_size, File.payload_checksum, File.upload_time
         ).filter(db.or_(File.disk_size.is_(None), File.payload_checksum.is_(None)))
@@ -425,10 +376,8 @@ def _startup_reconcile_file_disk_state(file_replication_requeue_ids):
                 File.upload_time.is_(None),
                 File.upload_time >= file_watermark_dt,
             ))
-        elif file_cursor_epoch > 0:
-            # Cold start resumed from where a previous capped boot stopped.
-            payload_query = _startup_cursor_resume(
-                payload_query, File.upload_time, File.id, 'startup_file_state_reconcile_cursor', file_cursor_epoch)
+        payload_query, pos = _startup_cursor_resume(
+            payload_query, File.upload_time, File.id, 'startup_file_state_reconcile')
         payload_rows = payload_query.order_by(File.upload_time.asc(), File.id.asc()).limit(
             STARTUP_RECONCILE_MAX_ROWS + 1).all()
         file_pass_complete = len(payload_rows) <= STARTUP_RECONCILE_MAX_ROWS
@@ -444,6 +393,7 @@ def _startup_reconcile_file_disk_state(file_replication_requeue_ids):
             try:
                 file_path = storage.get_file_path(stored_filename)
                 if not file_path or not os.path.exists(file_path):
+                    pos['failed'] = True
                     continue
                 disk_size = os.path.getsize(file_path)
                 local_checksum = storage._sha256_file(file_path)
@@ -464,35 +414,29 @@ def _startup_reconcile_file_disk_state(file_replication_requeue_ids):
                 file_row = db.session.get(File, file_id)
                 if not file_row:
                     continue
+                fixed = int(fill_disk_size) + int(fill_checksum)
                 if fill_disk_size:
                     file_row.disk_size = disk_size
-                    file_disk_state_fixed += 1
                 if fill_checksum:
                     file_row.payload_checksum = local_checksum
-                    file_disk_state_fixed += 1
                 if file_row.is_e2e_encrypted and not file_row.content_hash and file_row.payload_checksum:
                     file_row.content_hash = file_row.payload_checksum
-                    file_disk_state_fixed += 1
-                if (file_row.is_e2e_encrypted and file_row.disk_size is not None
-                        and file_row.size != file_row.disk_size):
+                    fixed += 1
+                size_changed = (file_row.is_e2e_encrypted and file_row.disk_size is not None
+                                and file_row.size != file_row.disk_size)
+                if size_changed:
                     file_row.size = file_row.disk_size
+                db.session.commit()
+                file_disk_state_fixed += fixed
+                if size_changed:
                     e2e_size_fixed += 1
                 file_replication_requeue_ids.add(file_id)
-            except OSError as e:
-                print(f'[STARTUP] Skipping payload-state reconcile for {file_id}: {e}')
-                continue
             except Exception as e:
-                # AUDIT FIX E7: as in the note pass, skip the row instead of aborting.
                 db.session.rollback()
+                pos['failed'] = True
                 print(f'[STARTUP] Skipping payload-state reconcile for {file_id}: {e}')
-                continue
-        db.session.commit()
-        if file_pass_complete:
-            _persist_job_timestamp('startup_file_state_reconcile_at', file_pass_started_at)
-            if file_cursor_epoch > 0:
-                _persist_job_timestamp('startup_file_state_reconcile_cursor', 0)
-        elif last_upload_time is not None:
-            _persist_startup_cursor('startup_file_state_reconcile_cursor', last_upload_time, last_upload_id)
+        _persist_startup_cursor('startup_file_state_reconcile', pos, file_pass_complete,
+                                last_upload_time, last_upload_id)
         if e2e_size_fixed > 0 or file_disk_state_fixed > 0:
             print(f'[DB] Fixed file disk state for {file_disk_state_fixed} file(s); file.size for {e2e_size_fixed} E2EE file(s)')
     except Exception as e:

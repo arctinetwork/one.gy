@@ -44,6 +44,18 @@ test('line decoder handles split and joined frames', () => {
   assert.deepEqual(lines, ['{"a":1}', '{"b":2}', '{"c":3}']);
 });
 
+test('line decoder discards only oversized UTF-8 frames, complete or split', () => {
+  const lines = [];
+  const d = new LineDecoder((line) => lines.push(line.length));
+  const half = 'é'.repeat(4 * 1024 * 1024);
+  d.push(`${half}${half}\nok\n`);
+  d.push(half);
+  d.push(half);
+  d.push('discard this tail\nnext\n');
+  d.push(`${half}${half.slice(1)}x\n`);
+  assert.deepEqual(lines, [2, 4, 2 * half.length]);
+});
+
 test('rpc client: results, typed errors, events, close', async () => {
   const child = spawn(process.execPath, [MOCK], { stdio: ['pipe', 'pipe', 'inherit'] });
   try {

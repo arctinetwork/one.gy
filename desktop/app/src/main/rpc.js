@@ -23,17 +23,31 @@ class LineDecoder {
   constructor(onLine) {
     this.onLine = onLine;
     this.buf = '';
+    this.bytes = 0;
   }
 
   push(chunk) {
-    this.buf += chunk;
-    let nl;
-    while ((nl = this.buf.indexOf('\n')) >= 0) {
-      const line = this.buf.slice(0, nl).replace(/\r$/, '');
-      this.buf = this.buf.slice(nl + 1);
+    let start = 0;
+    while (start < chunk.length) {
+      const nl = chunk.indexOf('\n', start);
+      // Count UTF-8 bytes, including the final newline. An older engine may
+      // exceed the limit: discard through the delimiter, not the connection.
+      if (this.bytes < MAX_LINE) {
+        const part = chunk.slice(start, nl < 0 ? chunk.length : nl);
+        this.bytes += Buffer.byteLength(part);
+        if (this.bytes < MAX_LINE) this.buf += part;
+        else {
+          this.buf = '';
+          console.error('[ENGINE] dropped an oversized frame');
+        }
+      }
+      if (nl < 0) return;
+      const line = this.buf.replace(/\r$/, '');
+      this.buf = '';
+      this.bytes = 0;
       if (line.trim()) this.onLine(line);
+      start = nl + 1;
     }
-    if (this.buf.length > MAX_LINE) throw new Error('frame too large');
   }
 }
 

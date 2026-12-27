@@ -17,7 +17,7 @@ def admin_api_notifications():
             'auto_dismiss': n.auto_dismiss,
             'dismiss_seconds': n.dismiss_seconds,
             'is_active': n.is_active,
-            'expires_at': n.expires_at.isoformat() if n.expires_at else None,
+            'expires_at': _utc_aware(n.expires_at).isoformat() if n.expires_at else None,
             'created_at': n.created_at.isoformat() if n.created_at else None,
             'created_by': n.created_by,
         })
@@ -75,7 +75,7 @@ def admin_api_notifications_create():
         bg_color = '#DE1833'
 
     expires_at = None
-    if data.get('expires_at'):
+    if data.get('expires_at') not in (None, ''):
         expires_at = _parse_notification_expiry(data['expires_at'])
         if expires_at is None:
             return jsonify({'error': 'INVALID EXPIRY DATE FORMAT'}), 400
@@ -120,7 +120,7 @@ def admin_api_notifications_create():
         'auto_dismiss': notif.auto_dismiss,
         'dismiss_seconds': notif.dismiss_seconds,
         'is_active': notif.is_active,
-        'expires_at': notif.expires_at.isoformat() if notif.expires_at else None,
+        'expires_at': _utc_aware(notif.expires_at).isoformat() if notif.expires_at else None,
         'created_at': notif.created_at.isoformat() if notif.created_at else None,
     }), 201
 
@@ -188,7 +188,7 @@ def admin_api_notifications_update(notif_id):
         notif.dismiss_seconds = None
 
     if 'expires_at' in data:
-        if data['expires_at']:
+        if data['expires_at'] not in (None, ''):
             exp = _parse_notification_expiry(data['expires_at'])
             if exp is None:
                 db.session.rollback()
@@ -210,7 +210,7 @@ def admin_api_notifications_update(notif_id):
         'auto_dismiss': notif.auto_dismiss,
         'dismiss_seconds': notif.dismiss_seconds,
         'is_active': notif.is_active,
-        'expires_at': notif.expires_at.isoformat() if notif.expires_at else None,
+        'expires_at': _utc_aware(notif.expires_at).isoformat() if notif.expires_at else None,
         'created_at': notif.created_at.isoformat() if notif.created_at else None,
     })
 

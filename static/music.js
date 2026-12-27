@@ -1172,6 +1172,7 @@
       if (p.private_until) localStorage.setItem(LS_PRIVATE, p.private_until); else localStorage.removeItem(LS_PRIVATE)
     } catch (e) {}
     if (typeof MusicPlayer !== 'undefined' && MusicPlayer.setAutoplay) MusicPlayer.setAutoplay(p.autoplay !== false)
+    document.dispatchEvent(new CustomEvent('musicplayer:privacy', { detail: p.private_until }))
     showPrivate(p.private_until)
   }
   function localPrefs () {

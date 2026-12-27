@@ -1,6 +1,6 @@
 // "What to sync" as .onegyignore text (grammar: engine/internal/ignore). The
-// choices the app manages live in one block at the end of the file, after
-// MARK; every other line is the user's own and stays as written. Exact paths
+// app adds new choices after MARK but also recognizes existing presets,
+// sizes and exact paths. Only promote the path explicitly toggled. Exact paths
 // are -pR:/+pR: rules with the path RE2-quoted, the same form the engine's
 // "Ignore this path" issue action appends. Later rules win, so the block's
 // exact paths override any pattern above them.
@@ -43,7 +43,8 @@ function rulePattern(line) {
 }
 
 function scan(text) {
-  const lines = String(text || '').split(/\r?\n/);
+  const raw = String(text || '').replace(/^\uFEFF/, '').split(/(?<=\n)/).filter(Boolean);
+  const lines = raw.map((line) => line.replace(/\r?\n$/, ''));
   const at = lines.indexOf(MARK);
   const presets = {};
   const presetLines = new Set();
@@ -52,39 +53,91 @@ function scan(text) {
     if (presets[k]) rules.forEach((r) => presetLines.add(r));
   }
   const inBlock = (i) => at >= 0 && i > at;
-  const managed = (line, i) => line === MARK || presetLines.has(line) || exactRule(line) || SIZE.test(line)
-    || (inBlock(i) && rulePattern(line));
-  return { lines, presets, presetLines, inBlock, managed };
+  return { raw, lines, at, presets, presetLines, inBlock };
 }
 
 // Text -> {presets: {junk, dev}, patterns: [...], maxMB, skip: [paths], keep: [paths]}.
 export function parseRules(text) {
-  const { lines, presets, presetLines, inBlock } = scan(text);
+  return choices(scan(text));
+}
+
+function choices({ lines, presets, presetLines, inBlock }) {
   const st = { presets, patterns: [], maxMB: 0, skip: [], keep: [] };
   lines.forEach((line, i) => {
     const exact = exactRule(line);
     const size = SIZE.exec(line);
     if (exact) (exact.skip ? st.skip : st.keep).push(exact.path);
-    else if (size) st.maxMB = Math.max(1, Math.round((Number(size[1]) * UNITS[size[2].toLowerCase()]) / UNITS.m));
+    else if (size) st.maxMB = (Number(size[1]) * UNITS[size[2].toLowerCase()]) / UNITS.m;
     else if (inBlock(i) && !presetLines.has(line) && rulePattern(line)) st.patterns.push(rulePattern(line));
   });
   return st;
 }
 
-// The text with the app's block rewritten from st (parseRules shape).
-export function buildRules(text, st) {
-  const { lines, managed } = scan(text);
-  const kept = lines.filter((line, i) => !managed(line, i));
-  while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
-  const block = [];
-  for (const [k, rules] of Object.entries(PRESETS)) if (st.presets[k]) block.push(...rules);
-  for (const p of st.patterns) block.push(patternRule(p));
-  if (st.maxMB > 0) block.push(`exclude-larger:${Math.round(st.maxMB)}M`);
-  for (const p of st.skip) block.push(`-pR:${quote(p)}`);
-  for (const p of st.keep) block.push(`+pR:${quote(p)}`);
-  const body = [...new Set(block.filter(Boolean))];
-  const out = body.length ? [...kept, ...(kept.length ? [''] : []), MARK, ...body] : kept;
-  return out.length ? `${out.join('\n')}\n` : '';
+function difference(items, other) {
+  const existing = new Set(other);
+  return items.filter((item) => !existing.has(item));
+}
+
+// Patch only the changed choices, not a normalized copy of the whole file.
+export function buildRules(text, st, overridePath) {
+  const source = scan(text);
+  const { raw, lines, at, inBlock, presetLines } = source;
+  const before = choices(source);
+  const removed = new Set();
+  const added = [];
+  const removedPreset = new Set();
+  for (const [k, rules] of Object.entries(PRESETS)) {
+    // A preset the app appended can duplicate individual handwritten lines above it.
+    if (before.presets[k] && !st.presets[k]) rules.forEach((line) => removedPreset.add(lines.lastIndexOf(line)));
+    if (!before.presets[k] && st.presets[k]) added.push(...rules);
+  }
+  for (const p of difference(st.patterns, before.patterns)) added.push(patternRule(p));
+  const resize = st.maxMB !== before.maxMB;
+  if (resize && st.maxMB > 0) {
+    const size = Number.isInteger(st.maxMB) ? `${st.maxMB}M` : Math.round(st.maxMB * UNITS.m);
+    added.push(`exclude-larger:${size}`);
+  }
+  const paths = [];
+  for (const [key, prefix] of [['skip', '-pR:'], ['keep', '+pR:']]) {
+    // A checkbox may reassert a rule that lost to a later handwritten pattern.
+    // Re-append just that path rather than moving every existing exception.
+    if (overridePath && st[key].includes(overridePath)) {
+      const rule = prefix + quote(overridePath);
+      removed.add(rule);
+      paths.push(rule);
+    }
+    for (const p of difference(st[key], before[key])) paths.push(prefix + quote(p));
+    for (const p of difference(before[key], st[key])) removed.add(prefix + quote(p));
+  }
+
+  const patterns = new Set(st.patterns);
+  const kept = raw.filter((_, i) => {
+    const line = lines[i];
+    if (removedPreset.has(i) || removed.has(line) || (resize && SIZE.test(line))) return false;
+    const pattern = inBlock(i) && !presetLines.has(line) && rulePattern(line);
+    return !pattern || patterns.has(pattern);
+  });
+  const eol = text.match(/\r?\n/)?.[0] || '\n';
+  const body = [...new Set(added.filter(Boolean))];
+  if (body.length || paths.length) {
+    const append = (entries) => {
+      if (!entries.length) return;
+      if (kept.length && !kept.at(-1).endsWith('\n')) kept.push(eol);
+      kept.push(entries.join(eol) + eol);
+    };
+    if (at < 0) append(kept.length ? ['', MARK] : [MARK]);
+    // Keep the app block's trailing path overrides after new broad filters.
+    let insert = kept.length;
+    while (at >= 0 && insert && exactRule(kept[insert - 1].replace(/\r?\n$/, ''))) insert--;
+    if (body.length && insert < kept.length) kept.splice(insert, 0, body.join(eol) + eol);
+    else append(body);
+    append([...new Set(paths)]);
+  } else if (kept.length < raw.length && kept.at(-1)?.trimEnd() === MARK) {
+    // Removing the last choice also removes the app's marker and separator.
+    kept.pop();
+    if (kept.at(-1) === eol) kept.pop();
+  }
+  return (text.startsWith('\uFEFF') ? '\uFEFF' : '') + kept.join('');
 }
 
 // A new sync: the system-file filter only.

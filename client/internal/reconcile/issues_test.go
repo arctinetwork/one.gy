@@ -51,17 +51,20 @@ func TestDuplicateFoldersMerge(t *testing.T) {
 		rf("u5", "f1", "y.txt", "other", 1, 1)
 	p := w.plan(t)
 	// Main is f2 (3 files vs 2): f1's identical x.txt is trashed, its
-	// different y.txt moves in as "y (2).txt", then f1 is trashed. Nothing
+	// different y.txt moves in as "y (2).txt", then a later scan may trash f1. Nothing
 	// inside the duplicates is downloaded until the next pass.
 	eq(t, "merge", summary(p), "move_remote docs/y (2).txt", "create_local_dir docs", "download docs/x.txt", "download docs/y.txt", "download docs/z.txt",
-		"trash_remote docs", "trash_remote docs/x.txt")
+		"trash_remote docs/x.txt")
 	for _, o := range p.Ops {
 		if o.Kind == MoveRemote && (o.ParentRemoteID != "f2" || o.RemoteID != "u5" || o.RemoteName != "y (2).txt") {
 			t.Errorf("merge move %+v", o)
 		}
-		if o.Kind == TrashRemote && o.Path == "docs" && o.RemoteID != "f1" {
-			t.Errorf("trashed the wrong folder %+v", o)
-		}
+	}
+	// A failed or deferred move leaves the duplicate nonempty. Only a
+	// fresh snapshot with all children gone permits deleting it.
+	empty := newWorld().rd("f1", "root", "docs", 1).rd("f2", "root", "docs", 2).rf("u1", "f2", "x.txt", "x", 1, 1)
+	if o := opOf(t, empty.plan(t), TrashRemote); o.Path != "docs" || o.RemoteID != "f1" {
+		t.Errorf("trashed the wrong folder %+v", o)
 	}
 	w.cfg.IssueMode = "advanced"
 	eq(t, "advanced", issueKinds(w.plan(t)), "name_clash docs", "name_clash docs")

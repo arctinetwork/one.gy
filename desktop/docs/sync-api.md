@@ -80,6 +80,10 @@ rotate the file key (new `encrypted_file_key`) and clears `encrypted_meta`; the
 client backfills it with `/meta` after downloading and verifying, except for a
 new version of a file it already synced (unproven: it could be an older
 container served again, so the client does not vouch for it).
+Changing encryption mode advances the content version and clears the previous
+metadata. Regenerating a file link retires its old ID and clears ID-bound
+metadata on the new live row and its history. Committed upload receipts follow
+the new ID; open replacements for the retired ID must be replanned.
 
 ## Devices
 
@@ -233,7 +237,8 @@ bytes, nonces 12 (`400`). Without a grant only items inside the scope
 ```json
 {"protocol": 1, "chunk_size": 67108864, "small_upload_max": 8388608,
  "max_upload": 10737418240, "max_parallel_transfers": 2, "poll_min_seconds": 5,
- "versioning": true, "backups": true, "min_client_version": "0.1.0"}
+ "versioning": true, "require_version": true, "guarded_folder_trash": true,
+ "backups": true, "min_client_version": "0.1.0"}
 ```
 `versioning` is `false` when the admin set `file_version_retention_count` to 0.
 
@@ -253,6 +258,13 @@ the oldest retained tombstone, or newer than the server's current seq (server
 restored or wiped) → `410 cursor_expired`. All items of one seq are always in
 the same page; one seq larger than `limit` (e.g. a big folder trash) is sent
 whole. Rows that predate the feed have `seq: 0` and only appear in `/tree`.
+
+If a `/changes` response exceeds the desktop client's 64 MiB JSON limit,
+the client takes a paged `/tree` snapshot instead of retrying the same seq
+or advancing past an incomplete batch. An oversized `/tree` page is retried
+at the same token with half the page limit, down to one node. Only a complete
+snapshot replaces the cache and cursor. Catch-up then resumes at `as_of_seq`;
+if it hits another oversized batch, recovery waits for the next poll.
 
 Ordering guarantee: seqs are allocated under a per-user row lock held to
 commit, so a seq never becomes visible after a higher one.
@@ -277,7 +289,7 @@ Non-trashed subtree under `root` (0 = drive root), folders first, paginated.
 
 ## Mutations (device)
 
-All return the updated node. `if_seq` optional; when given and the node's
+All return the updated node. `if_seq` is optional unless noted; when given and the node's
 current `seq` differs → `412` with `current`.
 
 | Route | Body |
@@ -287,11 +299,27 @@ current `seq` differs → `412` with `current`.
 | `POST /apiv1/sync/folders/<id>/move` | `{"parent_id": 3 or null, "if_seq"}` (no cycles → `400`; plaintext name already used in the target → `409 conflict`) |
 | `POST /apiv1/sync/folders/<id>/rename` | E2EE `{"encrypted_name", "name_nonce", "if_seq"}` (name key unchanged); standard `{"name", "if_seq"}` |
 | `POST /apiv1/sync/files/<id>/trash` | `{"if_seq"}` → soft delete, `trashed_by_device_id` set |
-| `POST /apiv1/sync/folders/<id>/trash` | `{"if_seq"}` → soft delete of the subtree |
+| `POST /apiv1/sync/folders/<id>/trash` | `{}` → manual recursive soft delete; legacy `{"if_seq": 881}` alone requires an empty folder |
+| `POST /apiv1/sync/folders/<id>/trash-checked` | `{"if_seq": 881, "if_subtree": "empty"}` or a subtree digest (both fields required) |
 | `POST /apiv1/sync/files/<id>/restore` | `{}` (not in the trash → `404`) |
 | `POST /apiv1/sync/folders/<id>/restore` | `{}`; brings back what was trashed with the folder (not in the trash → `404`) |
 | `POST /apiv1/sync/files/<id>/meta` | `{"encrypted_meta", "meta_nonce", "if_content_version"}` (required; mismatch → `412`; E2EE files only) |
 | `POST /apiv1/sync/files/<id>/folder-link-key` | folder-link wrap (all three fields; E2EE files only) → node; does not change `seq` |
+
+A folder's `seq` does not cover changes to its children. Sync clients must
+require `guarded_folder_trash` and use `trash-checked`, never fall back to
+`trash` on older servers. Journal the original folder `seq` (including 0)
+and `if_subtree` at planning time. Never refresh either from a newer tree on
+retry. Replan old journal entries that lack this guard.
+
+Use `"empty"` for duplicate cleanup and all other empty folders. For a
+nonempty folder, `if_subtree` is the lowercase SHA-256 hex digest of all
+live descendants, excluding the target itself. For each, encode one UTF-8
+line `type:id:parent:seq\n` with a trailing LF. `type` is `folder` or
+`file`, `parent` is `parent_id` or `folder_id`, and integers are decimal.
+Sort lines by ascending byte order and concatenate before hashing. The
+server checks both conditions in the trash transaction. A mismatch returns
+`412 precondition_failed` with the current folder and leaves the tree intact.
 
 Folder create: reuse `POST /apiv1/folders` (accepts device tokens; response
 gains `seq`). Use `client_dedupe_token` for idempotency.
@@ -320,6 +348,10 @@ omit the key and name fields: the container must be encrypted with the
 **existing** file key (link shares stay valid); sending them (or a
 folder-link wrap: the wraps stay too) → `400`. Replace
 never changes the mode (`400`). Version mismatch → `409` with `current`.
+When capabilities include `require_version: true`, either upload form may set
+`require_version=true` for a replace. If no verified snapshot can be kept,
+completion returns `409 version_unavailable` without replacing the live file.
+Automatic conflict resolution must not assume ordinary versioning is sufficient.
 A `file` part larger than `small_upload_max` → `400` (use a session).
 → `201 <node>` (create) or `200 <node>` (replace).
 

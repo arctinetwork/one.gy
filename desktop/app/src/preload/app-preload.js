@@ -29,6 +29,7 @@ contextBridge.exposeInMainWorld('onegy', {
   },
   probeServer: (url) => invoke('app:probeServer', url),
   pickFolder: (opts) => invoke('app:pickFolder', opts),
+  readIgnoreRules: (root) => invoke('app:readIgnoreRules', root),
   pickFiles: () => invoke('app:pickFiles'),
   openPath: (p) => invoke('app:openPath', p),
   openExternal: (url) => invoke('app:openExternal', url),

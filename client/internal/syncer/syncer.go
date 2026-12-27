@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -146,11 +147,12 @@ type Runner struct {
 	actions    []action
 	massLocal  string
 	massRemote string
-	holdUp     time.Time // quota: no uploads until
-	holdDown   time.Time // disk full: no downloads until
-	nextRun    time.Time // earliest deferred op or retry
-	forced     bool      // syncNow: run whatever the schedule says
-	dirty      bool      // something changed since the last pass
+	massSets   map[string]string // deletion snapshots approved by the user, by side
+	holdUp     time.Time         // quota: no uploads until
+	holdDown   time.Time         // disk full: no downloads until
+	nextRun    time.Time         // earliest deferred op or retry
+	forced     bool              // syncNow: run whatever the schedule says
+	dirty      bool              // something changed since the last pass
 	lastNotify time.Time
 	cancelPass context.CancelFunc
 	future     map[string]time.Time // uploads whose mtime is in the future: when that version was first seen
@@ -168,8 +170,9 @@ type retry struct {
 }
 
 type action struct {
-	kind, path, verb string
-	downgrade        bool // keep_remote answers the E2EE downgrade issue: a standard file may replace the encrypted one
+	kind, path, verb   string
+	remoteID, snapshot string
+	downgrade          bool // keep_remote answers the E2EE downgrade issue: a standard file may replace the encrypted one
 }
 
 // NewRunner creates the runner of sync id.
@@ -231,15 +234,11 @@ func (r *Runner) setState(ctx context.Context, st string, synced bool) {
 	if !changed && !synced {
 		return
 	}
-	cur, err := r.env.Exec.DB.GetSync(ctx, r.ID)
-	if err != nil || cur == nil {
-		return
-	}
-	cur.State = st
+	var syncedAt string
 	if synced {
-		cur.LastSyncedAt = time.Now().UTC().Format(time.RFC3339)
+		syncedAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	if err := r.env.Exec.DB.PutSync(ctx, cur); err == nil && r.env.Events.Sync != nil {
+	if updated, err := r.env.Exec.DB.SetSyncState(ctx, r.ID, st, syncedAt); err == nil && updated && r.env.Events.Sync != nil {
 		r.env.Events.Sync(r.ID)
 	}
 }
@@ -293,6 +292,15 @@ func (r *Runner) pausedBy(row *state.SyncRow, cfg Config) (bool, string) {
 
 // Pass runs the sync to convergence (or until it has to wait).
 func (r *Runner) Pass(ctx context.Context) error {
+	// Register before reading the row: a concurrent pause or policy edit either
+	// reaches this pass via the read or interrupts it.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	r.mu.Lock()
+	r.cancelPass = cancel
+	r.nextRun = time.Time{} // consume the old deadline even on an early return
+	r.mu.Unlock()
+
 	db := r.env.Exec.DB
 	row, err := db.GetSync(ctx, r.ID)
 	if err != nil {
@@ -341,12 +349,6 @@ func (r *Runner) Pass(ctx context.Context) error {
 			Actions: []string{"remove_sync"}}})
 		return nil
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	r.mu.Lock()
-	r.cancelPass = cancel
-	r.mu.Unlock()
-
 	r.setState(ctx, "scanning", false)
 	if _, err := r.env.Exec.Tree.Sync(ctx); err != nil {
 		return r.offline(ctx, row, err)
@@ -399,13 +401,19 @@ func (r *Runner) rounds(ctx context.Context, row *state.SyncRow, cfg Config, x *
 		if err := r.applyActions(ctx, x, in, row, cfg); err != nil {
 			return err
 		}
-		plan := reconcile.Reconcile(in)
+		plan := r.approvedPlan(in)
 		issues := plan.Issues
 		for _, is := range in.Local.Issues {
 			issues = append(issues, scanIssue(is))
 		}
 		r.mu.Lock()
-		for _, is := range r.sticky {
+		for k, is := range r.sticky {
+			if is.Kind == "integrity" && is.Detail == nil && len(is.Actions) > 0 && is.Actions[0] == "keep_remote" {
+				// Verify reports differences against a synced row, not a path
+				// lookup. Bind them before first presenting the decision.
+				is.Detail = verifiedDetail(in, is.Path)
+				r.sticky[k] = is
+			}
 			issues = append(issues, is)
 		}
 		r.mu.Unlock()
@@ -424,7 +432,11 @@ func (r *Runner) rounds(ctx context.Context, row *state.SyncRow, cfg Config, x *
 		r.mu.Unlock()
 		if len(run) == 0 {
 			if len(plan.Ops) == 0 {
-				r.clearMassDecisions(in.Config)
+				if in.Config.Initial != "" && len(plan.Issues) == 0 && len(in.Local.Stalled) == 0 {
+					if err := r.env.Exec.DB.PutJSON(ctx, "sync.initialized:"+r.ID, true); err != nil {
+						return err
+					}
+				}
 				r.mu.Lock()
 				delete(r.sticky, "sync_error|") // nothing left that could be stuck
 				r.mu.Unlock()
@@ -449,7 +461,6 @@ func (r *Runner) rounds(ctx context.Context, row *state.SyncRow, cfg Config, x *
 		if err := r.execute(ctx, x, run, row.LocalRoot, row.CaseSensitive); err != nil {
 			return err
 		}
-		r.clearMassDecisions(in.Config)
 		if _, err := r.env.Exec.Tree.Sync(ctx); err != nil {
 			return err
 		}
@@ -580,7 +591,13 @@ func (r *Runner) runnable(ops []reconcile.Op) (run []reconcile.Op, waiting strin
 	var out []reconcile.Op
 	var retrying, full, noSpace, changing int
 	future := map[string]time.Time{}
+	uploads := map[string]string{}
 	for _, o := range ops {
+		// Content precedes deletes. Never let a replacement cleanup run on
+		// its own while its upload waits for quota, quiet or retry.
+		if o.AfterUpload && (o.SHA256 == "" || uploads[o.Path] != o.SHA256) {
+			continue
+		}
 		if rt := r.retries[retryKey(o)]; rt != nil && now.Before(rt.until) {
 			later(rt.until)
 			retrying++
@@ -616,6 +633,9 @@ func (r *Runner) runnable(ops []reconcile.Op) (run []reconcile.Op, waiting strin
 				changing++
 				continue
 			}
+		}
+		if o.Kind == reconcile.Upload && o.RemoteID == "" {
+			uploads[o.Path] = o.SHA256
 		}
 		out = append(out, o)
 	}
@@ -673,6 +693,17 @@ func (r *Runner) execute(ctx context.Context, x *exec.Executor, ops []reconcile.
 		return err
 	}
 	for i, o := range deletes {
+		if o.AfterUpload {
+			// The workers also return nil on superseded or retryable failures.
+			// Only a committed new row proves that the replacement succeeded.
+			row, err := r.env.Exec.DB.SyncedByPath(ctx, r.ID, o.Path)
+			if err != nil {
+				return err
+			}
+			if row == nil || row.RemoteID == "" || row.RemoteID == o.RemoteID || row.PlainSHA256 != o.SHA256 {
+				continue
+			}
+		}
 		r.setBusy(fmt.Sprintf("Removing deleted items (%d of %d)", i+1, len(deletes)))
 		if err := r.one(ctx, x, o); err != nil {
 			return err
@@ -992,24 +1023,79 @@ func ActivityName(kind string) (string, bool) {
 	return a, ok
 }
 
-// clearMassDecisions drops the mass-delete answers the plan of cfg used; an
-// answer given meanwhile waits for the next plan.
-func (r *Runner) clearMassDecisions(cfg reconcile.Config) {
+// approvedPlan uses an answer once, only against the exact deletion set the
+// user saw. Check the unmodified plan first: a restore changes the decisions
+// themselves, so checking the resulting operations would be too late.
+func (r *Runner) approvedPlan(in *reconcile.Input) *reconcile.Plan {
 	r.mu.Lock()
+	local, remote := r.massLocal, r.massRemote
+	sets := r.massSets
+	r.massSets = nil
+	r.clearMassDecisions(reconcile.Config{MassDeleteLocal: local, MassDeleteRemote: remote})
+	r.mu.Unlock()
+	plan := reconcile.Reconcile(in)
+	if local == "" && remote == "" {
+		return plan
+	}
+	approved := *in
+	for _, is := range plan.Issues {
+		if is.Kind != "mass_delete" {
+			continue
+		}
+		side, _ := is.Detail["side"].(string)
+		if sets[side] == "" || sets[side] != is.Detail["snapshot"] {
+			continue
+		}
+		if side == "local" {
+			approved.Config.MassDeleteLocal = local
+		} else {
+			approved.Config.MassDeleteRemote = remote
+		}
+	}
+	return reconcile.Reconcile(&approved)
+}
+
+// clearMassDecisions drops the mass-delete answers the plan of cfg used; an
+// answer given meanwhile waits for the next plan. The caller holds r.mu.
+func (r *Runner) clearMassDecisions(cfg reconcile.Config) {
 	if r.massLocal == cfg.MassDeleteLocal {
 		r.massLocal = ""
 	}
 	if r.massRemote == cfg.MassDeleteRemote {
 		r.massRemote = ""
 	}
-	r.mu.Unlock()
+}
+
+// initialStrategy persists completion separately from user settings. An empty
+// base can also mean that the last synced item was deleted. Bootstrap older
+// syncs from their existing rows or last successful pass.
+func initialStrategy(ctx context.Context, db *state.DB, row *state.SyncRow, initial string, hasBase bool) (string, error) {
+	if initial != "local_source" && initial != "remote_source" {
+		return "", nil
+	}
+	key := "sync.initialized:" + row.ID
+	var done bool
+	found, err := db.GetJSON(ctx, key, &done)
+	if err != nil || done {
+		return "", err
+	}
+	if hasBase || (!found && row.LastSyncedAt != "") {
+		return "", db.PutJSON(ctx, key, true)
+	}
+	if !found {
+		// LastSyncedAt may advance while the first plan awaits an answer.
+		if err := db.PutJSON(ctx, key, false); err != nil {
+			return "", err
+		}
+	}
+	return initial, nil
 }
 
 // input gathers one pass: local scan, remote subtree, base rows.
 func (r *Runner) input(ctx context.Context, row *state.SyncRow, cfg Config) (*reconcile.Input, error) {
 	db := r.env.Exec.DB
 	tree, err := scan.Run(ctx, scan.Options{Root: row.LocalRoot, FSKind: row.FSKind, CaseSensitive: row.CaseSensitive, DB: db, SyncID: row.ID,
-		IncludeHiddenSystem: cfg.IncludeHiddenSystem, Progress: r.scanned})
+		IncludeHiddenSystem: cfg.IncludeHiddenSystem, VerifyMoves: true, Progress: r.scanned})
 	if err != nil {
 		return nil, err
 	}
@@ -1030,13 +1116,14 @@ func (r *Runner) input(ctx context.Context, row *state.SyncRow, cfg Config) (*re
 	}
 	set := r.env.Settings()
 	_, name := r.env.Device()
-	r.mu.Lock()
-	ml, mr := r.massLocal, r.massRemote
-	r.mu.Unlock()
+	initial, err := initialStrategy(ctx, db, row, cfg.Initial, len(base) != 0)
+	if err != nil {
+		return nil, err
+	}
 	return &reconcile.Input{Config: reconcile.Config{Type: row.Type, ConflictPolicy: cfg.ConflictPolicy, IssueMode: cfg.IssueMode,
 		PropagateDeletes: cfg.PropagateDeletes, Versioning: caps.Versioning, KeepExecBit: cfg.KeepExecBit, MassDeleteCount: set.MassDeleteCount,
-		MassDeletePercent: set.MassDeletePercent, MassDeleteLocal: ml, MassDeleteRemote: mr, CaseSensitive: row.CaseSensitive,
-		FSKind: row.FSKind, Device: name, Now: time.Now(), Initial: cfg.Initial}, Local: tree, Remote: *rem, Base: base}, nil
+		MassDeletePercent: set.MassDeletePercent, CaseSensitive: row.CaseSensitive,
+		FSKind: row.FSKind, Device: name, Now: time.Now(), Initial: initial}, Local: tree, Remote: *rem, Base: base}, nil
 }
 
 // scanned shows how far the scan is: reading every new or changed file
@@ -1065,16 +1152,34 @@ func (r *Runner) cleanDebris(ctx context.Context, row *state.SyncRow, cfg Config
 	if err != nil {
 		return
 	}
+	if len(paths) == 0 {
+		return
+	}
+	dir := filepath.Join(row.LocalRoot, ".onegy")
+	for _, name := range []string{dir, filepath.Join(dir, "debris")} {
+		if fi, err := os.Lstat(name); err != nil || !fi.IsDir() {
+			return
+		}
+	}
+	root, err := os.OpenRoot(filepath.Join(dir, "debris"))
+	if err != nil {
+		return
+	}
+	defer root.Close()
 	days := map[string]bool{}
 	for _, p := range paths {
-		if strings.HasPrefix(p, ".onegy/debris/") && !strings.Contains(p, "..") {
-			// The record goes only with the files, so a failed delete is retried.
-			if err := os.RemoveAll(filepath.Join(row.LocalRoot, filepath.FromSlash(p))); err != nil {
-				slog.Warn("debris not deleted; trying again later", "sync_id", r.ID, "err", redact(err, row.LocalRoot, p))
-				continue
-			}
-			days[strings.Join(strings.SplitN(p, "/", 4)[:3], "/")] = true
+		rel, ok := strings.CutPrefix(p, ".onegy/debris/")
+		bucket, _, nested := strings.Cut(rel, "/")
+		name, err := filepath.Localize(rel)
+		if !ok || !nested || err != nil {
+			continue
 		}
+		// The record goes only with the files, so a failed delete is retried.
+		if err := root.RemoveAll(name); err != nil {
+			slog.Warn("debris not deleted; trying again later", "sync_id", r.ID, "err", redact(err, row.LocalRoot, p))
+			continue
+		}
+		days[bucket] = true
 		if err := db.DropDebris(ctx, row.ID, p); err != nil {
 			slog.Warn("debris record not dropped", "sync_id", r.ID, "err", err)
 		}
@@ -1085,23 +1190,23 @@ func (r *Runner) cleanDebris(ctx context.Context, row *state.SyncRow, cfg Config
 	}
 	sort.Strings(ds)
 	for _, d := range ds {
-		removeEmptyDirs(filepath.Join(row.LocalRoot, filepath.FromSlash(d)))
+		removeEmptyDirs(root, d)
 	}
 }
 
 // removeEmptyDirs removes dir and its subfolders when they hold no files.
-func removeEmptyDirs(dir string) bool {
-	ents, err := os.ReadDir(dir)
+func removeEmptyDirs(root *os.Root, dir string) bool {
+	ents, err := fs.ReadDir(root.FS(), dir)
 	if err != nil {
 		return false
 	}
 	empty := true
 	for _, e := range ents {
-		if !e.IsDir() || !removeEmptyDirs(filepath.Join(dir, e.Name())) {
+		if !e.IsDir() || !removeEmptyDirs(root, dir+"/"+e.Name()) {
 			empty = false
 		}
 	}
-	return empty && os.Remove(dir) == nil
+	return empty && root.Remove(filepath.FromSlash(dir)) == nil
 }
 
 // redact keeps file names out of logs below debug level (plan 11.4): the

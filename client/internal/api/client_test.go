@@ -182,6 +182,32 @@ func TestCursorETag(t *testing.T) {
 	}
 }
 
+func TestJSONBodyLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		length int64
+		body   string
+		want   error
+		unread int
+	}{
+		{"exact", 2, `{}`, nil, 0},
+		{"streamed exact", -1, `{}`, nil, 0},
+		{"declared oversized", 3, `{} `, ErrResponseTooLarge, 3},
+		{"streamed oversized", -1, `{}  `, ErrResponseTooLarge, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := strings.NewReader(tc.body)
+			b, err := readJSONBody(&http.Response{ContentLength: tc.length, Body: io.NopCloser(r)}, 2)
+			if !errors.Is(err, tc.want) || r.Len() != tc.unread {
+				t.Fatalf("err=%v unread=%d", err, r.Len())
+			}
+			if err == nil && string(b) != tc.body || err != nil && b != nil {
+				t.Fatalf("body=%q err=%v", b, err)
+			}
+		})
+	}
+}
+
 func TestChangesTreeAndNodes(t *testing.T) {
 	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

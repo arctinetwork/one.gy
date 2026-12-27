@@ -91,6 +91,9 @@ var ErrNoToken = errors.New("no device token")
 // ErrOffline wraps transport failures (DNS, connect, TLS, reset).
 var ErrOffline = errors.New("server unreachable")
 
+// ErrResponseTooLarge means the JSON response exceeded the client's byte limit.
+var ErrResponseTooLarge = errors.New("JSON response too large")
+
 // Options configures a Client.
 type Options struct {
 	Version     string // client version for X-Onegy-Client
@@ -485,6 +488,19 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// readJSONBody checks the size before decoding. Content-Length can be absent
+// (e.g. automatic gzip decoding), so probe one byte past the limit too.
+func readJSONBody(resp *http.Response, limit int64) ([]byte, error) {
+	if resp.ContentLength > limit {
+		return nil, ErrResponseTooLarge
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if int64(len(b)) > limit {
+		return nil, ErrResponseTooLarge
+	}
+	return b, err
+}
+
 // jsonCall sends an optional JSON body and decodes a JSON answer into out.
 func (c *Client) jsonCall(ctx context.Context, r request, in, out any) (int, error) {
 	if in != nil {
@@ -500,7 +516,11 @@ func (c *Client) jsonCall(ctx context.Context, r request, in, out any) (int, err
 	}
 	defer resp.Body.Close()
 	if out != nil && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
-		if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONBody)).Decode(out); err != nil {
+		b, err := readJSONBody(resp, maxJSONBody)
+		if err == nil {
+			err = json.Unmarshal(b, out)
+		}
+		if err != nil {
 			return resp.StatusCode, fmt.Errorf("bad response from %s: %w", r.path, err)
 		}
 	}

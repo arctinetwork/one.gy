@@ -447,9 +447,10 @@
       var fileKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(efk, fkn, masterKey)
       var dl = step('Downloading')
       var dec = await OneGyCrypto.decryptResponse(got[0], fileKey, dl && function (pct) { dl(pct / 100) })
-      return await dec.arrayBuffer()
+      return { bytes: await dec.arrayBuffer(), revision: got[0].headers.get('X-File-Revision') }
     }
-    return await readBytes(await okFetch('/file/' + item.id + '/preview', signal), step('Loading'))
+    var response = await okFetch('/file/' + item.id + '/preview', signal)
+    return { bytes: await readBytes(response, step('Loading')), revision: response.headers.get('X-File-Revision') }
   }
 
   async function render (item, body, dl, resEl, generation, signal) {
@@ -473,9 +474,10 @@
       if (note) note.textContent = phase + ' preview… ' + Math.round(p * 100) + '%'
     }
     try {
-      var bytes = direct ? null : await aheadBytes(item, signal, progress)
+      var loaded = direct ? null : await aheadBytes(item, signal, progress)
+      var bytes = loaded && loaded.bytes
       if (!isCurrent(generation)) return
-      if (_gallery && bytes && (item.size || 0) <= AHEAD_MAX && galleryIndex(item) >= 0) _ahead.set(String(item.id), Promise.resolve(bytes))
+      if (_gallery && bytes && (item.size || 0) <= AHEAD_MAX && galleryIndex(item) >= 0) _ahead.set(String(item.id), Promise.resolve(loaded))
       var blob = function (mime) {
         if (direct) { if (dl) { dl.href = directUrl; dl.download = item.name || 'file' } return directUrl }
         var b = new Blob([bytes], { type: mime }); _blobUrl = URL.createObjectURL(b)
@@ -495,6 +497,7 @@
       } else if (TXT.indexOf(ext) >= 0 || (!known && bytes && looksLikeText(bytes))) {
         blob('text/plain')
         var decoded = decodeTextBytes(bytes)
+        decoded.revision = loaded.revision
         decoded.eol = detectEol(decoded.text)
         var text = decoded.text
         body.innerHTML = ''
@@ -810,6 +813,7 @@
       var submittedRevision = editRevision
       saveBtn.disabled = true; setStatus('is-saving', 'Saving…')
       try {
+        if (!encInfo.revision) throw new Error('Missing file revision. Copy your edits before reopening the file.')
         var res = item.is_e2e ? await saveE2E(item, submittedText, ext, encInfo) : await savePlain(item, submittedText, encInfo)
         // The server returns {'error': ...} with a 4xx/5xx and NO success key on
         // every failure path, so `res.success === false` never fired and every
@@ -817,6 +821,8 @@
         // explicit success counts; anything else keeps `dirty` set so the
         // unsaved-changes guard still protects the text in the textarea.
         if (!res || res.success !== true) throw new Error((res && res.error) || 'SAVE FAILED')
+        encInfo.revision = res.revision
+        _ahead.delete(String(item.id))
         // The file changed server-side whatever happens to this preview now.
         if (window.FxPreview && window.FxPreview._onSaved) window.FxPreview._onSaved(item)
         if (!isCurrent(generation)) return
@@ -855,12 +861,12 @@
     var out = null
     try { out = await r.json() } catch (e) {}
     if (!r.ok) return { success: false, error: (out && out.error) || ('SAVE FAILED (HTTP ' + r.status + ')') }
-    if (!out || out.success !== true) return { success: false, error: (out && out.error) || 'SAVE FAILED: UNEXPECTED SERVER RESPONSE' }
+    if (!out || out.success !== true || !/^[a-f0-9]{64}$/.test(out.revision || '')) return { success: false, error: (out && out.error) || 'SAVE FAILED: UNEXPECTED SERVER RESPONSE' }
     return out
   }
 
   async function savePlain (item, content, encInfo) {
-    var r = await fetch('/file/' + item.id + '/save-content', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrf() }, body: encodeTextBytes(content, encInfo) })
+    var r = await fetch('/file/' + item.id + '/save-content', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrf(), 'X-File-Revision': encInfo.revision }, body: encodeTextBytes(content, encInfo) })
     return saveResult(r)
   }
 
@@ -968,7 +974,7 @@
       }
     } catch (e) {}
 
-    var r = await fetch('/file/' + item.id + '/save-content', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrf() }, body: fd })
+    var r = await fetch('/file/' + item.id + '/save-content', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrf(), 'X-File-Revision': encInfo.revision }, body: fd })
     var out = await saveResult(r)
     // Rotate the in-memory key ONLY once the server confirms it stored the new
     // ciphertext — otherwise every later preview/download/thumbnail decrypt in

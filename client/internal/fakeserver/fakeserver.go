@@ -309,7 +309,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 	case p == "/apiv1/sync/capabilities":
 		writeJSON(w, 200, api.Capabilities{Protocol: 1, ChunkSize: s.ChunkSize, SmallUploadMax: s.SmallUploadMax, MaxUpload: 10 << 30,
-			MaxParallelTransfers: 2, PollMinSeconds: 5, MinClientVersion: "0.1.0"})
+			MaxParallelTransfers: 2, PollMinSeconds: 5, GuardedFolderTrash: true, MinClientVersion: "0.1.0"})
 	case p == "/apiv1/sync/cursor":
 		etag := fmt.Sprintf(`"seq-%d"`, s.seq)
 		if r.Header.Get("If-None-Match") == etag {

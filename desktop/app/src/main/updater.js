@@ -14,7 +14,7 @@
 // without it the system asks for the password. When the timer installs on its
 // own, the app notices its files were replaced and asks to restart.
 // A ready update restarts by itself only when nobody would lose anything
-// (canAutoRestart: hidden, minimized, screen locked or the computer idle; not
+// (automatic: hidden, minimized, screen locked or the computer idle; not
 // syncing, nothing in progress on the site) and auto_update is on.
 // The server's GET /api/build names the oldest version its sync API accepts
 // (desktop_min). Below it the update is required: it is checked for and
@@ -70,7 +70,20 @@ function systemctlError(err) {
   return line || err.message;
 }
 
-// opts: { settings, serverOrigin(): string, onChange(state), canAutoRestart(): Promise<bool>,
+// Check live engine work last: a scan or transfer can start while the site
+// answers, before the next status event. An unavailable engine cannot vouch
+// that it's safe to stop. The explicit restart button skips only the idle test.
+async function safeToRestart({ engine, siteBusy, eligible }) {
+  try {
+    if (!eligible() || await siteBusy()) return false;
+    const status = await engine.call('engine.status');
+    return status.active_work === false && status.state !== 'syncing' && eligible();
+  } catch {
+    return false;
+  }
+}
+
+// opts: { settings, serverOrigin(): string, onChange(state), canRestart(automatic): Promise<bool>,
 //         beforeRestart(): Promise, restartFailed() (undoes beforeRestart), relaunch() }
 // state: { supported, kind, state, current, version, progress, error, failed, checked_at, required }
 //   state: idle | checking | current | downloading | available | installing | ready | error
@@ -78,7 +91,7 @@ function systemctlError(err) {
 // Returns { state(), check(), install(), autoCheck() }; install() also restarts into a
 // ready update, autoCheck() is the background check (respects auto_update).
 function startUpdater({
-  settings, serverOrigin, onChange, canAutoRestart, beforeRestart, restartFailed, relaunch,
+  settings, serverOrigin, onChange, canRestart, beforeRestart, restartFailed, relaunch,
 }) {
   const kind = installKind();
   let s = {
@@ -92,15 +105,21 @@ function startUpdater({
 
   let apply = null; // () => void that quits into the new version, once ready
   let restarting = false;
-  const restart = async () => {
+  const automaticEnabled = () => settings.get().auto_update || s.required;
+  const restart = async (automatic = false) => {
     if (!apply || restarting) return;
     restarting = true;
+    if (!(await canRestart(automatic)) || s.state !== 'ready' || !apply || (automatic && !automaticEnabled())) {
+      restarting = false;
+      if (!automatic) onChange(s); // re-enable the toast's Restart now button
+      return;
+    }
     console.log(`[UPDATE] restarting into ${s.version || 'the new version'}`);
     await beforeRestart();
     apply();
   };
-  setInterval(async () => {
-    if (s.state === 'ready' && (settings.get().auto_update || s.required) && await canAutoRestart()) restart();
+  setInterval(() => {
+    if (s.state === 'ready' && automaticEnabled()) restart(true);
   }, RESTART_POLL_MS);
 
   const busy = () => ['checking', 'downloading', 'installing', 'ready'].includes(s.state);
@@ -239,5 +258,5 @@ function startUpdater({
 }
 
 module.exports = {
-  startUpdater, installKind, feedVersion, isNewer, FEED_URL,
+  startUpdater, installKind, feedVersion, isNewer, safeToRestart, FEED_URL,
 };

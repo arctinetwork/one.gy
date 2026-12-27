@@ -42,6 +42,12 @@ def _find_existing_upload_by_key(upload_key, registered_user_id=None, user_id=No
 # column only constrains rows that actually carry it.
 from sqlalchemy.exc import IntegrityError as _IdempotencyIntegrityError
 
+_UPLOAD_KEY_INDEXES = {
+    'uq_file_upload_key_registered': 'file.registered_user_id, file.upload_idempotency_key',
+    'uq_file_upload_key_manager': 'file.manager_cookie_id, file.upload_idempotency_key',
+    'uq_file_upload_key_guest': 'file.user_id, file.upload_idempotency_key',
+}
+
 
 def _release_trashed_upload_idempotency_keys(upload_key, registered_user_id=None,
                                              user_id=None, manager_cookie=None):
@@ -61,12 +67,13 @@ def _release_trashed_upload_idempotency_keys(upload_key, registered_user_id=None
     if registered_user_id:
         scope_conditions.append('registered_user_id = :registered_user_id')
         bind_params['registered_user_id'] = registered_user_id
-    if manager_cookie:
-        scope_conditions.append('(registered_user_id IS NULL AND manager_cookie_id = :manager_cookie)')
-        bind_params['manager_cookie'] = manager_cookie
-    if user_id:
-        scope_conditions.append('(registered_user_id IS NULL AND user_id = :user_id)')
-        bind_params['user_id'] = user_id
+    else:
+        if manager_cookie:
+            scope_conditions.append('(registered_user_id IS NULL AND is_temp_upload = 1 AND manager_cookie_id = :manager_cookie)')
+            bind_params['manager_cookie'] = manager_cookie
+        if user_id:
+            scope_conditions.append('(registered_user_id IS NULL AND is_temp_upload = 1 AND user_id = :user_id)')
+            bind_params['user_id'] = user_id
     if not scope_conditions:
         return 0
     sql = text(
@@ -75,8 +82,8 @@ def _release_trashed_upload_idempotency_keys(upload_key, registered_user_id=None
         'AND (' + ' OR '.join(scope_conditions) + ')'
     )
     try:
+        # Keep the release atomic with the retry, including its final lock checks.
         result = db.session.execute(sql, bind_params)
-        db.session.commit()
     except Exception as e:
         try:
             db.session.rollback()
@@ -208,21 +215,16 @@ def _acquire_finalize_quota_lock(user_id):
     return quota_lock
 
 
-def _cleanup_failed_upload_artifacts(encrypted_filename, file_id, payload_written, thumbnail_written):
-    """Remove payload/thumbnail artifacts left behind by a failed upload.
-
-    AUDIT FIX D15: the upload failure handlers used to run these deletes inside
-    bare `try/except Exception: pass` blocks guarded by `'name' in dir()` string
-    probes, so a written payload silently stayed on disk (and on every replica)
-    with nothing in the log. Failures are logged with [ERROR] and each artifact
-    is gated on an explicit sentinel."""
-    if payload_written and encrypted_filename:
+def _cleanup_failed_upload_artifacts(published, file_id, thumbnail_written):
+    """Only undo links created by this upload, never delete a competing writer's copy."""
+    for dest, identity in published:
         try:
-            if not storage.delete_file(encrypted_filename):
-                print(f'[ERROR] Upload cleanup could not durably delete payload {encrypted_filename}; '
-                      f'left for orphan cleanup')
-        except Exception as e:
-            print(f'[ERROR] Upload cleanup failed to remove payload {encrypted_filename}: {e}')
+            if os.path.samestat(identity, os.lstat(dest)):
+                os.unlink(dest)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print(f'[ERROR] Upload cleanup failed to remove payload {dest}: {e}')
     if thumbnail_written and file_id:
         try:
             delete_thumbnail_from_disk(file_id)
@@ -244,8 +246,8 @@ def _commit_new_upload(file_record, staged_path, owner_id, key_scope,
 
     Returns (outcome, row): ('committed', file_record), ('reused', winner) when
     another request committed the idempotency key first, ('folder_missing',
-    None), ('lock_lost', None) when the upload-key database lock vanished
-    (fail closed: retryable 503) or ('db_error', None). Unless committed, the
+    None), ('lock_lost', None) when the upload-key database lock vanished or
+    unique reservation stayed busy (retryable 503), or ('db_error', None). Unless committed, the
     session is rolled back and nothing this call wrote is left behind, also
     when it raises."""
     file_id = file_record.id
@@ -253,20 +255,44 @@ def _commit_new_upload(file_record, staged_path, owner_id, key_scope,
     upload_key = file_record.upload_idempotency_key
     folder_id = file_record.folder_id
     is_e2e = bool(file_record.is_e2e_encrypted)
-    payload_written = False
+    published = []
     thumbnail_written = False
     lifecycle_lock = _acquire_user_lifecycle_lock(owner_id) if owner_id else None
     try:
-        # AUDIT FIX P0-2/P1-13: add the File row BEFORE store_file so
-        # _mark_replica_synced (called inside store_file) sees the pending row
-        # through the identity map and back-fills the local FileReplica.
-        db.session.add(file_record)
+        # Claim the unique keys before tombstone cleanup can autoflush or storage
+        # can publish anything. The File and its replicas still commit together.
+        desired_code = getattr(file_record, 'short_code', None)
+        if desired_code:
+            file_record.short_code = None
+        for attempt in range(2):
+            db.session.add(file_record)
+            try:
+                db.session.flush()
+                break
+            except _IdempotencyIntegrityError as error:
+                if not upload_key or not _matches_duplicate_key(error, _UPLOAD_KEY_INDEXES):
+                    raise
+                db.session.rollback()
+                winner, action = _resolve_upload_key_unique_conflict(upload_key, **key_scope)
+                if action == 'reused':
+                    return 'reused', winner
+                if action != 'retry' or attempt:
+                    # Another scope can share the guest index. Never return its
+                    # row or keep retrying; use the callers' retryable busy path.
+                    db.session.rollback()
+                    return 'lock_lost', None
+        # AUDIT FIX A20: retry on a short_code uniqueness collision instead of
+        # failing an upload whose payload is already written and encrypted.
+        if desired_code and not _assign_short_code_with_retry(file_record, desired_code):
+            db.session.rollback()
+            return 'lock_lost', None
+
+        # Publish replica metadata in the same transaction as the File row.
         # AUDIT FIX H4: drop any stale tombstone for this key before the row can
         # replicate (belt and braces; Phase B also checks).
         _clear_pending_remote_deletes_for('files', [encrypted_filename, file_id])
         touch_folder(folder_id)
-        payload_written = True  # from here on a payload may exist under encrypted_filename
-        storage.store_file(encrypted_filename, staged_path)
+        storage.store_new_upload(file_record, staged_path, published)
         print(f'[{log_prefix}] Saved file: {encrypted_filename}, content size: {file_record.size} bytes')
         if is_e2e and thumbnail_part and thumbnail_nonce:
             try:
@@ -293,74 +319,45 @@ def _commit_new_upload(file_record, staged_path, owner_id, key_scope,
                     db.session.rollback()
                 except Exception:
                     pass
-                _cleanup_failed_upload_artifacts(encrypted_filename, file_id, payload_written, True)
-                payload_written = thumbnail_written = False
+                _cleanup_failed_upload_artifacts(published, file_id, True)
+                published, thumbnail_written = [], False
                 return 'db_error', None
             except Exception as e:
                 print(f'[{log_prefix}] E2E thumbnail save failed (non-critical): {e}')
 
         if owner_id and not _lock_live_folder_for_placement(folder_id, owner_id):
             db.session.rollback()
-            _cleanup_failed_upload_artifacts(encrypted_filename, file_id, payload_written, thumbnail_written)
-            payload_written = thumbnail_written = False
+            _cleanup_failed_upload_artifacts(published, file_id, thumbnail_written)
+            published, thumbnail_written = [], False
             return 'folder_missing', None
 
         if has_request_context() and not _upload_db_lock_still_held(g.get('upload_key_db_lock')):
             print(f'[ERROR] [{log_prefix}] Upload idempotency database lock lost before commit of {file_id}; '
                   'failing closed with 503')
             db.session.rollback()
-            _cleanup_failed_upload_artifacts(encrypted_filename, file_id, payload_written, thumbnail_written)
-            payload_written = thumbnail_written = False
+            _cleanup_failed_upload_artifacts(published, file_id, thumbnail_written)
+            published, thumbnail_written = [], False
             return 'lock_lost', None
 
-        try:
-            # AUDIT FIX H3: refuse to commit unless the File row is still tracked
-            # by the session (an internal rollback may have expunged it).
-            _file_row_state = inspect(file_record)
-            if not (_file_row_state.pending or _file_row_state.persistent):
-                raise RuntimeError(
-                    f'UPLOAD ABORT: File row {file_id} was expunged from the DB '
-                    'session by an internal rollback before commit; refusing to '
-                    'report success for a row that was never committed'
-                )
-            # AUDIT FIX A20: retry on a short_code uniqueness collision instead of
-            # failing an upload whose payload is already written and encrypted.
-            _commit_with_short_code_retry(file_record)
-        except _IdempotencyIntegrityError as _key_err:
-            # AUDIT FIX M9: the per-owner UNIQUE indexes on upload_idempotency_key
-            # back the flock + GET_LOCK locks. Losing that race is an idempotent
-            # retry: serve the winner's row (or release trashed duplicates and
-            # retry once) instead of failing after the payload was written.
-            if not upload_key or 'upload_idempotency_key' not in str(getattr(_key_err, 'orig', _key_err)).lower():
-                raise
-            db.session.rollback()
-            existing_upload, conflict_action = _resolve_upload_key_unique_conflict(upload_key, **key_scope)
-            if conflict_action == 'retry':
-                print(f'[{log_prefix}] Released trashed duplicate idempotency rows for key {upload_key}; retrying insert')
-                db.session.add(file_record)
-                _clear_pending_remote_deletes_for('files', [encrypted_filename, file_id])
-                touch_folder(folder_id)
-                _commit_with_short_code_retry(file_record)
-            elif conflict_action == 'reused':
-                # This attempt's payload is an orphan: the winner's row owns the key.
-                _cleanup_failed_upload_artifacts(encrypted_filename, file_id, payload_written, thumbnail_written)
-                payload_written = thumbnail_written = False
-                print(f'[{log_prefix}] Reused existing upload for idempotency key (DB unique backstop): {upload_key}')
-                return 'reused', existing_upload
-            else:
-                raise RuntimeError(
-                    f'UPLOAD CONFLICT: idempotency key {upload_key} is held by a live file row '
-                    f'outside this request\'s dedup scope; refusing to create a duplicate'
-                )
+        # AUDIT FIX H3: refuse to commit unless the File row is still tracked
+        # by the session (an internal rollback may have expunged it).
+        _file_row_state = inspect(file_record)
+        if not (_file_row_state.pending or _file_row_state.persistent):
+            raise RuntimeError(
+                f'UPLOAD ABORT: File row {file_id} was expunged from the DB '
+                'session by an internal rollback before commit; refusing to '
+                'report success for a row that was never committed'
+            )
+        db.session.commit()
         # The committed row now owns the payload and thumbnail.
-        payload_written = thumbnail_written = False
+        published, thumbnail_written = [], False
         return 'committed', file_record
     except BaseException:
         try:
             db.session.rollback()
         except Exception:
             pass
-        _cleanup_failed_upload_artifacts(encrypted_filename, file_id, payload_written, thumbnail_written)
+        _cleanup_failed_upload_artifacts(published, file_id, thumbnail_written)
         raise
     finally:
         _release_lifecycle_lock(lifecycle_lock)
@@ -583,30 +580,6 @@ def _reserve_zip_download_slot(file_obj):
     print(f'[ZIP DOWNLOAD] Skipping unavailable file: {file_obj.orig_name} ({error})')
     return None, 'FILE UNAVAILABLE'
 
-def _finalize_zip_download_slots(file_ids, completed):
-    """finalize_reserved_download() for every streamed member, batched: limited
-    members go one by one (burn check); unlimited ones need nothing after a
-    complete stream and one decrement UPDATE per batch after an incomplete one."""
-    for start in range(0, len(file_ids), _ZIP_RESERVE_BATCH):
-        batch = file_ids[start:start + _ZIP_RESERVE_BATCH]
-        try:
-            one_by_one = {fid for (fid,) in db.session.query(File.id).filter(
-                File.id.in_(batch), File.max_downloads > 0).all()}
-            unlimited = [fid for fid in batch if fid not in one_by_one]
-            if not completed and unlimited and db.session.query(File).filter(
-                    File.id.in_(unlimited),
-                    db.func.coalesce(File.download_count, 0) > 0,
-            ).update({"download_count": db.func.coalesce(File.download_count, 0) - 1},
-                     synchronize_session=False):
-                db.session.commit()
-                print(f'[DOWNLOAD] Rolled back incomplete download count for {len(unlimited)} ZIP member(s)')
-        except Exception as e:
-            db.session.rollback()
-            print(f'[DOWNLOAD] Batched ZIP member finalize failed, finalizing one by one: {e}')
-            one_by_one = set(batch)
-        for fid in batch:
-            if fid in one_by_one:
-                finalize_reserved_download(fid, completed)
 
 def _zip_skip_entry(name, reason):
     """Format one line of the in-archive skip manifest."""
@@ -648,13 +621,17 @@ def _zip_stream_deadline_seconds(zip_size):
     return max(_ZIP_STREAM_MIN_SECONDS, int(zip_size or 0) / _ZIP_STREAM_MIN_BYTES_PER_SECOND)
 
 
-def _iter_zip_chunks_with_deadline(chunks, zip_size, log_prefix):
+def _iter_zip_chunks_with_deadline(chunks, zip_size, log_prefix, state):
     deadline = time.monotonic() + _zip_stream_deadline_seconds(zip_size)
-    for chunk in chunks:
+    for fid, chunk in chunks:
         if time.monotonic() > deadline:
             print(f'{log_prefix} ZIP stream too slow (below {_ZIP_STREAM_MIN_BYTES_PER_SECOND} B/s); '
                   'aborting to free its slot')
             raise TimeoutError('ZIP stream deadline exceeded')
+        # A ZIP write can still be buffered when validation or the deadline
+        # fails. Only the first admitted output for this member burns its slot.
+        if fid in state['pending']:
+            state['delivered'].append(state['pending'].pop(fid))
         yield chunk
 
 
@@ -664,7 +641,7 @@ _ZIP_RESERVE_BATCH = 500
 
 def _reserve_unlimited_zip_members(file_ids):
     """One transaction per batch for members without a download limit: lock the
-    rows still unlimited, increment them, read back the positions taken.
+    rows still unlimited, increment them and issue their refund tickets.
     Returns {file_id: reservation}; ids missing from it (a limit appeared, the
     row vanished, the batch failed) go through the per-row reservation."""
     reservations = {}
@@ -673,19 +650,18 @@ def _reserve_unlimited_zip_members(file_ids):
         try:
             locked = [fid for (fid,) in db.session.query(File.id).filter(
                 File.id.in_(batch), File.max_downloads.is_(None)).with_for_update().all()]
-            counts = {}
+            tickets = {}
             if locked:
                 db.session.query(File).filter(File.id.in_(locked)).update(
                     {"download_count": db.func.coalesce(File.download_count, 0) + 1},
                     synchronize_session=False)
-                counts = dict(db.session.query(File.id, File.download_count).filter(File.id.in_(locked)).all())
+                tickets = {fid: _build_download_reservation(fid) for fid in locked}
             db.session.commit()
         except Exception as e:
             db.session.rollback()
             print(f'[ZIP DOWNLOAD] Batched download reservation failed, reserving one by one: {type(e).__name__}: {e}')
             continue
-        for fid in locked:
-            reservations[fid] = {'file_id': fid, 'count': int(counts.get(fid) or 0)}
+        reservations.update(tickets)
     return reservations
 
 
@@ -699,6 +675,7 @@ def _reserve_zip_members(files_to_zip, skipped_names):
         'id': f.id, 'filename': f.filename, 'size': f.size, 'disk_size': f.disk_size,
         'payload_checksum': f.payload_checksum, 'max_downloads': f.max_downloads,
     }, f) for zip_path, f in files_to_zip]
+    snapshots = list({member['id']: (name, member, obj) for name, member, obj in snapshots}.values())
     batched = _reserve_unlimited_zip_members(
         [snap['id'] for _p, snap, _f in snapshots if not snap['max_downloads']])
     reserved = []
@@ -739,20 +716,17 @@ class _ZipStreamSink:
 def _zip_stream_chunks(members, skipped_names, state, log_prefix):
     """Generate a ZIP_STORED archive of server-encrypted members, decrypting each
     straight into its entry. state['pending'] holds reservations not yet started
-    and state['delivered'] the ids whose bytes have begun to stream.
+    and state['delivered'] the tickets whose members have begun to stream.
 
-    A member that fails BEFORE its first byte (payload missing or unreadable, or
-    an integrity failure the decrypt generator detects before its first chunk,
-    which covers every single-chunk member) has its reservation rolled back and
-    is listed in the skip manifest (AUDIT FIX H5). A failure after its first byte
-    aborts the whole stream: the archive never gets its central directory, so a
-    damaged member can never pass as a complete download."""
+    Yield (member id, bytes), or (None, bytes) for the archive footer. Failures
+    before opening an entry are listed in the skip manifest (AUDIT FIX H5).
+    Once an entry is open, abort on error even if its output is still buffered:
+    the archive must never get a central directory for a damaged member."""
     sink = _ZipStreamSink()
     used_names = set()
     with zipfile.ZipFile(sink, 'w', zipfile.ZIP_STORED) as zf:
         for zip_path, member, reservation in members:
             fid = member['id']
-            state['pending'].pop(fid, None)
             try:
                 with app.app_context():
                     # decrypt_file_chunked re-verifies the payload checksum, so a
@@ -781,6 +755,7 @@ def _zip_stream_chunks(members, skipped_names, state, log_prefix):
             if skip_reason:
                 with app.app_context():
                     rollback_reserved_download(fid, reservation)
+                state['pending'].pop(fid, None)
                 skipped_names.append(_zip_skip_entry(zip_path, skip_reason))
                 continue
 
@@ -789,7 +764,6 @@ def _zip_stream_chunks(members, skipped_names, state, log_prefix):
             zinfo.compress_type = zipfile.ZIP_STORED
             zinfo.external_attr = 0o644 << 16
             zinfo.file_size = int(member['size'] or 0)
-            state['delivered'].append(fid)
             try:
                 with zf.open(zinfo, 'w') as dest:
                     if first_chunk is not None:
@@ -797,15 +771,15 @@ def _zip_stream_chunks(members, skipped_names, state, log_prefix):
                     for chunk in chunks:
                         data = sink.take()
                         if data:
-                            yield data
+                            yield fid, data
                         dest.write(chunk)
             except Exception as e:
-                print(f'[ERROR] {log_prefix} Aborting ZIP stream: {entry_name} failed after its first byte: '
+                print(f'[ERROR] {log_prefix} Aborting ZIP stream: {entry_name} failed during streaming: '
                       f'{type(e).__name__}: {e}')
                 raise
             data = sink.take()
             if data:
-                yield data
+                yield fid, data
 
         # AUDIT FIX H5: an archive with zero real files must not end as a clean download.
         if not state['delivered']:
@@ -814,7 +788,7 @@ def _zip_stream_chunks(members, skipped_names, state, log_prefix):
         _write_zip_skip_manifest(zf, skipped_names, used_names)
     data = sink.take()
     if data:
-        yield data
+        yield None, data
 
 
 def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zip_reservation):
@@ -847,10 +821,8 @@ def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zi
             # ended, and even when the slot bookkeeping fails.
             try:
                 # Reserved but never started: nothing of them was sent (AUDIT FIX H3).
-                for fid, reservation in list(state['pending'].items()):
-                    rollback_reserved_download(fid, reservation)
-                file_ids = state['delivered']
-                _finalize_zip_download_slots(file_ids, completed)
+                _settle_zip_reservations(state['pending'].values())
+                _settle_zip_reservations(state['delivered'], delivered=True, completed=completed)
             finally:
                 _release_zip_slot(zip_reservation)
 
@@ -863,7 +835,7 @@ def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zi
 
         response = _build_streaming_response(
             lambda: _iter_zip_chunks_with_deadline(
-                _zip_stream_chunks(members, skipped_names, state, log_prefix), zip_size, log_prefix),
+                _zip_stream_chunks(members, skipped_names, state, log_prefix), zip_size, log_prefix, state),
             'application/zip',
             disposition='attachment',
             filename=zip_filename,
@@ -874,8 +846,7 @@ def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zi
         return response
     finally:
         if not handed_off:
-            for fid, reservation in state['pending'].items():
-                rollback_reserved_download(fid, reservation)
+            _settle_zip_reservations(state['pending'].values())
             _release_zip_slot(zip_reservation)
 
 def _finalize_download_with_temp_cleanup(file_id, cleanup_fn):

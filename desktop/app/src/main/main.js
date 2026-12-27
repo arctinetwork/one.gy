@@ -17,7 +17,9 @@ const { registerIpc } = require('./ipc');
 const { AppTray } = require('./tray');
 const { TrayPopover, isGnomeWayland } = require('./tray-popover');
 const { createNotifier } = require('./notify');
-const { startUpdater } = require('./updater');
+const { startUpdater, safeToRestart } = require('./updater');
+const { siteModeFor } = require('./site-mode');
+const { createPauseController, MAX_PAUSE_MS } = require('./timed-pause');
 const { watchEnvironment } = require('./environment');
 const { SyncStatus, appLocked, throttle } = require('./sync-status');
 const { isSitePath, isLockFreePath, LOCKED_PATH } = require('./site-nav');
@@ -27,9 +29,6 @@ const SITE_STATUS_EVERY_MS = 500; // site-bridge.md: at most 2 updates per secon
 const IDLE_CHECK_MS = 30 * 1000;
 const SITE_DECIDE_MAX_MS = 8000; // load the site anyway when the engine says nothing
 const RESUME_PANELS = new Set(['syncs', 'transfers', 'issues', 'settings', ...SETTINGS_SCREENS]); // also what the tray popover may open
-const MAX_PAUSE_MS = 24 * 60 * 60 * 1000;
-const RESUME_RETRY_MIN_MS = 5 * 1000; // a failed resume at the end of a timed pause retries after this, doubling
-const RESUME_RETRY_MAX_MS = 5 * 60 * 1000;
 const RESIGN_EVERY_MS = 30 * 1000; // device mode: sign a site view that lost its session in again, at most this often
 const UPDATE_IDLE_S = 20 * 60; // a ready update restarts a visible window after this long without input
 // Wayland gives apps no system idle time (always 0, XWayland too), so there the
@@ -140,8 +139,6 @@ function start() {
   const state = {
     quitting: false,
     engineStopped: false,
-    pauseTimer: null,
-    pausedUntil: null,
     blocker: null,
   };
   let lastInput = Date.now();
@@ -199,20 +196,17 @@ function start() {
   // locked: no site page, the lock screen (PIN or password) over an empty view.
   // device: this computer is signed in and unlocked: the site is signed in with
   // a one-use device ticket, so the website never asks for the password.
+  // other: another website origin; load it without the device ticket.
   // plain: not signed in (or no engine): the app's sign-in screen over the
   // site's own sign-in page, which only shows if there is no engine to sign in with.
   let siteMode = null;
   let blindPlain = false; // plain before the engine said anything about the account (slow start, no engine)
   let signingOut = false;
   let lastResign = 0;
-  const siteModeFor = () => {
-    if (appLocked(sync.account)) return 'locked';
-    if (sync.account && sync.account.signed_in && !sync.account.app_locked) return 'device';
-    if (sync.account || sync.engineState === 'missing') return 'plain';
-    return null;
-  };
+  const currentSiteMode = () => siteModeFor(sync, settings.get().server_url);
+  const deviceSite = () => siteMode === 'device' && currentSiteMode() === 'device';
   const applySiteMode = async (force) => {
-    const want = force || siteModeFor();
+    const want = force || currentSiteMode();
     if (!want) return;
     const signedOut = Boolean(sync.account && !sync.account.signed_in);
     if (want === siteMode) {
@@ -242,6 +236,7 @@ function start() {
         return;
       }
       await window.lockSite();
+      if (siteMode !== want) return;
       // In place: a lock never brings a hidden window up or takes the focus.
       window.openPanel({ username: sync.account.username, screen: 'lock', show: false });
       return;
@@ -253,7 +248,9 @@ function start() {
         const at = wasLocked && !window.siteLocked ? window.sitePlace() : null;
         if (!at || !isLockFreePath(at.pathname)) {
           const next = at && at.pathname === LOCKED_PATH ? at.searchParams.get('next') : null;
-          window.unlockSite(await engine.call('account.webSession'), isSitePath(next) ? next : undefined);
+          const ticket = await engine.call('account.webSession');
+          if (!deviceSite()) return;
+          window.unlockSite(ticket, isSitePath(next) ? next : undefined);
         }
         if (wasLocked) window.closePanel(); // else the setup wizard goes on
         if (resumePanel) openPanel(resumePanel);
@@ -263,11 +260,17 @@ function start() {
         return;
       } catch (err) {
         console.error(`[APP] website sign-in with the device failed: ${err.message}`);
+        if (!deviceSite()) return;
       }
     }
     window.siteLocked = false;
     window.recreateSite(true);
     if (wasLocked) window.closePanel();
+    if (want === 'other') {
+      if (resumePanel) openPanel(resumePanel);
+      resumePanel = null;
+      pendingItem = null;
+    }
     // Signed out: sign in once here; the site then follows (device mode).
     if (signedOut) window.openPanel({ username: null, screen: 'signin' });
   };
@@ -283,13 +286,13 @@ function start() {
       else window.openPanel({ username: sync.account.username, screen: 'lock', show: false });
       return;
     }
-    if (!at || at.pathname !== '/login' || siteMode !== 'device' || signingOut || Date.now() - lastResign < RESIGN_EVERY_MS) return;
+    if (!at || at.origin !== settings.get().server_url || at.pathname !== '/login' || !deviceSite() || signingOut || Date.now() - lastResign < RESIGN_EVERY_MS) return;
     lastResign = Date.now();
     const w = parseUrl(wanted);
     const next = w && w.origin === settings.get().server_url && isSitePath(w.pathname + w.search)
       && !['/login', '/desktop/session'].includes(w.pathname) ? w.pathname + w.search : undefined;
     engine.call('account.webSession')
-      .then((ticket) => window.unlockSite(ticket, next))
+      .then((ticket) => { if (deviceSite() && !signingOut) window.unlockSite(ticket, next); })
       .catch((err) => console.error(`[APP] website sign-in with the device failed: ${err.message}`));
   };
   // The site's "Sign out" (site preload). Signed in here, that is signing out
@@ -298,7 +301,7 @@ function start() {
   // 'site': nothing to sign out of here, the site logs itself out.
   const signOut = async () => {
     const a = sync.account;
-    if (!a || !a.signed_in) return 'site';
+    if (!a || !a.signed_in || currentSiteMode() === 'other') return 'site';
     if (signingOut) return 'cancelled';
     signingOut = true; // also one confirmation at a time
     try {
@@ -368,7 +371,7 @@ function start() {
   engine.on('state', (s) => {
     window.send({ type: 'app:engine', data: { state: s } });
     popover.send({ type: 'app:engine', data: { state: s } });
-    if (s === 'connected' && state.pausedUntil && state.pausedUntil <= Date.now()) resumeAll(true);
+    if (s === 'connected' && pauses.until && pauses.until <= Date.now()) pauses.resume(true);
   });
   engine.on('event', (ev) => {
     window.send(ev);
@@ -376,47 +379,17 @@ function start() {
     if (ev.type === 'notify') notify(ev.data);
   });
 
-  // The engine keeps syncs paused across restarts, so the end of a timed
-  // pause is kept in the settings: a restart or a failed resume never turns
-  // it into a pause until resumed (the next engine connect resumes it).
-  const setPausedUntil = (until) => {
-    clearTimeout(state.pauseTimer);
-    state.pausedUntil = until;
-    if (until) state.pauseTimer = setTimeout(() => resumeAll(true), Math.max(0, until - Date.now()));
-    if (settings.get().paused_until !== until) {
-      try { settings.set({ paused_until: until }); } catch (err) { console.error(`[APP] saving the pause failed: ${err.message}`); }
-    }
-    if (tray) tray.update({ pausedUntil: until });
-    if (popover) popover.send({ type: 'app:tray', data: { pausedUntil: until } });
-  };
-  const pauseAll = async (ms) => {
-    try {
-      await engine.call('syncs.pause', {});
-    } catch (err) {
-      console.error(`[APP] pause failed: ${err.message}`);
-      dialog.showErrorBox('Could not pause syncing', err.message);
-      return;
-    }
-    setPausedUntil(ms ? Date.now() + ms : null);
-  };
-  // timed: the end of a timed pause (no dialog; retried with backoff, and on
-  // the next engine connect, until it works or the user resumes or pauses).
-  const resumeAll = async (timed = false, retryMs = RESUME_RETRY_MIN_MS) => {
-    clearTimeout(state.pauseTimer);
-    try {
-      await engine.call('syncs.resume', {});
-    } catch (err) {
-      console.error(`[APP] resume failed: ${err.message}`);
-      if (!timed) {
-        dialog.showErrorBox('Could not resume syncing', err.message);
-        setPausedUntil(state.pausedUntil);
-      } else {
-        state.pauseTimer = setTimeout(() => resumeAll(true, Math.min(retryMs * 2, RESUME_RETRY_MAX_MS)), retryMs);
-      }
-      return;
-    }
-    setPausedUntil(null);
-  };
+  const pauses = createPauseController({
+    engine, settings, account: () => sync.account,
+    changed: (pausedUntil) => {
+      tray.update({ pausedUntil });
+      popover.send({ type: 'app:tray', data: { pausedUntil } });
+    },
+    failed: (action, err) => {
+      console.error(`[APP] ${action} failed: ${err.message}`);
+      dialog.showErrorBox(`Could not ${action} syncing`, err.message);
+    },
+  });
   const upload = async () => {
     if (!sync.authorized()) return;
     const res = await dialog.showOpenDialog({ title: 'Upload to one.gy', properties: ['openFile', 'multiSelections', 'dontAddToRecent'] });
@@ -443,10 +416,10 @@ function start() {
   const openItem = async (item) => {
     if (typeof item !== 'string' || !path.isAbsolute(item)) return;
     window.show();
-    if (siteMode !== 'device') return;
+    if (!deviceSite()) return;
     try {
       const { path: sitePath } = await engine.call('files.webPath', { path: item });
-      if (!isSitePath(sitePath)) return;
+      if (!deviceSite() || !isSitePath(sitePath)) return;
       window.closePanel();
       await window.openSitePath(sitePath);
     } catch (err) {
@@ -531,10 +504,22 @@ function start() {
         window.setUpdate(s);
         window.send({ type: 'app:update', data: s });
       },
-      canAutoRestart: async () => !win.isDestroyed() && !(sync.status && sync.status.state === 'syncing')
-        // 'unknown' (no idle detection on this desktop) is not idle.
-        && (!win.isVisible() || win.isMinimized() || ['idle', 'locked'].includes(powerMonitor.getSystemIdleState(UPDATE_IDLE_S)))
-        && !(await window.siteBusy()),
+      canRestart: async (automatic) => {
+        const safe = await safeToRestart({
+          engine,
+          siteBusy: () => window.siteBusy(),
+          // 'unknown' (no idle detection on this desktop) is not idle.
+          eligible: () => !state.quitting && !win.isDestroyed() && !sync.status?.active_work
+            && (!automatic || !win.isVisible() || win.isMinimized() || ['idle', 'locked'].includes(powerMonitor.getSystemIdleState(UPDATE_IDLE_S))),
+        });
+        if (!safe && !automatic && !state.quitting && !win.isDestroyed()) {
+          dialog.showMessageBox(win, {
+            type: 'info', buttons: ['OK'], title: 'Update ready', message: 'ONE.GY could not confirm it is safe to restart.',
+            detail: 'Finish syncs and transfers, save any work on the website, then try again.',
+          });
+        }
+        return safe;
+      },
       beforeRestart: async () => {
         try {
           fs.writeFileSync(resumeFile, JSON.stringify(window.snapshot()));
@@ -562,14 +547,14 @@ function start() {
     popover = new TrayPopover({
       background: () => BACKGROUND[window.theme],
       state: () => ({
-        theme: window.theme, platform: process.platform, engine: sync.engineState, status: sync.status, pausedUntil: state.pausedUntil,
+        theme: window.theme, platform: process.platform, engine: sync.engineState, status: sync.status, pausedUntil: pauses.until,
       }),
       actions: {
         open: () => window.show(),
         panel: (screen) => openPanel(RESUME_PANELS.has(screen) ? screen : 'syncs'),
         folder: openSyncFolder,
-        pause: (ms) => pauseAll(Number.isSafeInteger(ms) && ms > 0 && ms <= MAX_PAUSE_MS ? ms : null),
-        resume: () => resumeAll(),
+        pause: (ms) => pauses.pause(Number.isSafeInteger(ms) && ms > 0 && ms <= MAX_PAUSE_MS ? ms : null),
+        resume: () => pauses.resume(),
         upload,
         close: () => {},
       },
@@ -585,15 +570,21 @@ function start() {
       showStatus: (bounds) => popover.toggle(bounds),
       lock: lockNow,
       openSync: () => openPanel('syncs'),
-      pauseAll,
-      resumeAll: () => resumeAll(),
+      pauseAll: pauses.pause,
+      resumeAll: () => pauses.resume(),
       upload,
       quit,
     });
-    setPausedUntil(settings.get().paused_until);
+    pauses.restore();
 
     settings.onChange((next, before) => {
-      if (next.server_url !== before.server_url) window.recreateSite();
+      if (next.server_url !== before.server_url) {
+        // Replace the preload origin before any device sign-in on the new site.
+        const mode = currentSiteMode() || 'plain';
+        if (mode === 'device') window.recreateSite(false);
+        siteMode = null;
+        applySiteMode(mode).catch((err) => console.error(`[APP] site mode: ${err.message}`));
+      }
       if (next.theme !== before.theme) window.setTheme();
       if (next.launch_at_login !== before.launch_at_login) applyAutostart(next.launch_at_login);
       if (next.prevent_sleep !== before.prevent_sleep) updatePowerSave();

@@ -282,15 +282,14 @@ def _extras_after_publish(song_id, card, album, had_cover):
         log(f'song {song_id}: extras after publish skipped: {str(e)[:200]}')
 
 
-def _finish_published(job_id, song_id):
+def _finish_published(job, song_id):
     """Mark a published song's job done. Retried, and never routed into
     job_retry: the song is in the library, a retry would only end as duplicate."""
     for attempt in range(3):
         try:
-            job_finish(job_id, 'done', song_id=song_id)
-            return
+            return job_finish(job, 'done', song_id=song_id)
         except Exception as e:
-            log(f'job {job_id}: could not mark done (try {attempt + 1}): {str(e)[:200]}')
+            log(f'job {job["id"]}: could not mark done (try {attempt + 1}): {str(e)[:200]}')
             STOP.wait(2 ** attempt)
 
 
@@ -305,23 +304,23 @@ def acquire(job):
         card, album = build_card(payload)
         set_activity(f'Downloading {card["artist"]["name"]} – {card["title"]}')
         if payload.get('version') in ORIGINAL_VERSIONS and card['version'] not in ORIGINAL_VERSIONS:
-            job_finish(job['id'], 'skipped', code='version_mismatch', detail=f'card says {card["version"]}')
+            job_finish(job, 'skipped', code='version_mismatch', detail=f'card says {card["version"]}')
             return
         request = job['bucket'] == 0
         alignment = ALIGN_POOL.submit(album_alignment, album) if request else None
         preview_fp = preview_fingerprint(card.get('preview'))
         state, song_id = resolve(card, preview_fp)
         if state != 'new':
-            job_finish(job['id'], 'duplicate', song_id=song_id, code=state)
+            job_finish(job, 'duplicate', song_id=song_id, code='worker_exact' if state == 'have' else state)
             return
         # Leases are renewed before each long step; a lost one (reaped) ends the job here.
-        if not job_renew(job['id']):
+        if not job_renew(job):
             return
         video_id, confidence, strict = find_candidate(card, album, deny, alignment.result() if alignment else None)
-        if not job_renew(job['id']):
+        if not job_renew(job):
             return
         audio = download_and_verify(card, video_id, preview_fp, confidence, strict, request)
-        if not job_renew(job['id']):
+        if not job_renew(job):
             return
         if request:
             # A user is waiting: publish with the Deezer cover, the rest follows.
@@ -331,29 +330,33 @@ def acquire(job):
                       'genres': [g['name'] for g in (album.get('genres') or {}).get('data') or []]}
         else:
             extras = gather_extras(card, album)
-            if not job_renew(job['id']):
+        # Extras may have outlived either lease. Hold the job row only for
+        # the local publish so reaping cannot hand it off during that write.
+        with app.app_context():
+            if _locked_lease(job) is None:
                 return
-        song_id = lib_publish(card, album, audio, extras)
-        _finish_published(job['id'], song_id)
+            song_id = lib_publish(card, album, audio, extras)
+        if not _finish_published(job, song_id):
+            return
         ber = f'{audio["fp_ber"]:.3f}' if audio['fp_ber'] is not None else 'n/a'
         log(f'added {card["artist"]["name"]} - {card["title"]} (P{job["bucket"]}, {audio["codec"]} '
             f'{audio["bitrate"] // 1000} kbps, BER {ber})')
         if request:
             _extras_after_publish(song_id, card, album, had_cover)
     except SourcePaused as e:
-        job_park(job['id'], resume_at(e))
+        job_park(job, resume_at(e))
     except Duplicate as e:
-        job_finish(job['id'], 'duplicate', song_id=e.song_id, code='have')
+        job_finish(job, 'duplicate', song_id=e.song_id, code='worker_exact')
     except AcquireError as e:
         if e.code in ('fp_mismatch', 'duration_mismatch', 'upload_rejected') and video_id:
             payload['deny'] = sorted(deny | {video_id})
-        job_retry(job['id'], job['attempts'], e.code, e.detail, payload)
+        job_retry(job, e.code, e.detail, payload)
     except SourceError as e:
-        job_retry(job['id'], job['attempts'], 'source_error', str(e))
+        job_retry(job, 'source_error', str(e))
     except Exception as e:
         import traceback
         log(f'job {job["id"]} crashed: {traceback.format_exc(limit=5)}')
-        job_retry(job['id'], job['attempts'], 'internal', repr(e))
+        job_retry(job, 'internal', repr(e))
     finally:
         if audio:
             shutil.rmtree(audio['work'], ignore_errors=True)

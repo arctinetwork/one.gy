@@ -316,7 +316,17 @@ func (x *Executor) trashRemote(ctx context.Context, j *job) error {
 			if ierr != nil {
 				return ierr
 			}
-			n, err = c.TrashFolder(ctx, id, seq)
+			if o.RemoteSubtree == "" {
+				return ErrSuperseded // pre-guard journals need a fresh plan
+			}
+			caps, cerr := x.env.Caps(ctx)
+			if cerr != nil {
+				return cerr
+			}
+			if caps == nil || !caps.GuardedFolderTrash {
+				return issuef("version_unavailable", o.Path, "The server cannot check folder contents before deletion. No folder was deleted.", "retry")
+			}
+			n, err = c.TrashFolderChecked(ctx, id, o.RemoteSeq, o.RemoteSubtree)
 		} else {
 			if o.RemoteID == "" {
 				return errors.New("no one.gy file id")

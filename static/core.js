@@ -105,28 +105,6 @@
     // data-none: the server has no banner live and no one-shot trigger waiting (_nav.html).
     if (!host || !window.fetch || host.hasAttribute('data-none')) return
 
-    var SS_KEY = 'onegy_notif_dismissed_session'
-    var LS_KEY = 'onegy_notif_dismissed_always'
-
-    function readIds (storage, key) {
-      try {
-        var v = JSON.parse(storage.getItem(key) || '[]')
-        return Array.isArray(v) ? v : []
-      } catch (e) { return [] }
-    }
-    function addId (storage, key, id) {
-      var ids = readIds(storage, key)
-      if (ids.indexOf(id) < 0) {
-        ids.push(id)
-        try { storage.setItem(key, JSON.stringify(ids)) } catch (e) {}
-      }
-    }
-    function rememberDismiss (n) {
-      if (!n || n.id == null) return
-      if ((n.display_trigger || 'always') === 'always') addId(localStorage, LS_KEY, n.id)
-      else addId(sessionStorage, SS_KEY, n.id)
-    }
-
     function esc (s) {
       return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
         return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
@@ -148,41 +126,56 @@
       var m = document.querySelector('meta[name="csrf-token"]')
       return m ? m.getAttribute('content') : ''
     }
-    function drop (bar) {
-      if (bar && bar.parentNode) bar.parentNode.removeChild(bar)
-    }
-
     function render (list) {
-      var sessionDismissed = readIds(sessionStorage, SS_KEY)
-      var alwaysDismissed = readIds(localStorage, LS_KEY)
+      // The server scopes dismissals to the current account or login, not this browser.
       list.forEach(function (n) {
         if (!n || n.id == null || !n.message) return
-        var trigger = n.display_trigger || 'always'
-        if (trigger === 'always' && alwaysDismissed.indexOf(n.id) >= 0) return
-        if (trigger !== 'always' && sessionDismissed.indexOf(n.id) >= 0) return
+        var expires = Date.parse(n.expires_at)
+        if (expires <= Date.now()) return
         var bar = document.createElement('div')
+        var autoTimer, expiryTimer
+        function drop () {
+          clearTimeout(autoTimer)
+          clearTimeout(expiryTimer)
+          if (bar.parentNode) bar.parentNode.removeChild(bar)
+        }
+        function expire () {
+          var left = expires - Date.now()
+          if (left <= 0) drop()
+          else expiryTimer = setTimeout(expire, Math.min(left, 2147483647))
+        }
         bar.className = 'rd-notif'
         var bg = safeColor(n.bg_color)
         if (bg) { bar.style.background = bg; bar.style.color = fgFor(bg) }
         bar.innerHTML = '<div class="rd-notif-inner">' +
           '<div class="rd-notif-copy">' +
-            '<p class="rd-notif-msg">' + esc(n.message) + '</p>' +
+            '<p class="rd-notif-msg">' + (n.title ? '<strong>' + esc(n.title) + ':</strong> ' : '') + esc(n.message) + '</p>' +
           '</div>' +
           '<button class="rd-notif-x" type="button" aria-label="Dismiss notification">&times;</button>' +
         '</div>'
-        bar.querySelector('.rd-notif-x').addEventListener('click', function () {
-          rememberDismiss(n)
-          drop(bar)
+        var button = bar.querySelector('.rd-notif-x')
+        button.addEventListener('click', function () {
+          if (button.disabled) return
+          button.disabled = true
+          clearTimeout(autoTimer)
           fetch('/api/notifications/' + encodeURIComponent(n.id) + '/dismiss', {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrfToken() }
-          }).catch(function () {})
+          }).then(function (r) { return r.ok ? r.json() : null })
+            .then(function (data) {
+              if (!data || data.success !== true) throw new Error('Dismissal failed')
+              drop()
+            }).catch(function () {
+              button.disabled = false
+              if (bar.parentNode && window.showToast) window.showToast('Could not dismiss notification. Try again.', 'error')
+            })
         })
         host.appendChild(bar)
         fitCopy(bar.querySelector('.rd-notif-copy'))
         var secs = parseInt(n.dismiss_seconds, 10)
-        if (n.auto_dismiss && isFinite(secs) && secs > 0) setTimeout(function () { drop(bar) }, secs * 1000)
+        if (n.auto_dismiss && isFinite(secs) && secs > 0) autoTimer = setTimeout(drop, secs * 1000)
+        if (isFinite(expires)) expire()
       })
     }
 
@@ -489,7 +482,10 @@
     function reload () {
       fetchBuild().then(function (d) {
         if (!d || !d.build) return
-        if (d.build !== meta.content) { keepPlace(); (shell ? window.top : window).location.reload(); return }
+        if (d.build !== meta.content) {
+          if (busy()) { showNotice(); return }
+          keepPlace(); (shell ? window.top : window).location.reload(); return
+        }
         clearInterval(tick)
         if (toast) toast.remove()
         ready = seen = toast = null

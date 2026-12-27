@@ -104,7 +104,13 @@ def _sync_parse_spec(data):
     _wrap, error = _sync_folder_link_wrap(data)
     if error:
         return None, error
+    require_version = data.get('require_version', False)
+    if require_version is not False and require_version is not True and require_version not in ('true', 'false'):
+        return None, _sync_error(400, 'bad_request', 'require_version must be boolean', field='require_version')
     spec = {key: data.get(key) or None for key in _SYNC_META_KEYS}
+    spec['require_version'] = require_version is True or require_version == 'true'
+    if spec['require_version'] and not data.get('replace_file_id'):
+        return None, _sync_error(400, 'bad_request', 'require_version requires a replace', field='require_version')
     spec.update(upload_id=upload_id, mode=mode, folder_id=folder_id or None,
                 replace_file_id=data.get('replace_file_id') or None,
                 base_content_version=base_version, file_id=data.get('file_id') or None)
@@ -315,7 +321,7 @@ def _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
                                               log_prefix='SYNC-UPLOAD')
         except _IdempotencyIntegrityError as e:
             # A concurrent upload took the proposed file_id after the check above.
-            if 'primary' not in str(getattr(e, 'orig', e)).lower():
+            if not _matches_duplicate_key(e, {'primary': 'file.id'}):
                 raise
             return _sync_error(409, 'conflict', 'file_id is already taken', field='file_id'), None
     finally:
@@ -355,10 +361,15 @@ def _sync_replace_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce
         error = _sync_replace_error(file, spec)
         if error:
             return error, None
+        if _staged_rewrite_pending(file):
+            return _sync_busy(_REWRITE_PENDING_ERROR), None
         delta = disk_size - _quota_bytes_for_file(file)
         if delta > 0 and not db.session.get(User, uid).has_storage_available(delta):
             return _sync_error(413, 'quota_exceeded', 'Storage limit exceeded'), None
-        version = _snapshot_file_version(file, disk_size)
+        required = spec.get('require_version', False)
+        version = _snapshot_file_version(file, disk_size, required=required)
+        if required and version is None:
+            return _sync_error(409, 'version_unavailable', 'Cannot preserve the current version; file unchanged'), None
         filename = file.filename
         try:
             storage.store_file_staged(filename, payload_path)
@@ -393,7 +404,8 @@ def _sync_replace_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce
             storage.rollback_staged_file(filename)
             _file_version_discard(version)
             raise
-        _finish_committed_rewrite(filename, file_id, version, 'SYNC REPLACE')
+        if not _finish_committed_rewrite(filename, file_id, version, 'SYNC REPLACE'):
+            return _sync_busy(_REWRITE_PENDING_ERROR), None
         _sync_publish_replaced_thumbnail(file, thumbnail_part, thumbnail_nonce)
     finally:
         _release_lifecycle_lock(lifecycle_lock)
@@ -551,6 +563,8 @@ def _sync_committed_session_response(session):
     file = _sync_load_owned_file(session.committed_file_id) if session.committed_file_id else None
     if not file:
         return _sync_error(404, 'not_found', 'The uploaded file no longer exists')
+    if session.replace_file_id and _staged_rewrite_pending(file):
+        return _sync_busy(_REWRITE_PENDING_ERROR)
     return _sync_existing_response(file)
 
 
@@ -634,6 +648,8 @@ def apiv1_sync_upload_session_create():
             if session.state == 'committed':
                 return _sync_committed_session_response(session)
             if _sync_session_open(session):
+                if spec['require_version'] and not _sync_session_spec(session).get('require_version'):
+                    return _sync_error(409, 'version_unavailable', 'Existing session does not require versioning')
                 return jsonify(_sync_session_json(session))
             # Aborted or expired: start over under the same upload_id.
             stale_id = session.id
@@ -666,7 +682,7 @@ def apiv1_sync_upload_session_create():
                 file_id=spec['file_id'] or str(uuid.uuid4()), folder_id=spec['folder_id'],
                 replace_file_id=spec['replace_file_id'], base_content_version=spec['base_content_version'],
                 mode=spec['mode'], chunk_count=chunk_count, cipher_size=cipher_size, cipher_sha256=cipher_sha256,
-                header_b64=header_b64, meta_json=json.dumps({key: spec[key] for key in _SYNC_META_KEYS}),
+                header_b64=header_b64, meta_json=json.dumps({key: spec[key] for key in (*_SYNC_META_KEYS, 'require_version')}),
                 parts_received='[]', expires_at=_sync_session_expiry(), state='open')
             db.session.add(session)
             db.session.commit()

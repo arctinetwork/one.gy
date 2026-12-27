@@ -30,7 +30,7 @@ def _storage_nodes_json():
                 'region': config.get('region', 'us-east-1'),
                 'prefix': config.get('prefix', ''),
             }
-        elif node.node_type == 'local':
+        elif node.node_type in ('local', 'disk'):
             safe_config = {'path': config.get('path', '')}
 
         result.append({
@@ -139,9 +139,24 @@ def _storage_node_has_placed_replicas(node_id):
         db.session.query(model.id).filter(
             model.node_id == node_id,
             model.status.in_(('synced', 'syncing')),
-        ).first() is not None
+        ).with_for_update(read=True).first() is not None
         for model in (FileReplica, NoteReplica, ThumbnailReplica)
     )
+
+def _storage_node_has_pending_deletes(node_id):
+    # Use a current read under the node lock, not an earlier request snapshot.
+    # Parked and disabled targets still need the original location. Legacy or
+    # malformed target lists mean all remote nodes, just as in the worker.
+    rows = db.session.query(PendingRemoteDelete.target_node_ids,
+                            PendingRemoteDelete.deleted_node_ids).with_for_update(read=True)
+    for targets_json, deleted_json in rows:
+        targets = storage._decode_pending_remote_delete_node_ids(targets_json)
+        if targets and node_id not in targets:
+            continue
+        deleted = storage._decode_pending_remote_delete_node_ids(deleted_json)
+        if not deleted or node_id not in deleted:
+            return True
+    return False
 
 @app.route('/admin/api/storage/nodes', methods=['POST'])
 @limiter.limit(admin_rate_limit)
@@ -296,7 +311,10 @@ def admin_api_storage_nodes_update(node_id):
     if 'config' in data:
         # Merge with existing config (so secrets don't need to be resent)
         existing_config = node.get_config()
-        old_location = _storage_node_location(node.node_type, existing_config)
+        # Backend paths and S3 prefixes preserve whitespace, unlike the
+        # normalized location used to check for overlapping nodes.
+        old_location = {key: existing_config.get(key, default)
+                        for key, default in _STORAGE_NODE_LOCATION_KEYS.get(node.node_type, ())}
         new_config = data.get('config') or {}
         if not isinstance(new_config, dict):
             return jsonify({'error': 'INVALID NODE CONFIG'}), 400
@@ -349,11 +367,12 @@ def admin_api_storage_nodes_update(node_id):
         # pointed, so moving N would leave them claiming copies that the new
         # location does not have (read failover, removal safety and cache-mode
         # local purge all trust them). Refuse instead of guessing.
-        if (_storage_node_location(node.node_type, existing_config) != old_location
-                and _storage_node_has_placed_replicas(node.id)):
-            print(f'[ADMIN] Rejected location change for storage node {node_id}: it still holds synced replicas')
-            return jsonify({'error': 'CANNOT CHANGE THE LOCATION (HOST, PORT, PATH, ENDPOINT, BUCKET OR PREFIX) OF A NODE THAT HOLDS SYNCED DATA. ADD A NEW NODE INSTEAD'}), 409
-        if _storage_node_location(node.node_type, existing_config) != old_location:
+        if any(existing_config.get(key, old) != old for key, old in old_location.items()):
+            if _storage_node_has_placed_replicas(node.id):
+                print(f'[ADMIN] Rejected location change for storage node {node_id}: it still holds synced replicas')
+                return jsonify({'error': 'CANNOT CHANGE THE LOCATION (HOST, PORT, PATH, ENDPOINT, BUCKET OR PREFIX) OF A NODE THAT HOLDS SYNCED DATA. ADD A NEW NODE INSTEAD'}), 409
+            if _storage_node_has_pending_deletes(node.id):
+                return jsonify({'error': 'CANNOT CHANGE NODE LOCATION WHILE REMOTE DELETES ARE PENDING. FINISH THEM OR ADD A NEW NODE INSTEAD'}), 409
             _alias_of = _storage_node_location_conflict(node.node_type, existing_config, exclude_node_id=node.id)
             if _alias_of:
                 print(f'[ADMIN] Rejected location change for storage node {node_id}: overlaps node {_alias_of!r}')
@@ -472,7 +491,7 @@ def _storage_node_disk_json(node, tracked):
             'temp_thumb_bytes': tracked.get('temp_thumb_bytes', 0),
         }
     }
-    if node.node_type in ('local', 'ssh'):
+    if node.node_type in ('local', 'disk', 'ssh'):
         result = storage.get_node_disk_usage(node.id)
         if result and result.get('data'):
             payload['cached_at'] = result.get('cached_at')
@@ -757,9 +776,9 @@ def admin_api_replication_workers_set():
         print(f'[ADMIN] Failed to set replication workers: {e}')
         return jsonify({'error': 'FAILED TO UPDATE SETTING'}), 500
 
-def _purge_local_background(app_ref, storage_ref, run_id):
-    """Background thread: purge local copies with progress tracking."""
-    with app_ref.app_context():
+def _purge_local_background(app_ref, storage_ref, run_id, run_lock):
+    """Hold the run lock through the last progress write, even on failure."""
+    with run_lock, app_ref.app_context():
         def on_progress(phase, current, total, results):
             _write_purge_progress({
                 'status': 'running',
@@ -776,7 +795,7 @@ def _purge_local_background(app_ref, storage_ref, run_id):
                 'updated_at': time.time()
             }, run_id=run_id)
         try:
-            result = storage_ref.purge_local_copies(progress_callback=on_progress)
+            result = storage_ref.purge_local_copies(progress_callback=on_progress, run_lock=run_lock)
             if 'error' in result:
                 _write_purge_progress(
                     {'status': 'error', 'error': result['error'], 'updated_at': time.time()},
@@ -806,9 +825,16 @@ def _purge_local_background(app_ref, storage_ref, run_id):
 @limiter.limit(admin_rate_limit)
 @admin_required
 def admin_api_storage_purge_local():
-    """Start a background purge of local copies that are synced to at least one remote node."""
+    """Reclaim verified relay/cache copies, never an enabled local replica."""
     start_lock = _acquire_purge_start_lock()
+    run_lock = None
     try:
+        placement_error = storage._purge_placement_error()
+        if placement_error:
+            return jsonify({'error': placement_error}), 409
+        run_lock = storage._acquire_purge_run_lock()
+        if run_lock is None:
+            return jsonify({'error': 'PURGE ALREADY IN PROGRESS'}), 409
         progress = _read_purge_progress()
         if progress.get('status') == 'running':
             # Allow restart if stale (no update in 2 minutes)
@@ -826,10 +852,11 @@ def admin_api_storage_purge_local():
         }
         if not _write_purge_progress(initial_state, lock_held=True):
             return jsonify({'error': 'FAILED TO INITIALIZE PURGE'}), 500
-        t = threading.Thread(
-            target=_purge_local_background, args=(app, storage, run_id), daemon=True)
         try:
+            t = threading.Thread(
+                target=_purge_local_background, args=(app, storage, run_id, run_lock), daemon=True)
             t.start()
+            run_lock = None  # Ownership transferred to the background thread.
         except Exception as e:
             _write_purge_progress({
                 'status': 'error', 'error': str(e), 'updated_at': time.time()
@@ -837,6 +864,7 @@ def admin_api_storage_purge_local():
             print(f'[ADMIN] Failed to start background local purge: {e}')
             return jsonify({'error': 'FAILED TO START PURGE'}), 500
     finally:
+        _release_scoped_lock(run_lock)
         _release_scoped_lock(start_lock)
     storage.invalidate_tracked_storage_breakdowns()
     print(f'[ADMIN] Started background local purge')
@@ -854,15 +882,20 @@ def admin_api_storage_purge_local_progress():
             if not _clear_purge_progress(run_id=progress.get('run_id')):
                 return jsonify(_read_purge_progress())
             return jsonify({'status': 'idle'})
-    # Detect stale running state (no update in 2 minutes = thread died)
-    if progress.get('status') == 'running':
-        if time.time() - progress.get('updated_at', 0) > 120:
-            updated = _write_purge_progress(
-                {'status': 'error', 'error': 'PURGE TIMED OUT (WORKER MAY HAVE RESTARTED)', 'updated_at': time.time()},
-                run_id=progress.get('run_id'))
-            if not updated:
-                return jsonify(_read_purge_progress())
-            return jsonify({'status': 'error', 'error': 'PURGE TIMED OUT (WORKER MAY HAVE RESTARTED)'})
+    # A live worker may be hashing a single large object for minutes. Only
+    # declare a timeout if the run lock is free and progress is still stale.
+    if progress.get('status') == 'running' and time.time() - progress.get('updated_at', 0) > 120:
+        run_lock = storage._acquire_purge_run_lock()
+        if run_lock is not None:
+            try:
+                progress = _read_purge_progress()
+                if progress.get('status') == 'running' and time.time() - progress.get('updated_at', 0) > 120:
+                    _write_purge_progress(
+                        {'status': 'error', 'error': 'PURGE TIMED OUT (WORKER MAY HAVE RESTARTED)', 'updated_at': time.time()},
+                        run_id=progress.get('run_id'))
+                    progress = _read_purge_progress()
+            finally:
+                _release_scoped_lock(run_lock)
     return jsonify(progress)
 
 @app.route('/admin/api/music/rescan', methods=['POST'])

@@ -17,7 +17,7 @@
     var link = /^#n=([\w-]{1,64})$/.exec(location.hash)
     var view = link ? 'all' : localStorage.getItem('onegy_notes_view') || 'all', open = link ? link[1] : localStorage.getItem('onegy_notes_open')
     if (!/^(all|unfiled|trash|\d+)$/.test(view)) view = 'all'
-    var list = '/notes/api/notes' + (view === 'trash' ? '?trash=true' : view === 'unfiled' ? '?notebook_id=unfiled' : view !== 'all' ? '?notebook_id=' + view : '')
+    var list = view === 'trash' ? '/notes/api/trash' : '/notes/api/notes' + (view === 'unfiled' ? '?notebook_id=unfiled' : view !== 'all' ? '?notebook_id=' + view : '')
     var pre = { '/notes/api/notebooks': get('/notes/api/notebooks') }
     pre[list] = get(list)
     if (open) pre['/notes/api/notes/' + encodeURIComponent(open)] = get('/notes/api/notes/' + encodeURIComponent(open))

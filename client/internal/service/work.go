@@ -373,9 +373,7 @@ func (s *Service) syncsClearDebris(ctx context.Context, params json.RawMessage) 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.db.TakeDebris(ctx, in.ID, time.Now().Add(time.Minute)); err != nil {
-		return nil, err
-	}
+	cutoff := time.Now()
 	// Only a real .onegy folder: never follow a link out of the sync root.
 	dir := filepath.Join(root, ".onegy")
 	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
@@ -384,7 +382,8 @@ func (s *Service) syncsClearDebris(ctx context.Context, params json.RawMessage) 
 	if err := os.RemoveAll(filepath.Join(dir, "debris")); err != nil {
 		return nil, err
 	}
-	return struct{}{}, nil
+	_, err = s.db.TakeDebris(ctx, in.ID, cutoff)
+	return struct{}{}, err
 }
 
 // engineClearCaches drops the unwrapped keys, the capabilities and the

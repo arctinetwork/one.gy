@@ -129,10 +129,18 @@ def cleanup_expired_files():
     # AUDIT FIX: an exhausted row whose burn stamp failed in the stream finalizer
     # is stamped here; the grace and in-use check below still cover its stream.
     try:
+        # An abandoned ZIP may already have streamed bytes. Expire its refund
+        # rights conservatively, never before the longest ZIP deadline plus grace.
+        cutoff = now - DOWNLOAD_LIMIT_DELETE_GRACE - timedelta(seconds=_zip_stream_deadline_seconds(_ZIP_DOWNLOAD_MAX_BYTES))
+        stale = [token for token, in db.session.query(ZipDownloadReservation.id).filter(
+            ZipDownloadReservation.created_at < cutoff).order_by(ZipDownloadReservation.created_at).limit(CLEANUP_DELETE_BATCH_SIZE)]
+        if stale:
+            ZipDownloadReservation.query.filter(ZipDownloadReservation.id.in_(stale)).delete(synchronize_session=False)
         restamped = db.session.query(File).filter(
             File.pending_delete_at.is_(None),
             File.max_downloads.isnot(None),
             db.func.coalesce(File.download_count, 0) >= File.max_downloads,
+            _no_zip_reservations(),
         ).update({'pending_delete_at': now}, synchronize_session=False)
         db.session.commit()
         if restamped:

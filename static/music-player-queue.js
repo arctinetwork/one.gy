@@ -5,8 +5,9 @@
   const { AUDIO_EXTS, audio, _applyOutputVolume, _applyCrossfadeVolumes, _jsonHeaders, _lsGet, _lsSet } = mp
 
   let _crossfadeTimer = null
+  let _crossfadeTrack = null
   let _autoplayOn = _lsGet('mp_autoplay') !== '0'  // the switch as last known here (the server keeps the setting)
-  let _autoplayPrefLoaded = false   // fetched once per page view, when the queue panel first opens
+  let _autoplayPrefLoaded = false   // fetched once per page view, on library playback or queue open
   let _autoplaySeq = 0              // bumped on every toggle: answers sent before it do not override it
   let _autoplaySaving = false
 
@@ -279,9 +280,7 @@
   }
 
   function _canAutoQueueSuggested() {
-    // Like Spotify: the queue plays out, then suggestions follow (unless the
-    // user turned Autoplay off: the suggest call then ends the queue)
-    return mp._context === 'music-library'
+    return mp._context === 'music-library' && _autoplayOn
   }
 
   // ─── Autoplay switch (queue panel) ──────────────────────────────────────
@@ -293,7 +292,11 @@
     var sw = document.getElementById('mpAutoplay')
     if (sw) sw.checked = on
     mp._suggestApiUnavailable = !on
-    if (on) {
+    if (!on) {
+      // An old reply must not append songs, even after a quick off/on.
+      mp._autoQueuePromise = null
+      mp._autoQueueLoading = false
+    } else {
       mp._autoQueueFailures = 0
       mp._autoQueueRetryAt = 0
     }
@@ -338,7 +341,7 @@
     })
   }
 
-  // The server's setting, the first time the queue panel opens in this page view
+  // Refresh the server's settings once per page view.
   function _loadAutoplayPref() {
     if (_autoplayPrefLoaded) return
     _autoplayPrefLoaded = true
@@ -349,7 +352,9 @@
         return r.json()
       })
       .then(function(data) {
-        if (seq === _autoplaySeq && typeof data.autoplay === 'boolean' && data.autoplay !== _autoplayOn) _applyAutoplay(data.autoplay)
+        if (seq !== _autoplaySeq) return
+        if (typeof data.autoplay === 'boolean' && data.autoplay !== _autoplayOn) _applyAutoplay(data.autoplay)
+        if ('private_until' in data) mp._listenPrivacy(data.private_until)
       })
       .catch(function() {})
   }
@@ -425,7 +430,9 @@
     mp._autoQueueLoading = true
 
     var basePlaylist = mp.playlist  // replaced (not mutated) when another playlist opens
-    var autoplaySeq = _autoplaySeq
+    function current() {
+      return mp._autoQueuePromise === pending && mp.playlist === basePlaylist && _canAutoQueueSuggested()
+    }
     // Build exclude list from current playlist (avoid repeats)
     var excludeIds = mp.playlist.map(function(t) { return t.id })
 
@@ -444,7 +451,7 @@
     if (seedArtists.length > 0) body.seed_artists = seedArtists
     if (excludeIds.length > 0) body.exclude = excludeIds
 
-    mp._autoQueuePromise = fetch('/music/api/suggest', {
+    var pending = fetch('/music/api/suggest', {
       method: 'POST',
       credentials: 'same-origin',
       headers: _jsonHeaders(),
@@ -453,22 +460,19 @@
     .then(function(r) {
       if (r.status === 401 || r.status === 403) {
         // Music library unavailable (not logged in or disabled) -- stop retrying
-        mp._suggestApiUnavailable = true
+        if (current()) mp._suggestApiUnavailable = true
         return null
       }
       if (!r.ok) throw new Error('suggest failed: ' + r.status)
       return r.json()
     })
     .then(function(data) {
-      mp._autoQueueLoading = false
-      mp._autoQueuePromise = null
-      if (!data) return false  // API was unavailable
+      if (!current() || !data) return false
       if (data.autoplay === false) {
         // The user turned Autoplay off (maybe on another device): this queue ends
-        if (autoplaySeq === _autoplaySeq && mp.playlist === basePlaylist) _applyAutoplay(false)
+        _applyAutoplay(false)
         return false
       }
-      if (mp.playlist !== basePlaylist) return false  // a different playlist is playing now
       if (!data.songs || !data.songs.length) throw new Error('no suggestions')
       mp._autoQueueFailures = 0
 
@@ -514,15 +518,20 @@
       return true
     })
     .catch(function() {
-      mp._autoQueueLoading = false
-      mp._autoQueuePromise = null
+      if (!current()) return false
       // Back off (2 s, 4 s, ... 60 s) instead of retrying on every caller.
       mp._autoQueueFailures++
       mp._autoQueueRetryAt = Date.now() + Math.min(60000, 1000 * Math.pow(2, mp._autoQueueFailures))
       return false
     })
 
-    return mp._autoQueuePromise
+    mp._autoQueuePromise = pending
+    pending.then(function() {
+      if (mp._autoQueuePromise !== pending) return
+      mp._autoQueueLoading = false
+      mp._autoQueuePromise = null
+    })
+    return pending
   }
 
   // ─── Crossfade (autoplay transitions only) ────────────────────
@@ -548,7 +557,8 @@
     if (!nextTrack || !nextTrack.sourceUrl) return _cancelCrossfade()
 
     // Create a second audio element for the incoming track
-    mp._crossfadeAudio = new Audio()
+    _crossfadeTrack = nextTrack
+    var incoming = mp._crossfadeAudio = new Audio()
     mp._crossfadeAudio.preload = 'auto'
     mp._crossfadeAudio.volume = 0
     mp._crossfadeAudio.src = nextTrack.sourceUrl
@@ -557,8 +567,8 @@
     // (skip for now -- visualizer stays on main audio)
 
     mp._resumeAudioContext()
-    mp._crossfadeAudio.play().catch(function() {
-      _cancelCrossfade()
+    incoming.play().catch(function() {
+      if (mp._crossfadeAudio === incoming) _cancelCrossfade()
     })
 
     // Animate the crossfade over ~5 seconds (50 steps, 100ms each)
@@ -587,18 +597,18 @@
       return
     }
 
-    // Advance to the next track index
-    if (mp.shuffleMode) {
-      mp.shufflePos++
-      if (mp.shufflePos < mp.shuffleOrder.length) {
-        mp.currentIndex = mp.shuffleOrder[mp.shufflePos]
-      }
-    } else {
-      mp.currentIndex = mp.currentIndex + 1
-    }
+    // The side element belongs to a specific queue entry. Never publish a
+    // different title/listen if the order changed while it was fading in.
+    var nextIdx = mp.shuffleMode ? mp.shuffleOrder[mp.shufflePos + 1] : mp.currentIndex + 1
+    if (!_crossfadeTrack || mp.playlist[nextIdx] !== _crossfadeTrack) return _cancelCrossfade()
+    var track = _crossfadeTrack
+    _crossfadeTrack = null
+    if (mp.shuffleMode) mp.shufflePos++
+    mp.currentIndex = nextIdx
+    var loadSeq = ++mp._loadSeq
     // The outgoing play ends here (crossfaded out: done); the incoming one
     // began on the side element and keeps what was heard there.
-    mp._listenStart('autoplay', mp.playlist[mp.currentIndex], mp._crossfadeAudio.currentTime * 1000)
+    mp._listenStart('autoplay', track, mp._crossfadeAudio.currentTime * 1000)
 
     // Swap: take over from crossfade audio
     audio.pause()
@@ -612,8 +622,7 @@
     audio.play().catch(function(err) {
       console.warn('[MUSIC PLAYER] Crossfade finalize play failed:', err.message)
       // Fallback: try loading the track cleanly
-      var track = mp.playlist[mp.currentIndex]
-      if (track) {
+      if (loadSeq === mp._loadSeq && track === mp.playlist[mp.currentIndex]) {
         audio.src = track.sourceUrl
         audio.play().catch(function() {})
       }
@@ -627,23 +636,22 @@
     mp._crossfadeProgress = 0
 
     // Update UI for the new track
-    var track = mp.playlist[mp.currentIndex]
-    if (track) {
-      mp._setTitle(track.name)
-      mp._updatePlayButton()
-      mp._highlightPlaylistItem()
-      if (mp._context === 'music-library' || track.suggested) mp._updatePlayerArt(track)
-      mp._updateMediaSession(track)
-      try {
-        document.dispatchEvent(new CustomEvent('musicplayer:trackchange', { detail: { id: track.id, name: track.name } }))
-      } catch(e) {}
-    }
+    mp._setTitle(track.name)
+    mp._updatePlayButton()
+    mp._highlightPlaylistItem()
+    if (mp._context === 'music-library' || track.suggested) mp._updatePlayerArt(track)
+    mp._updateMediaSession(track)
+    try {
+      document.dispatchEvent(new CustomEvent('musicplayer:trackchange', { detail: { id: track.id, name: track.name } }))
+    } catch(e) {}
 
     // Reset crossfade trigger for next boundary
     mp._crossfadeTriggered = false
+    return true
   }
 
   function _cancelCrossfade() {
+    _crossfadeTrack = null
     if (_crossfadeTimer) {
       clearInterval(_crossfadeTimer)
       _crossfadeTimer = null

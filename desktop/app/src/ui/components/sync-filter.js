@@ -30,8 +30,9 @@ export function syncFilter({
   let timer = null;
   const hasRemote = remoteFolderId !== undefined;
 
-  const commit = () => {
-    rules = buildRules(rules, st);
+  const commit = (overridePath) => {
+    rules = buildRules(rules, st, overridePath);
+    st = parseRules(rules);
     area.value = rules;
     onChange(rules);
     renderFilters();
@@ -42,9 +43,9 @@ export function syncFilter({
   // ---- Quick filters ----------------------------------------------------------
   const filters = h('div', { class: 'dk-opt-group' });
   const sizeInput = h('input', {
-    type: 'number', class: 'form-input dk-num', min: 1, max: 1000000, step: 1, 'aria-label': 'Size limit in MB',
+    type: 'number', class: 'form-input dk-num', min: 1 / 1048576, max: 1000000, step: 'any', 'aria-label': 'Size limit in MB',
     onchange: (e) => {
-      st.maxMB = Math.min(1000000, Math.max(1, Math.round(Number(e.target.value)) || 1024));
+      st.maxMB = Math.min(1000000, Math.max(1 / 1048576, Number(e.target.value) || 1024));
       commit();
     },
   });
@@ -102,8 +103,8 @@ export function syncFilter({
 
   function reload() {
     clearTimeout(timer);
+    const mine = ++seq;
     timer = setTimeout(async () => {
-      const mine = ++seq;
       try {
         const res = await rpc('syncs.browse', params(current()));
         if (mine === seq) render(res);
@@ -119,19 +120,12 @@ export function syncFilter({
     reload();
   }
 
-  async function toggle(item, on) {
+  function toggle(item, on) {
     st.skip = st.skip.filter((p) => p !== item.path);
     st.keep = st.keep.filter((p) => p !== item.path);
-    if (on) {
-      // Back in, but a filter may still leave it out: an exact include wins over filters.
-      const probe = await rpc('syncs.browse', { ...params(current()), ignore_rules: buildRules(rules, st) }).catch(() => null);
-      const now = probe && probe.items.find((i) => i.path === item.path);
-      // No answer: keep it explicitly, so a filter cannot silently leave it out.
-      if (!probe || (now && (now.excluded || now.size_skipped))) st.keep.push(item.path);
-    } else {
-      st.skip.push(item.path);
-    }
-    commit();
+    // Commit the explicit choice before a save or another click can overtake it.
+    (on ? st.keep : st.skip).push(item.path);
+    commit(item.path);
   }
 
   function render(res) {
@@ -196,6 +190,7 @@ export function syncFilter({
     class: 'form-input is-code dk-rules', rows: 10, spellcheck: 'false', value: rules, 'aria-label': '.onegyignore rules',
     oninput: (e) => {
       rules = e.target.value;
+      seq += 1;
       st = parseRules(rules);
       onChange(rules);
       clearTimeout(timer);

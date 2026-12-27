@@ -926,8 +926,16 @@
     previewModal.classList.remove('preview-visible', 'preview-hiding')
   }
 
+  window.addEventListener('beforeunload', function(e) {
+    if (_activeEditor && (_activeEditor.isModified() || _activeEditor.isSaving())) {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+  })
+
   function closePreview() {
     if (!previewModal || !previewModal.classList.contains('preview-visible')) return
+    if (_activeEditor && _activeEditor.isSaving()) return
     if (_activeEditor && _activeEditor.isModified()) {
       if (!confirm('YOU HAVE UNSAVED CHANGES. CLOSE WITHOUT SAVING?')) return
     }
@@ -941,7 +949,7 @@
   // the close button (re-push the entry if the user keeps editing).
   window.addEventListener('popstate', function(e) {
     if (!previewModal || !previewModal.classList.contains('preview-visible')) return
-    if (_activeEditor && _activeEditor.isModified() && !confirm('YOU HAVE UNSAVED CHANGES. CLOSE WITHOUT SAVING?')) {
+    if (_activeEditor && (_activeEditor.isSaving() || (_activeEditor.isModified() && !confirm('YOU HAVE UNSAVED CHANGES. CLOSE WITHOUT SAVING?')))) {
       history.pushState({ preview: true }, '')
       return
     }
@@ -1093,6 +1101,14 @@
     return utf8
   }
 
+  async function saveReceipt(response) {
+    const data = await response.json().catch(() => null)
+    if (!response.ok || !data || data.success !== true || !/^[a-f0-9]{64}$/.test(data.revision || '')) {
+      return { success: false, error: (data && data.error) || 'Save not confirmed. Keep your edits.' }
+    }
+    return data
+  }
+
   // ─── Save File Content (non-E2E) ─────────────────────────────────
   async function saveFileContent(fileId, content, encInfo) {
     const encoded = encodeTextBytes(content, encInfo)
@@ -1101,11 +1117,12 @@
       headers: {
         'Content-Type': 'application/octet-stream',
         'X-Requested-With': 'XMLHttpRequest',
-        'X-CSRFToken': getCSRFToken()
+        'X-CSRFToken': getCSRFToken(),
+        'X-File-Revision': encInfo.revision
       },
       body: encoded
     })
-    return await response.json()
+    return saveReceipt(response)
   }
 
   // ─── Save E2E File Content (re-encryption, master-key OR passphrase) ──
@@ -1148,12 +1165,9 @@
     }
 
     if (keyInfo.encrypted_name && keyInfo.name_nonce) {
-      var realName = fileName
       try {
-        if (!realName || realName.indexOf('encrypted_') === 0) {
-          realName = await OneGyCrypto.decryptFileName(keyInfo.encrypted_name, keyInfo.name_nonce, unlocked.fileKey)
-        }
-        if (!realName || realName.indexOf('encrypted_') === 0) return { success: false, error: 'FILENAME KEY NOT AVAILABLE' }
+        var realName = await OneGyCrypto.decryptFileName(keyInfo.encrypted_name, keyInfo.name_nonce, unlocked.fileKey)
+        if (!realName) return { success: false, error: 'FILENAME KEY NOT AVAILABLE' }
         var nameResult = await OneGyCrypto.encryptFileName(realName, fileKey)
         formData.append('encrypted_name', nameResult.encryptedName)
         formData.append('name_nonce', nameResult.nameNonce)
@@ -1200,11 +1214,12 @@
       method: 'POST',
       headers: {
         'X-Requested-With': 'XMLHttpRequest',
-        'X-CSRFToken': getCSRFToken()
+        'X-CSRFToken': getCSRFToken(),
+        'X-File-Revision': encInfo.revision
       },
       body: formData
     })
-    return await response.json()
+    return saveReceipt(response)
   }
 
   // ─── Text Editor ──────────────────────────────────────────────────
@@ -1234,6 +1249,7 @@
       codeEl: els.codeEl,
       getEditorText: () => _editorText(els.codeEl),
       isModified: () => ed.editRevision !== ed.savedRevision,
+      isSaving: () => ed.saving,
       _originalText: text
     }
     ed.editor = editor
@@ -1536,6 +1552,7 @@
     // Debounced editor helpers to avoid per-keystroke layout/encoding work
     els.codeEl.addEventListener('input', () => {
       ed.editRevision++
+      els.container.setAttribute('data-update-hold', '')
       _scheduleTextEditorHighlight(ed)
       if (!ed.lineNumRaf) {
         ed.lineNumRaf = requestAnimationFrame(() => { ed.lineNumRaf = 0; _updateEditorLineNumbers(ed) })
@@ -1559,6 +1576,10 @@
     _markTextEditorModified(ed)
     if (!ed.isModified || ed.saving || !_textEditorIsCurrent(ed)) return
 
+    if (!ed.encInfo.revision) {
+      _setEditorStatus(els, 'Missing file revision. Copy your edits before reopening the file.', 'error')
+      return
+    }
     ed.saving = true
     const currentText = _editorText(els.codeEl)
     const submittedRevision = ed.editRevision
@@ -1575,10 +1596,18 @@
         response = await saveFileContent(ed.fileId, currentText, ed.encInfo)
       }
 
-      if (response.success) {
+      if (response.success === true) {
+        ed.encInfo.revision = response.revision
         ed.savedRevision = submittedRevision
         ed.editor._originalText = currentText
         if (!_textEditorIsCurrent(ed)) return
+        if (ed.isE2E) {
+          const download = document.getElementById('previewDownloadBtn')
+          const url = URL.createObjectURL(new Blob([encodeTextBytes(currentText, ed.encInfo)], { type: 'text/plain' }))
+          _clearPreviewBlobUrls()
+          _previewBlobUrls.push(url)
+          download.href = url
+        }
         _onTextEditorSaved(ed, response, submittedRevision)
       } else {
         if (!_textEditorIsCurrent(ed)) return
@@ -1592,6 +1621,7 @@
       els.saveBtn.classList.add('active')
     } finally {
       ed.saving = false
+      if (!ed.editor.isModified()) els.container.removeAttribute('data-update-hold')
       if (_textEditorIsCurrent(ed)) els.saveBtn.disabled = false
     }
   }
@@ -1663,7 +1693,7 @@
         return
       }
 
-      const encResp = await fetch('/f/' + fileId + '/encrypted', { signal })
+      const encResp = await fetch('/f/' + fileId + '/encrypted?preview=1', { signal })
       if (!_isPreviewCurrent(generation)) return
       if (!encResp.ok) {
         previewBody.innerHTML = '<div class="preview-error">FAILED TO FETCH ENCRYPTED FILE</div>'
@@ -1714,6 +1744,7 @@
         const textBytes = await decrypted.arrayBuffer()
         if (!_isPreviewCurrent(generation)) return
         const decodedText = decodeTextBytes(textBytes)
+        decodedText.revision = encResp.headers.get('X-File-Revision')
         decodedText.eol = detectEol(decodedText.text)
         const text = decodedText.text
         const blob = new Blob([decrypted], { type: 'text/plain' })
@@ -1902,11 +1933,13 @@
           // An error page must not be decoded into the editable editor.
           if (!r.ok) throw new Error('HTTP ' + r.status)
           const contentLength = parseInt(r.headers.get('Content-Length') || '0', 10)
-          return r.arrayBuffer().then(buf => ({ buf, contentLength }))
+          const revision = r.headers.get('X-File-Revision')
+          return r.arrayBuffer().then(buf => ({ buf, contentLength, revision }))
         })
-        .then(({ buf, contentLength }) => {
+        .then(({ buf, contentLength, revision }) => {
           if (!_isPreviewCurrent(generation)) return
           const decodedText = decodeTextBytes(buf)
+          decodedText.revision = revision
           decodedText.eol = detectEol(decodedText.text)
           const text = decodedText.text
           const byteSize = contentLength || buf.byteLength

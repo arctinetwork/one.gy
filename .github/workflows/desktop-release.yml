@@ -20,6 +20,7 @@ concurrency:
 
 jobs:
   check:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -29,9 +30,13 @@ jobs:
       - id: version
         name: Read client/VERSION
         run: |
-          version="$(tr -d '[:space:]' < client/VERSION)"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "::error::client/VERSION is not a version: $version"
+          # All channels share /releases/latest/download. The system updater
+          # requires a stable version, never a prerelease promoted to latest.
+          version="$(< client/VERSION)"
+          version="${version%$'\r'}"
+          component='(0|[1-9][0-9]*)'
+          if ! [[ "$version" =~ ^$component\.$component\.$component$ ]]; then
+            echo '::error::client/VERSION must be a stable major.minor.patch version'
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -40,12 +45,14 @@ jobs:
         env:
           TAG: desktop-v${{ steps.version.outputs.version }}
         run: |
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null; then
-            echo "$TAG already exists; nothing to build."
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          fi
+          status=0
+          git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null || status=$?
+          case "$status" in
+            0) echo "$TAG already exists; nothing to build."
+               echo "build=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "build=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Cannot check $TAG (git exit $status)"; exit "$status" ;;
+          esac
 
   build:
     needs: check
@@ -56,10 +63,8 @@ jobs:
         include:
           - os: windows-latest
             builder_args: --win nsis
-            engine: onegy.exe
           - os: ubuntu-latest
             builder_args: --linux AppImage deb rpm
-            engine: onegy
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.check.outputs.version }}
@@ -93,16 +98,6 @@ jobs:
           fi
           exit "$status"
 
-      # Same flags as desktop/app/scripts/build-engine.js; the app runs it as `onegy daemon`.
-      - name: Build onegy
-        working-directory: client
-        env:
-          CGO_ENABLED: "0"
-        run: |
-          go build -trimpath \
-            -ldflags "-s -w -X github.com/tifuck/one.gy/client/internal/config.Version=${VERSION} -X main.bundled=1" \
-            -o "../desktop/app/resources/engine/${{ matrix.engine }}" ./cmd/onegy
-
       # Dolphin's status overlay plugin, KF5 and KF6, each built in a container
       # of the oldest base it should load on; electron-builder ships them from
       # desktop/app/resources/dolphin.
@@ -115,6 +110,10 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: desktop/app/package-lock.json
+
+      - name: Build onegy
+        working-directory: desktop/app
+        run: node scripts/build-engine.js
 
       - name: Install rpmbuild
         if: runner.os == 'Linux'
@@ -150,6 +149,10 @@ jobs:
         working-directory: desktop/app
         run: node scripts/dist.js ${{ matrix.builder_args }} --publish never
 
+      - name: Verify update feeds against packaged installers
+        working-directory: desktop/app
+        run: node scripts/check-release.js "$VERSION"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: desktop-${{ matrix.os }}
@@ -160,8 +163,10 @@ jobs:
             desktop/app/dist/ONE.GY-Desktop-x86_64.AppImage
             desktop/app/dist/onegy-desktop_amd64.deb
             desktop/app/dist/onegy-desktop.x86_64.rpm
-            desktop/app/dist/latest*.yml
-            desktop/app/dist/beta*.yml
+            desktop/app/dist/latest.yml
+            desktop/app/dist/latest-linux.yml
+            desktop/app/dist/beta.yml
+            desktop/app/dist/beta-linux.yml
 
   release:
     needs: [check, build]
@@ -179,12 +184,10 @@ jobs:
       - name: Check the files
         run: |
           ls -la artifacts
-          for f in ONE.GY-Desktop-Setup.exe ONE.GY-Desktop-x86_64.AppImage onegy-desktop_amd64.deb onegy-desktop.x86_64.rpm latest.yml latest-linux.yml; do
+          for f in ONE.GY-Desktop-Setup.exe ONE.GY-Desktop-Setup.exe.blockmap \
+                   ONE.GY-Desktop-x86_64.AppImage onegy-desktop_amd64.deb onegy-desktop.x86_64.rpm \
+                   latest.yml latest-linux.yml beta.yml beta-linux.yml; do
             test -s "artifacts/$f" || { echo "::error::missing $f"; exit 1; }
-          done
-          # electron-updater picks its file by extension: each Linux format must be listed.
-          for f in ONE.GY-Desktop-x86_64.AppImage onegy-desktop_amd64.deb onegy-desktop.x86_64.rpm; do
-            grep -q "url: $f" artifacts/latest-linux.yml || { echo "::error::$f missing from latest-linux.yml"; exit 1; }
           done
 
       - name: Write release notes
@@ -218,5 +221,7 @@ jobs:
             artifacts/ONE.GY-Desktop-x86_64.AppImage
             artifacts/onegy-desktop_amd64.deb
             artifacts/onegy-desktop.x86_64.rpm
-            artifacts/latest*.yml
-            artifacts/beta*.yml
+            artifacts/latest.yml
+            artifacts/latest-linux.yml
+            artifacts/beta.yml
+            artifacts/beta-linux.yml

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -173,6 +174,35 @@ func TestSyncMethods(t *testing.T) {
 		return s["state"] == "paused" && s["waiting"] == true && strings.Contains(s["detail"].(string), "metered")
 	})
 	_ = stateDir
+}
+
+func TestConcurrentSyncPatchesAndPause(t *testing.T) {
+	rc, srv, _ := start(t)
+	rc.ok("account.authorize", map[string]any{"server": srv.URL, "username": "carol", "password": "pw", "device_name": "PC"})
+	created := rc.ok("syncs.create", map[string]any{"config": map[string]any{
+		"local_path": t.TempDir(), "remote_folder_id": srv.AddFolder(nil, "Work"), "schedule": map[string]any{"mode": "manual"},
+	}})
+	id := created["id"]
+	var wg sync.WaitGroup
+	for _, patch := range []map[string]any{
+		{"name": "Edited"}, {"propagate_deletes": false}, {"limits": map[string]any{"upload_kbps": 10}},
+		{"limits": map[string]any{"download_kbps": 20}},
+	} {
+		wg.Go(func() {
+			if _, err := rc.call("syncs.update", map[string]any{"id": id, "patch": patch}); err != nil {
+				t.Errorf("patch %v: %v", patch, err)
+			}
+		})
+	}
+	rc.ok("syncs.pause", map[string]any{"id": id})
+	wg.Wait()
+	list, _ := rc.call("syncs.list", nil)
+	row := list.([]any)[0].(map[string]any)
+	limits := row["limits"].(map[string]any)
+	if row["name"] != "Edited" || row["propagate_deletes"] != false || row["paused"] != true ||
+		limits["upload_kbps"] != 10.0 || limits["download_kbps"] != 20.0 {
+		t.Fatalf("lost concurrent update: %v", row)
+	}
 }
 
 func waitFor(t *testing.T, what string, ok func() bool) {

@@ -59,8 +59,8 @@ fi
 # ONE.GY: the bundled onegy binary (CLI + sync engine) on PATH. Never
 # replaces an onegy that is not this package's.
 ONEGY_BIN='/opt/${sanitizedProductName}/resources/engine/onegy'
-if [ ! -e /usr/bin/onegy ] || [ "$(readlink /usr/bin/onegy)" = "$ONEGY_BIN" ]; then
-  ln -sfn "$ONEGY_BIN" /usr/bin/onegy
+if [ ! -e /usr/bin/onegy ] && [ ! -L /usr/bin/onegy ]; then
+  ln -sT "$ONEGY_BIN" /usr/bin/onegy
 fi
 
 # ONE.GY: install updates in the background, no password prompt. A root timer

@@ -30,6 +30,7 @@ const http = require('http');
 const { EngineSupervisor } = require('../src/main/engine');
 const { SettingsStore } = require('../src/main/settings-store');
 const { removeSync } = require('../src/main/remove-sync');
+const { readIgnoreRules } = require('../src/main/read-ignore-rules');
 const { UI_METHODS, SLOW_METHODS, SLOW_TIMEOUT_MS } = require('../src/main/ui-methods');
 const { SyncStatus } = require('../src/main/sync-status');
 
@@ -85,6 +86,7 @@ const APP = {
   },
   probeServer: (url) => ({ ok: true, origin: url, message: 'Server supports desktop sync.' }),
   pickFolder: () => stubs.pickFolder,
+  readIgnoreRules,
   pickFiles: () => stubs.pickFiles,
   openPath: (p) => { log.push(['openPath', p]); return true; },
   openExternal: (u) => { log.push(['openExternal', u]); return true; },

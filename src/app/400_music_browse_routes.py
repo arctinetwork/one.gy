@@ -53,13 +53,10 @@ def music_stream(song_id):
     if not safe_song_id or safe_song_id not in _AVAILABLE_SONG_IDS:
         return jsonify({'error': 'SONG NOT FOUND'}), 404
     song_id = safe_song_id
-    audio_mimetype = 'audio/ogg'
-    audio_path = os.path.join(MUSIC_LIBRARY_PATH, 'songs', song_id, 'audio.opus')
-    if not os.path.isfile(audio_path):
-        audio_mimetype = 'audio/mp4'
-        audio_path = os.path.join(MUSIC_LIBRARY_PATH, 'songs', song_id, 'audio.m4a')
-    if not os.path.isfile(audio_path):
+    audio_path = _music_audio_path(song_id)
+    if not audio_path:
         return jsonify({'error': 'AUDIO FILE NOT FOUND'}), 404
+    audio_mimetype = 'audio/ogg' if audio_path.endswith('.opus') else 'audio/mp4'
     file_size = os.path.getsize(audio_path)
     range_header = request.headers.get('Range')
     if range_header:
@@ -539,7 +536,7 @@ def music_api_album(album_id):
         total_duration = 0
         resolved_album_cover = album_data['cover_path']
         for t in tracks:
-            available = t['id'] in _AVAILABLE_SONG_IDS
+            available = _music_playable(t['id'])
             artists = song_artists.get(t['id'], [])
             primary = [a for a in artists if a['role'] == 'primary']
             featured = [a for a in artists if a['role'] == 'featured']

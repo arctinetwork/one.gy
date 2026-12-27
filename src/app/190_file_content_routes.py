@@ -174,6 +174,21 @@ def _quota_lock_busy():
     return resp
 
 
+def _file_edit_revision(file):
+    # Conversions and renames can change the editor's inputs without bumping content_version.
+    fields = (file.id, file.content_version, file.payload_checksum, file.is_e2e_encrypted,
+              file.orig_name, file.encrypted_name, file.name_nonce)
+    return hashlib.sha256(json.dumps(fields, separators=(',', ':')).encode()).hexdigest()
+
+
+def _guest_owns_temp_file(file):
+    if file.registered_user_id is not None or not file.is_temp_upload:
+        return False
+    cookie = request.cookies.get('onegy_manager')
+    return bool((session.get('user_id') and file.user_id == session['user_id']) or
+                (cookie and file.manager_cookie_id and cookie == file.manager_cookie_id))
+
+
 @app.route('/file/<file_id>/preview')
 @limiter.limit(download_rate_limit)
 def file_preview(file_id):
@@ -276,6 +291,8 @@ def file_preview(file_id):
         response = Response(generate(), mimetype=mimetype, direct_passthrough=True)
         response.headers['Content-Disposition'] = safe_content_disposition(_preview_disposition, file.orig_name)
         response.headers['Content-Length'] = file.size
+        response.headers['X-File-Revision'] = _file_edit_revision(file)
+        response.cache_control.no_store = True
         # Indicate Range support for audio files
         if audio_ranges:
             response.headers['Accept-Ranges'] = 'bytes'
@@ -620,6 +637,10 @@ def file_save_content(file_id):
         return jsonify({'error': 'CANNOT EDIT TRASHED FILES'}), 400
 
 
+    expected_revision = request.headers.get('X-File-Revision')
+    if not expected_revision:
+        return jsonify({'error': 'FILE REVISION REQUIRED. COPY YOUR EDITS BEFORE REOPENING THE FILE.'}), 428
+
     # AUDIT FIX H6/S1: bound the request body BEFORE reading request.files /
     # request.get_data(). The E2EE path previously trusted the client-claimed
     # original_size and the Fernet path trusted request.content_length (which is
@@ -690,37 +711,29 @@ def file_save_content(file_id):
         registered_owner = (
             db.session.get(User, _m4_owner_id, populate_existing=True)
             if _m4_owner_id is not None else None)
-        file = db.session.get(File, _m4_file_pk, populate_existing=True)
+        if registered_owner:
+            _sync_lock_user_row(_m4_owner_id)
+        file = db.session.get(File, _m4_file_pk, populate_existing=True, with_for_update=True)
         if file is None:
-            # Row permanently deleted since resolution (trash emptied /
-            # permanent delete won the race). Drop any stale staged payload
-            # from an earlier crashed rewrite of this same slot; this request
-            # has staged nothing yet.
-            storage.rollback_staged_file(_m4_staged_name)
             return jsonify({'error': 'FILE NOT FOUND'}), 404
         _m4_session_owner_id = None
         if 'logged_in_user_id' in session:
             _m4_user = _current_session_user()
             if _m4_user is not None:
                 _m4_session_owner_id = _m4_user.id
-        _m4_cookie = request.cookies.get('onegy_manager')
         _m4_still_owned = (
-            (_m4_session_owner_id is not None
-             and file.registered_user_id == _m4_session_owner_id)
-            or ('user_id' in session
-                and file.registered_user_id is None
-                 and file.is_temp_upload and file.user_id == session['user_id'])
-            or (_m4_cookie
-                and file.registered_user_id is None
-                and file.is_temp_upload and file.manager_cookie_id == _m4_cookie))
+            (_m4_session_owner_id is not None and file.registered_user_id == _m4_session_owner_id)
+            or _guest_owns_temp_file(file))
         if not _m4_still_owned:
-            storage.rollback_staged_file(_m4_staged_name)
             return jsonify({'error': 'FILE NOT FOUND'}), 404
         if file.is_trashed:
-            storage.rollback_staged_file(_m4_staged_name)
             return jsonify({'error': 'CANNOT EDIT TRASHED FILES'}), 410
+        if _staged_rewrite_pending(file):
+            return jsonify({'error': _REWRITE_PENDING_ERROR}), 503
         if _backup_read_only(file.folder_id):
             return _backup_read_only_error()
+        if expected_revision != _file_edit_revision(file):
+            return jsonify({'error': 'FILE CHANGED ELSEWHERE. COPY YOUR EDITS BEFORE REOPENING THE FILE.'}), 409
 
         if file.is_e2e_encrypted:
             return _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dirs)
@@ -841,9 +854,9 @@ def _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dir
         file.payload_checksum = encrypted_hash
         file.encrypted_file_key = encrypted_file_key
         file.file_key_nonce = file_key_nonce
+        file.content_version = int(file.content_version or 1) + 1
         if registered_owner:
             # New content under a new key: the sync meta is stale and undecryptable.
-            file.content_version = int(file.content_version or 1) + 1
             file.encrypted_meta = None
             file.meta_nonce = None
 
@@ -946,6 +959,7 @@ def _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dir
             'file_key_nonce': file_key_nonce,
         })
         if not _prep_err:
+            revision = _file_edit_revision(file)
             db.session.commit()
     except Exception:
         _abort_e2e_rewrite(has_thumb)
@@ -958,10 +972,11 @@ def _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dir
     if not has_thumb:
         delete_thumbnail_from_disk(file.id)
 
-    _finish_committed_rewrite(file.filename, file.id, version, 'E2E SAVE-CONTENT')
+    if not _finish_committed_rewrite(file.filename, file.id, version, 'E2E SAVE-CONTENT'):
+        return jsonify({'error': _REWRITE_PENDING_ERROR}), 503
 
     print(f'[FILE] Saved edited E2E content for {file.orig_name} (plain {original_size}, encrypted {encrypted_size} bytes)')
-    return jsonify({'success': True, 'new_size': encrypted_size, 'new_size_formatted': format_bytes_for_filesize(encrypted_size), 'has_thumbnail': has_thumb})
+    return jsonify({'success': True, 'revision': revision, 'new_size': encrypted_size, 'new_size_formatted': format_bytes_for_filesize(encrypted_size), 'has_thumbnail': has_thumb})
 
 
 def _save_content_fernet(file, file_id, registered_owner, _m4_staged_name, work_dirs):
@@ -1010,8 +1025,8 @@ def _save_content_fernet(file, file_id, registered_owner, _m4_staged_name, work_
         file.disk_size = encrypted_disk_size
         file.content_hash = content_hash
         file.payload_checksum = payload_checksum
-        if registered_owner:
-            file.content_version = int(file.content_version or 1) + 1
+        file.content_version = int(file.content_version or 1) + 1
+        revision = _file_edit_revision(file)
 
         # Mark thumbnail as cleared (disk deletion deferred to after commit)
         file.has_thumbnail = False
@@ -1038,10 +1053,11 @@ def _save_content_fernet(file, file_id, registered_owner, _m4_staged_name, work_
     # DB commit succeeded — safe to delete old thumbnail from disk
     delete_thumbnail_from_disk(file.id)
 
-    _finish_committed_rewrite(file.filename, file.id, version, 'FERNET SAVE-CONTENT')
+    if not _finish_committed_rewrite(file.filename, file.id, version, 'FERNET SAVE-CONTENT'):
+        return jsonify({'error': _REWRITE_PENDING_ERROR}), 503
 
     # Regenerate thumbnail in the bounded background queue.
     _schedule_thumbnail_bg(file_id, log_prefix='FILE')
 
     print(f'[FILE] Saved edited content for {file.orig_name} ({plain_size} bytes)')
-    return jsonify({'success': True, 'new_size': plain_size, 'new_size_formatted': format_bytes_for_filesize(plain_size), 'has_thumbnail': False})
+    return jsonify({'success': True, 'revision': revision, 'new_size': plain_size, 'new_size_formatted': format_bytes_for_filesize(plain_size), 'has_thumbnail': False})

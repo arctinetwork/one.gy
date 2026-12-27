@@ -166,6 +166,141 @@ func TestHeadlessRestartWithoutSecretsFile(t *testing.T) {
 	}
 }
 
+func serveCLIStub(t *testing.T, fake *ipc.Server) string {
+	t.Helper()
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "engine.sock")
+	fake.HelloKey = "fixture-key"
+	if err := config.WriteEngineInfo(dir, sock, fake.HelloKey); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := ipc.Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go fake.Serve(t.Context(), ln)
+	t.Cleanup(fake.Close)
+	return dir
+}
+
+func TestSyncAddRemoteID(t *testing.T) {
+	fake := ipc.NewServer()
+	calls := make(chan string, 16)
+	fake.Handle("remote.list", func(_ context.Context, p json.RawMessage) (any, error) {
+		calls <- "list"
+		if string(p) == `{"folder_id":null,"folders_only":true,"limit":10000,"offset":0}` {
+			return json.RawMessage(`{"folders":[{"name":"Work","id":1}]}`), nil
+		}
+		return json.RawMessage(`{"folders":[{"name":"Inbox","id":2},{"name":"Inbox","id":3}]}`), nil
+	})
+	for _, method := range []string{"syncs.validate", "syncs.preview", "syncs.create"} {
+		fake.Handle(method, func(_ context.Context, p json.RawMessage) (any, error) {
+			calls <- method
+			var params struct {
+				ID     int64 `json:"remote_folder_id"`
+				Config struct {
+					ID int64 `json:"remote_folder_id"`
+				} `json:"config"`
+			}
+			if err := json.Unmarshal(p, &params); err != nil {
+				return nil, err
+			}
+			if (method == "syncs.validate" && params.ID != 3) || (method != "syncs.validate" && params.Config.ID != 3) {
+				t.Errorf("%s did not select folder 3: %s", method, p)
+			}
+			return map[string]any{"ok": true}, nil
+		})
+	}
+	dir := serveCLIStub(t, fake)
+	local := t.TempDir()
+	add := func(args ...string) error {
+		return syncCommand("sync", append([]string{"add", local, "--state-dir", dir, "--yes"}, args...))
+	}
+	for _, path := range []string{"/Work/Inbox", "/Work/Inbox/Child"} {
+		if err := add(path); err == nil || !strings.Contains(err.Error(), "ambiguous") || !strings.Contains(err.Error(), "--remote-id") {
+			t.Fatalf("%s: %v", path, err)
+		}
+	}
+	for _, flags := range [][]string{{"--remote-id=0"}, {"--remote-id="}, {"--remote-id=3abc"}, {"--remote-id=3", "/Work"}, {"--remote-id=3", "--type=full"}} {
+		if err := add(flags...); err == nil {
+			t.Fatalf("accepted %v", flags)
+		}
+	}
+	if err := syncCommand("sync", []string{"pause", "--state-dir", dir, "--remote-id", "3"}); err == nil || !strings.Contains(err.Error(), "only valid for sync add") {
+		t.Fatalf("remote ID must not pause all syncs: %v", err)
+	}
+	if err := add("--remote-id", "3"); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for len(calls) > 0 {
+		got = append(got, <-calls)
+	}
+	if strings.Join(got, ",") != "list,list,list,list,syncs.validate,syncs.preview,syncs.create" {
+		t.Fatalf("unexpected calls: %v", got)
+	}
+}
+
+func TestRemoteFolderAcrossPages(t *testing.T) {
+	fake := ipc.NewServer()
+	fake.Handle("remote.list", func(_ context.Context, p json.RawMessage) (any, error) {
+		var in struct {
+			Offset int `json:"offset"`
+		}
+		if err := json.Unmarshal(p, &in); err != nil {
+			return nil, err
+		}
+		switch in.Offset {
+		case 0:
+			return json.RawMessage(`{"folders":[{"name":"A","id":1}],"next_offset":1}`), nil
+		case 1:
+			return json.RawMessage(`{"folders":[{"name":"A","id":2},{"name":"B","id":3}]}`), nil
+		default:
+			return nil, errors.New("unexpected offset")
+		}
+	})
+	dir := serveCLIStub(t, fake)
+	e := engine{config.RunningSocket(dir), config.HelloKey(dir)}
+	if _, err := e.remoteFolder("/A"); err == nil || !strings.Contains(err.Error(), "ambiguous") || !strings.Contains(err.Error(), "[1 2]") {
+		t.Fatalf("missed duplicate on later page: %v", err)
+	}
+	if id, err := e.remoteFolder("/B"); err != nil || id == nil || *id != 3 {
+		t.Fatalf("missed folder on later page: %v %v", id, err)
+	}
+}
+
+func TestIPCWatchRejectsDeniedSubscription(t *testing.T) {
+	fake := ipc.NewServer()
+	fake.Secret = "required-by-engine"
+	dir := serveCLIStub(t, fake)
+	done := make(chan int, 1)
+	go func() { done <- runIPC([]string{"--state-dir", dir, "watch"}) }()
+	select {
+	case exit := <-done:
+		if exit != 1 {
+			t.Fatalf("watch exited %d on subscription denial", exit)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch waited for events after subscription failed")
+	}
+}
+
+func TestIPCSubscriptionReply(t *testing.T) {
+	for _, reply := range []string{`{"id":2,"result":{}}`, `{"id":1}`, `{"id":1,"result":null}`, `{"id":1,"error":{"message":"denied"}}`, `invalid`} {
+		if err := readSubscription(bufio.NewReader(strings.NewReader(reply + "\n"))); err == nil {
+			t.Fatalf("accepted %s", reply)
+		}
+	}
+	const event = `{"method":"event","params":{"type":"status"}}` + "\n"
+	r := bufio.NewReader(strings.NewReader(event + `{"id":1,"result":{}}` + "\n" + event))
+	if err := readSubscription(r); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := r.ReadString('\n'); err != nil || line != event {
+		t.Fatalf("lost initial status event: %q %v", line, err)
+	}
+}
+
 func TestParseArgs(t *testing.T) {
 	a, err := parseArgs([]string{"add", "/x", "--type", "backup", "/Y", "--yes", "--name=Z"}, []string{"type", "name"}, []string{"yes"})
 	if err != nil || strings.Join(a.pos, ",") != "add,/x,/Y" || a.flags["type"] != "backup" || a.flags["yes"] != "1" || a.flags["name"] != "Z" {

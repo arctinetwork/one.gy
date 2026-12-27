@@ -54,10 +54,10 @@ def music_api_toggle_like(song_id):
     return jsonify({'liked': True})
 
 
-def _music_song_list_etag(prefix, song_ids, extra):
+def _music_song_list_etag(prefix, song_ids, extra, user_id):
     """Weak ETag of a song list: the ordered ids, the library snapshot, the
     placeholders of catalog ('dz:') songs (their state moves without either) and extra."""
-    dz = _music_dz_placeholders(song_ids) if any(s.startswith('dz:') for s in song_ids) else {}
+    dz = _music_dz_placeholders(song_ids, user_id) if any(s.startswith('dz:') for s in song_ids) else {}
     body = json.dumps([song_ids, extra, dz], sort_keys=True, separators=(',', ':'), default=str)
     digest = hashlib.sha256(body.encode('utf-8')).hexdigest()[:32]
     return f'{prefix}-{_MUSIC_CATALOG_KEY}-{_MUSIC_CATALOG_BOOT}-{digest}'
@@ -71,8 +71,8 @@ def music_api_liked_songs():
     user_id = session['logged_in_user_id']
     song_ids = [song_id for (song_id,) in db.session.query(MusicLike.song_id).filter_by(user_id=user_id)
                 .order_by(MusicLike.liked_at.desc())]
-    return _music_etag_response(_music_song_list_etag('ml', song_ids, None),
-                                lambda: jsonify(_enrich_songs_from_library(song_ids)), weak=True)
+    return _music_etag_response(_music_song_list_etag('ml', song_ids, None, user_id),
+                                lambda: jsonify(_enrich_songs_from_library(song_ids, user_id)), weak=True)
 
 
 # ─── Music Playlists API ────────────────────────────────────────────────────
@@ -124,7 +124,7 @@ def _music_playlists_payload(user_id):
     all_first_song_ids = list(first_song_by_playlist.values())
     cover_path_by_song_id = {}
     if all_first_song_ids:
-        enriched = _enrich_songs_from_library(all_first_song_ids)
+        enriched = _enrich_songs_from_library(all_first_song_ids, user_id)
         for entry in enriched:
             sid = entry.get('id') or entry.get('song_id')
             if sid is not None:
@@ -191,10 +191,10 @@ def music_api_playlist_detail(playlist_id):
     }
 
     def build():
-        songs = _enrich_songs_from_library(song_ids)
+        songs = _enrich_songs_from_library(song_ids, user_id)
         return jsonify(dict(playlist_data, song_count=len(songs),
                             total_duration_ms=sum(s.get('duration_ms') or 0 for s in songs), songs=songs))
-    return _music_etag_response(_music_song_list_etag('mp', song_ids, playlist_data), build, weak=True)
+    return _music_etag_response(_music_song_list_etag('mp', song_ids, playlist_data, user_id), build, weak=True)
 
 
 @app.route('/music/api/playlist/<int:playlist_id>', methods=['PUT'])

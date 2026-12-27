@@ -82,6 +82,15 @@ def _landing_stats_unavailable():
     }
 
 
+def _stats_active_file_filters(now):
+    # Hidden previous versions and trash consume storage, but aren't active files.
+    return (
+        File.version_of_id.is_(None),
+        File.is_trashed == False,
+        db.or_(File.expires_at.is_(None), File.expires_at >= now),
+    )
+
+
 def _compute_public_landing_stats():
     """Build the landing stats. Callers MUST hold _LANDING_STATS_LOCK."""
     # Re-check under the lock: another thread may have just refreshed it.
@@ -90,24 +99,22 @@ def _compute_public_landing_stats():
         return cached['value']
     now_utc = datetime.now(timezone.utc)
     try:
-        active_file_filters = [
-            File.is_trashed == False,
-            db.or_(File.expires_at.is_(None), File.expires_at >= now_utc)
-        ]
+        active_file_filters = _stats_active_file_filters(now_utc)
+        current_copy = db.or_(File.payload_checksum.is_(None), FileReplica.checksum == File.payload_checksum)
 
         display_node_ids = []
         total_display_file_bytes = 0
         for node in StorageNode.query.filter(
             StorageNode.is_enabled == True
         ).order_by(StorageNode.created_at.asc(), StorageNode.id.asc()).all():
-            if node.node_type not in ('local', 's3', 'ssh'):
+            if node.node_type not in ('local', 'disk', 's3', 'ssh'):
                 continue
 
             node_file_bytes = db.session.query(
-                db.func.coalesce(db.func.sum(db.func.coalesce(File.size, FileReplica.size_bytes, 0)), 0)
+                db.func.coalesce(db.func.sum(db.func.coalesce(FileReplica.size_bytes, File.disk_size, File.size, 0)), 0)
             ).select_from(FileReplica).join(File, File.id == FileReplica.file_id).filter(
                 FileReplica.node_id == node.id,
-                FileReplica.status == 'synced',
+                FileReplica.status == 'synced', current_copy,
                 *active_file_filters
             ).scalar() or 0
             node_file_bytes = int(node_file_bytes)
@@ -124,7 +131,7 @@ def _compute_public_landing_stats():
                     FileReplica,
                     db.and_(
                         FileReplica.file_id == File.id,
-                        FileReplica.status == 'synced',
+                        FileReplica.status == 'synced', current_copy,
                         FileReplica.node_id.in_(display_node_ids)
                     )
                 ).filter(*active_file_filters).group_by(File.id).having(
@@ -192,11 +199,9 @@ def _round_datetime_floor(dt, bucket_delta):
     return datetime.fromtimestamp(rounded, tz=timezone.utc)
 
 def _format_admin_bucket_label(dt, window_key):
-    if window_key in ('30m', '6h'):
+    if window_key in ('30m', '6h', '1d'):
         return dt.strftime('%H:%M')
-    if window_key == '1d':
-        return dt.strftime('%H:00')
-    if window_key == '7d':
+    if window_key == '7d' or dt.hour or dt.minute:
         return dt.strftime('%d %b %H:%M').upper()
     return dt.strftime('%d %b').upper()
 
@@ -214,7 +219,7 @@ _ADMIN_LIVE_STATS_LOCK = threading.Lock()
 _ADMIN_LIVE_STATS_LOCK_TIMEOUT = 20.0
 
 
-def _file_type_histogram(limit=8):
+def _file_type_histogram(limit=8, now=None):
     """Top file extensions for the admin dashboard, aggregated in SQL.
 
     AUDIT FIX A5: this used to be `db.session.query(File.orig_name).all()` --
@@ -222,13 +227,13 @@ def _file_type_histogram(limit=8):
     minutes by metrics_snapshot_job whether or not an admin was looking, purely
     to build an 8-entry histogram.
 
-    The grouping now happens in the database. _COMPOUND_EXT_PREFIXES contains
-    only 'tar', so a second small grouped query reassigns 'gz' -> 'tar.gz' etc.
-    and the result stays byte-identical to _get_compound_ext(). Non-MySQL
+    Group compound extensions before ranking so 'tar.gz' and 'gz' are
+    separate entries even under a case-sensitive collation. Non-MySQL
     dialects (only reachable with ALLOW_SQLITE_APP_DB=true) fall back to a
     streaming scan that never holds more than one batch in memory."""
     from collections import defaultdict
 
+    active = _stats_active_file_filters(now or datetime.now(timezone.utc))
     dialect_name = ''
     try:
         dialect_name = db.engine.dialect.name or ''
@@ -238,49 +243,27 @@ def _file_type_histogram(limit=8):
     if dialect_name not in ('mysql', 'mariadb'):
         type_counts = defaultdict(int)
         try:
-            for row in db.session.query(File.orig_name).yield_per(5000):
+            for row in db.session.query(File.orig_name).filter(*active).yield_per(5000):
                 type_counts[_get_compound_ext(row[0]) or 'other'] += 1
         except Exception as e:
             print(f'[ADMIN] Failed to build file type histogram: {e}')
             return []
-        return sorted(type_counts.items(), key=lambda item: item[1], reverse=True)[:limit]
+        return sorted(type_counts.items(), key=lambda item: (-item[1], item[0]))[:limit]
 
     try:
-        last_segment = db.func.substring_index(File.orig_name, '.', -1)
-        plain_ext = case(
+        last = db.func.lower(db.func.substring_index(File.orig_name, '.', -1))
+        last_two = db.func.lower(db.func.substring_index(File.orig_name, '.', -2))
+        prefix = db.func.substring_index(last_two, '.', 1)
+        ext = case(
             (File.orig_name.notlike('%.%'), 'other'),
-            else_=db.func.lower(last_segment),
-        )
-        counts = defaultdict(int)
-        # All groups (one row per distinct extension): any preliminary cut can
-        # drop the true winner once the compound correction below moves counts.
-        for ext, cnt in db.session.query(plain_ext.label('ext'), db.func.count()).group_by(
-            'ext'
-        ).all():
-            counts[(ext or 'other')] += int(cnt or 0)
-
-        # Compound ('.tar.<x>') correction: move those rows out of the plain
-        # '<x>' bucket and into a 'tar.<x>' bucket.
-        second_last = db.func.lower(
-            db.func.substring_index(db.func.substring_index(File.orig_name, '.', -2), '.', 1)
-        )
-        compound_ext = db.func.lower(db.func.concat('tar.', last_segment))
-        compound_rows = db.session.query(compound_ext.label('ext'), db.func.count()).filter(
-            File.orig_name.like('%.tar.%'),
-            second_last == 'tar',
-        ).group_by('ext').all()
-        for ext, cnt in compound_rows:
-            cnt = int(cnt or 0)
-            if not ext or cnt <= 0:
-                continue
-            # Same 'other' bucket the first pass used for an empty extension.
-            plain = (ext.split('.', 1)[1] if '.' in ext else ext) or 'other'
-            counts[ext] += cnt
-            if plain in counts:
-                counts[plain] -= cnt
-                if counts[plain] <= 0:
-                    counts.pop(plain, None)
-        return sorted(counts.items(), key=lambda item: item[1], reverse=True)[:limit]
+            (db.and_(File.orig_name.like('%.%.%'), prefix.in_(_COMPOUND_EXT_PREFIXES)), last_two),
+            else_=db.func.coalesce(db.func.nullif(last, ''), 'other'),
+        ).label('ext')
+        count = db.func.count()
+        rows = db.session.query(ext, count).filter(*active).group_by('ext').order_by(
+            count.desc(), 'ext'
+        ).limit(limit).all()
+        return [(ext, int(cnt)) for ext, cnt in rows]
     except Exception as e:
         print(f'[ADMIN] Failed to aggregate file type histogram: {e}')
         try:
@@ -300,7 +283,7 @@ def _build_admin_live_stats(use_cache=True):
             stale_payload is not None
             and (_time.monotonic() - cached.get('computed_at', 0.0)) < _ADMIN_LIVE_STATS_TTL_SECONDS
         ):
-            return stale_payload
+            return stale_payload.copy()
         # AUDIT FIX A5: single-flight the refresh WITHOUT parking every other
         # request thread on the lock for the duration of the ~25-query rebuild.
         # The lock used to be acquired blocking and then held across the whole
@@ -310,7 +293,7 @@ def _build_admin_live_stats(use_cache=True):
         # NOTHING to serve waits at all (with a bounded timeout).
         if stale_payload is not None:
             if not _ADMIN_LIVE_STATS_LOCK.acquire(blocking=False):
-                return stale_payload
+                return stale_payload.copy()
         elif not _ADMIN_LIVE_STATS_LOCK.acquire(timeout=_ADMIN_LIVE_STATS_LOCK_TIMEOUT):
             print('[ADMIN] Live-stats refresh lock timed out; building an uncached snapshot')
             return _build_admin_live_stats(use_cache=False)
@@ -321,9 +304,12 @@ def _build_admin_live_stats(use_cache=True):
                 cached.get('payload') is not None
                 and (_time.monotonic() - cached.get('computed_at', 0.0)) < _ADMIN_LIVE_STATS_TTL_SECONDS
             ):
-                return cached['payload']
+                return cached['payload'].copy()
             payload = _build_admin_live_stats(use_cache=False)
-            _ADMIN_LIVE_STATS_CACHE['payload'] = payload
+            if payload['replication']['overview']['status_unavailable']:
+                return payload
+            # The route adds request-specific history metadata at the top level.
+            _ADMIN_LIVE_STATS_CACHE['payload'] = payload.copy()
             _ADMIN_LIVE_STATS_CACHE['computed_at'] = _time.monotonic()
             return payload
         finally:
@@ -335,28 +321,30 @@ def _build_admin_live_stats(use_cache=True):
     admin_users = User.query.filter_by(is_admin=True).count()
     e2e_users = User.query.filter(User.has_e2ee_keys == True).count()
 
-    total_files = File.query.count()
-    registered_file_count = File.query.filter_by(is_temp_upload=False).count()
-    temp_file_count = File.query.filter(
-        File.is_temp_upload == True,
-        db.or_(File.expires_at.is_(None), File.expires_at >= now)
+    active = _stats_active_file_filters(now)
+    # Measure content in logical bytes. Tracked storage below also includes
+    # retained versions, trash, notes, thumbnails and encryption overhead.
+    totals = db.session.query(
+        db.func.count(), db.func.sum(File.size),
+        db.func.sum(case((File.is_temp_upload == True, 1), else_=0)),
+        db.func.sum(case((File.is_temp_upload == True, File.size), else_=0)),
+        db.func.sum(case((File.is_e2e_encrypted == True, 1), else_=0)),
+    ).filter(*active).one()
+    total_files, total_file_size, temp_file_count, temp_file_payload_bytes, e2e_file_count = (
+        int(value or 0) for value in totals
+    )
+    registered_file_count = total_files - temp_file_count
+    registered_file_payload_bytes = total_file_size - temp_file_payload_bytes
+    total_folders = Folder.query.filter(
+        Folder.is_trashed == False, db.or_(Folder.expires_at.is_(None), Folder.expires_at >= now)
     ).count()
-    e2e_file_count = File.query.filter_by(is_e2e_encrypted=True).count()
-    total_folders = Folder.query.filter_by(is_trashed=False).count()
 
+    # These are per-file counters on retained rows, not a lifetime event log.
     total_downloads = int(db.session.query(db.func.coalesce(db.func.sum(File.download_count), 0)).scalar() or 0)
-    total_file_size = int(db.session.query(db.func.coalesce(db.func.sum(File.size), 0)).scalar() or 0)
-    registered_file_payload_bytes = int((db.session.query(db.func.coalesce(db.func.sum(File.size), 0)).filter(
-        File.is_temp_upload == False
-    ).scalar() or 0))
-    temp_file_payload_bytes = int((db.session.query(db.func.coalesce(db.func.sum(File.size), 0)).filter(
-        File.is_temp_upload == True,
-        db.or_(File.expires_at.is_(None), File.expires_at >= now)
-    ).scalar() or 0))
-    unique_visitors = int((db.session.query(db.func.count(db.func.distinct(File.user_id))).filter(
-        File.is_temp_upload == True,
-        db.or_(File.expires_at.is_(None), File.expires_at >= now)
-    ).scalar() or 0))
+    # Legacy API key: distinct temp uploader sessions, not site visitors.
+    unique_visitors = int(db.session.query(db.func.count(db.distinct(File.user_id))).filter(
+        File.is_temp_upload == True, *active
+    ).scalar() or 0)
 
     local_node = StorageNode.query.filter_by(node_type='local', is_enabled=True).first()
     local_tracked = storage.get_node_tracked_storage_breakdown(local_node.id) if local_node else None
@@ -366,30 +354,37 @@ def _build_admin_live_stats(use_cache=True):
     note_bytes = int((local_tracked or {}).get('note_bytes', 0) or 0)
     registered_thumb_bytes = int((local_tracked or {}).get('registered_thumb_bytes', 0) or 0)
     temp_thumb_bytes = int((local_tracked or {}).get('temp_thumb_bytes', 0) or 0)
-    disk = shutil.disk_usage('/')
+    disk = shutil.disk_usage(app.config['UPLOAD_FOLDER'])
 
     # AUDIT FIX A5: aggregated in SQL instead of pulling every filename.
-    file_types = _file_type_histogram(limit=8)
+    file_types = _file_type_histogram(limit=8, now=now)
 
     live_status = storage.get_replication_status()
     enabled_nodes = StorageNode.query.filter_by(is_enabled=True).all()
-    online_nodes = sum(1 for node in enabled_nodes if node.status == 'online')
+    online_nodes = sum(1 for node in enabled_nodes if node.status in ('online', 'syncing'))
     offline_nodes = sum(1 for node in enabled_nodes if node.status == 'offline')
     error_nodes = sum(1 for node in enabled_nodes if node.status == 'error')
     syncing_nodes = sum(1 for node in enabled_nodes if node.status == 'syncing')
     pending_files = int(live_status.get('pending_files', 0) or 0)
     pending_notes = int(live_status.get('pending_notes', 0) or 0)
     pending_thumbnails = int(live_status.get('pending_thumbnails', 0) or 0)
-    error_files = FileReplica.query.filter_by(status='error').count()
-    error_notes = NoteReplica.query.filter_by(status='error').count()
-    error_thumbnails = ThumbnailReplica.query.filter_by(status='error').count()
-    synced_file_replicas = FileReplica.query.filter_by(status='synced').count()
-    synced_note_replicas = NoteReplica.query.filter_by(status='synced').count()
-    synced_thumbnail_replicas = ThumbnailReplica.query.filter_by(status='synced').count()
-    pending_remote_deletes = PendingRemoteDelete.query.count()
-    avg_sync_percent = 100.0
-    if live_status.get('per_node'):
-        avg_sync_percent = round(sum((node.get('sync_percent') or 0) for node in live_status['per_node']) / len(live_status['per_node']), 1)
+    # Use the same enabled-node rollup as the backlog and fully_synced flag.
+    per_node = live_status.get('per_node', [])
+    status_unavailable = bool(live_status.get('status_unavailable'))
+
+    def replica_total(key):
+        return sum(int(node.get(key) or 0) for node in per_node)
+
+    error_files = replica_total('error_files')
+    error_notes = replica_total('error_notes')
+    error_thumbnails = replica_total('error_thumbnails')
+    synced_file_replicas = replica_total('synced_files')
+    synced_note_replicas = replica_total('synced_notes')
+    synced_thumbnail_replicas = replica_total('synced_thumbnails')
+    pending_remote_deletes = int(live_status.get('pending_remote_deletes') or 0)
+    avg_sync_percent = None if status_unavailable else 100.0
+    if per_node:
+        avg_sync_percent = round(sum((node.get('sync_percent') or 0) for node in per_node) / len(per_node), 1)
 
     replication_config = {
         'speed': str(get_setting_value('replication_speed') or 'steady').upper(),
@@ -434,6 +429,7 @@ def _build_admin_live_stats(use_cache=True):
         },
         'replication': {
             'overview': {
+                'status_unavailable': status_unavailable,
                 'nodes': len(enabled_nodes),
                 'online_nodes': online_nodes,
                 'offline_nodes': offline_nodes,
@@ -455,7 +451,7 @@ def _build_admin_live_stats(use_cache=True):
                 'fully_synced': bool(live_status.get('fully_synced')),
             },
             'config': replication_config,
-            'per_node': live_status.get('per_node', []),
+            'per_node': per_node,
         },
         'details': {
             'file_types': [{'ext': ext, 'count': cnt} for ext, cnt in file_types],
@@ -473,13 +469,15 @@ def capture_system_metrics_snapshot(force=False):
     # window. Single gunicorn worker -> a module lock is sufficient.
     with _metrics_snapshot_lock:
         now = datetime.now(timezone.utc)
-        latest = SystemMetricSnapshot.query.order_by(SystemMetricSnapshot.captured_at.desc()).first()
+        latest = SystemMetricSnapshot.query.filter(SystemMetricSnapshot.captured_at <= now).order_by(
+            SystemMetricSnapshot.captured_at.desc(), SystemMetricSnapshot.id.desc()
+        ).first()
         if latest and not force:
             latest_ts = _utc_aware(latest.captured_at)
             if latest_ts and (now - latest_ts) < timedelta(minutes=4):
                 return latest
 
-        live = _build_admin_live_stats()
+        live = _build_admin_live_stats(use_cache=not force)
         overview = live['overview']
         storage_data = live['storage']
         repl = live['replication']['overview']
@@ -515,15 +513,19 @@ def capture_system_metrics_snapshot(force=False):
         replication_error_thumbnails=repl['error_thumbnails'],
         pending_remote_deletes=repl['pending_remote_deletes'],
         )
-        db.session.add(snapshot)
+        # System totals, per-node rows and issue events are a single sample.
+        # Never publish zero defaults if a collector failed partway through.
         try:
+            if repl.get('status_unavailable'):
+                raise RuntimeError('replication status unavailable')
+            db.session.add(snapshot)
             _add_monitor_snapshot_rows(snapshot, now)
-        except Exception as e:
-            print(f'[ADMIN] Monitoring snapshot fields failed: {e}')
-
-        cutoff = now - timedelta(days=45)
-        SystemMetricSnapshot.query.filter(SystemMetricSnapshot.captured_at < cutoff).delete(synchronize_session=False)
-        db.session.commit()
+            cutoff = now - timedelta(days=45)
+            SystemMetricSnapshot.query.filter(SystemMetricSnapshot.captured_at < cutoff).delete(synchronize_session=False)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
         return snapshot
 
 # metrics_snapshot_job captures every 5 minutes. Admin requests only read, and
@@ -534,43 +536,53 @@ _METRICS_SNAPSHOT_REQUEST_STALE = timedelta(minutes=15)
 
 def latest_system_metrics_snapshot_at():
     """UTC captured_at of the newest snapshot, capturing one only if none is recent."""
-    latest = _utc_aware(db.session.query(db.func.max(SystemMetricSnapshot.captured_at)).scalar())
-    if latest is None or datetime.now(timezone.utc) - latest >= _METRICS_SNAPSHOT_REQUEST_STALE:
-        latest = _utc_aware(capture_system_metrics_snapshot(force=False).captured_at)
+    now = datetime.now(timezone.utc)
+    latest = _utc_aware(db.session.query(db.func.max(SystemMetricSnapshot.captured_at)).filter(
+        SystemMetricSnapshot.captured_at <= now
+    ).scalar())
+    if latest is None or now - latest >= _METRICS_SNAPSHOT_REQUEST_STALE:
+        try:
+            latest = _utc_aware(capture_system_metrics_snapshot(force=False).captured_at)
+        except Exception as exc:
+            db.session.rollback()
+            # An on-demand refresh must not hide the last real sample.
+            print(f'[ADMIN] Metrics refresh unavailable: {type(exc).__name__}')
     return latest
 
 def build_admin_stats_history(window_key):
-    cfg = ADMIN_STATS_WINDOWS.get(window_key) or ADMIN_STATS_WINDOWS['1d']
-    now = datetime.now(timezone.utc)
+    if window_key not in ADMIN_STATS_WINDOWS:
+        window_key = '1d'
+    cfg = ADMIN_STATS_WINDOWS[window_key]
     latest_system_metrics_snapshot_at()
+    now = datetime.now(timezone.utc)
     start = now - cfg['delta']
     aligned_start = _round_datetime_floor(start, cfg['bucket'])
-    query_start = aligned_start - cfg['bucket']
     snapshots = SystemMetricSnapshot.query.filter(
-        SystemMetricSnapshot.captured_at >= query_start
-    ).order_by(SystemMetricSnapshot.captured_at.asc()).all()
+        SystemMetricSnapshot.captured_at >= start - cfg['bucket'],
+        SystemMetricSnapshot.captured_at <= now,
+    ).order_by(SystemMetricSnapshot.captured_at.asc(), SystemMetricSnapshot.id.asc()).all()
 
     series = []
     point_time = aligned_start + cfg['bucket']
     snap_idx = 0
     current = None
-    prev_point = None
-    # Baseline for the first bucket's download delta: latest snapshot at/before the window start.
-    while snap_idx < len(snapshots) and _utc_aware(snapshots[snap_idx].captured_at) <= aligned_start:
-        prev_point = snapshots[snap_idx]
-        current = prev_point
+    # The first bucket may be partial too: use the actual window start as baseline.
+    while snap_idx < len(snapshots) and _utc_aware(snapshots[snap_idx].captured_at) <= start:
+        current = snapshots[snap_idx]
         snap_idx += 1
     # The last bucket is still in progress: plot it at `now` with the latest
     # snapshot so the newest point does not lag by up to one bucket.
     while point_time - cfg['bucket'] < now:
         point_ts = min(point_time, now)
-        while snap_idx < len(snapshots) and _utc_aware(snapshots[snap_idx].captured_at) <= point_time:
+        downloads_value = 0
+        while snap_idx < len(snapshots) and _utc_aware(snapshots[snap_idx].captured_at) <= point_ts:
+            previous = current
             current = snapshots[snap_idx]
             snap_idx += 1
-
-        downloads_value = 0
-        if current and prev_point:
-            downloads_value = max(0, int(current.total_downloads or 0) - int(prev_point.total_downloads or 0))
+            # Purging files can reduce the counter. Keep observed increases
+            # between samples instead of losing the whole bucket on a purge.
+            if previous:
+                downloads_value += max(0, int(current.total_downloads or 0) - int(previous.total_downloads or 0))
 
         pending_items = None
         error_items = None
@@ -587,7 +599,7 @@ def build_admin_stats_history(window_key):
 
         series.append({
             'ts': point_ts.isoformat(),
-            'label': _format_admin_bucket_label(point_time, window_key),
+            'label': _format_admin_bucket_label(point_ts, window_key),
             'files': files_value,
             'bytes': bytes_value,
             'downloads': downloads_value,
@@ -598,18 +610,17 @@ def build_admin_stats_history(window_key):
             'online_node_percent': online_node_percent,
         })
 
-        if current:
-            prev_point = current
         point_time += cfg['bucket']
 
-    first_snapshot = snapshots[0] if snapshots else None
-    latest_snapshot = snapshots[-1] if snapshots else None
+    # Baseline rows before the window aren't part of its availability range.
+    first_snapshot = next((s for s in snapshots if _utc_aware(s.captured_at) >= start), None)
+    latest_snapshot = snapshots[-1] if first_snapshot else None
     return {
-        'window': window_key if window_key in ADMIN_STATS_WINDOWS else '1d',
+        'window': window_key,
         'bucket_label': cfg['label'],
         'series': series,
         'availability': {
-            'has_data': bool(series and any(point['files'] is not None for point in series)),
+            'has_data': first_snapshot is not None,
             'first_snapshot_at': _utc_aware(first_snapshot.captured_at).isoformat() if first_snapshot else None,
             'latest_snapshot_at': _utc_aware(latest_snapshot.captured_at).isoformat() if latest_snapshot else None,
         }

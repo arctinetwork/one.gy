@@ -59,12 +59,15 @@ func inWindow(now time.Time, from, to string) bool {
 // due decides whether a pass runs now and when to look again.
 func (r *Runner) due(now time.Time, cfg Config, lastPass time.Time) (run bool, next time.Duration) {
 	r.mu.Lock()
-	forced, dirty, nextRun := r.forced, r.dirty, r.nextRun
+	forced, dirty, nextRun, holdUntil := r.forced, r.dirty, r.nextRun, r.failHold
 	r.mu.Unlock()
+	if wait := holdUntil.Sub(now); wait > 0 && !forced {
+		return false, wait // backing off after an internal error (syncNow and retry skip the wait)
+	}
 	rescan := time.Duration(max(r.env.Settings().RescanMinutes, 5)) * time.Minute
 	next = rescan
 	if !nextRun.IsZero() {
-		next = min(next, max(time.Until(nextRun), 50*time.Millisecond))
+		next = min(next, max(nextRun.Sub(now), 50*time.Millisecond))
 	}
 	if forced {
 		return true, next
@@ -132,39 +135,23 @@ func (r *Runner) Run(ctx context.Context) {
 		}
 		cfg, _ := parseConfig(row.Config) // unreadable: Pass stalls the sync, the defaults only schedule it
 		run, next := r.due(time.Now(), cfg, lastPass)
-		r.mu.Lock()
-		forced, holdUntil := r.forced, r.failHold
-		r.mu.Unlock()
-		if wait := time.Until(holdUntil); wait > 0 && !forced {
-			run, next = false, wait // backing off after an internal error (syncNow and retry skip the wait)
-		}
 		if run {
 			r.mu.Lock()
 			r.forced, r.dirty = false, false
 			r.mu.Unlock()
 			err := r.safePass(ctx)
 			lastPass = time.Now()
-			held := errors.Is(err, logx.ErrPanic)
 			switch {
 			case errors.Is(err, ErrGone), ctx.Err() != nil:
 				return
-			case held:
+			case errors.Is(err, logx.ErrPanic):
 				fails++
-				next = failDelay(fails)
-				r.internalError(ctx, err, time.Now().Add(next))
-			case err != nil:
-				fails = 0
-				next = min(next, 30*time.Second) // offline or failed: try again soon
+				r.internalError(ctx, err, lastPass.Add(failDelay(fails)))
 			default:
 				fails = 0
+				r.finishPass(lastPass, cfg, err)
 			}
-			if !held {
-				r.mu.Lock()
-				r.failHold = time.Time{}
-				r.mu.Unlock()
-				_, next2 := r.due(time.Now(), cfg, lastPass)
-				next = min(next, next2)
-			}
+			_, next = r.due(time.Now(), cfg, lastPass)
 		}
 		if !timer.Stop() {
 			select {
@@ -194,6 +181,22 @@ func (r *Runner) Run(ctx context.Context) {
 	}
 }
 
+// finishPass makes the retry due even without a new watcher hint. An
+// earlier deferred op still wins; a cancelled pass waits for its wake.
+func (r *Runner) finishPass(now time.Time, cfg Config, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failHold = time.Time{}
+	if err == nil || errors.Is(err, context.Canceled) || cfg.Schedule.Mode == "manual" {
+		return
+	}
+	retry := now.Add(30 * time.Second)
+	if !r.nextRun.After(now) || retry.Before(r.nextRun) {
+		r.nextRun = retry
+	}
+	r.retryAt = r.nextRun
+}
+
 // safePass runs a pass; a panic (e.g. on unexpected server data) ends only
 // this pass, as an error wrapping logx.ErrPanic.
 func (r *Runner) safePass(ctx context.Context) (err error) {
@@ -206,6 +209,7 @@ func (r *Runner) safePass(ctx context.Context) (err error) {
 func (r *Runner) internalError(ctx context.Context, err error, retry time.Time) {
 	r.mu.Lock()
 	r.detail, r.busy, r.retryAt, r.failHold = "Syncing stopped on an internal error; trying again", false, retry, retry
+	r.nextRun = retry
 	r.mu.Unlock()
 	r.setState(ctx, "error", false)
 	r.fileIssue(ctx, reconcile.Issue{Kind: "sync_error", Message: "Syncing stopped on an internal error (" + err.Error() + "); it is tried again later. The engine log has the details.",
@@ -231,6 +235,8 @@ func pollFor(fsKind string) time.Duration {
 // Manager owns one runner per sync.
 type Manager struct {
 	env *Env
+
+	EditMu sync.Mutex // serialises service config patches, never runner progress or pauses
 
 	mu      sync.Mutex
 	ctx     context.Context

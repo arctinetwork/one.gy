@@ -261,20 +261,22 @@ def _notes_view_query(user_id):
 
 def _notes_snapshot_version(n, force=False):
     """Add the note's CURRENT content to the session as a NoteVersion (caller
-    commits it with the save that replaces it). Never raises: history must not
-    block a save."""
+    commits it with the save that replaces it). Return whether it was retained:
+    a normal save may skip history, but a restore requires it."""
     try:
         old_size = int(n.size or 0)
         if old_size <= 0 or old_size > NOTES_VERSION_MAX_BYTES:
-            return
+            return False
         if not force:
             last = NoteVersion.query.with_entities(NoteVersion.created_at).filter_by(note_id=n.id).order_by(NoteVersion.id.desc()).first()
             saved_at = n.updated_at
             if last and last[0] and saved_at and (saved_at - last[0]).total_seconds() < NOTES_VERSION_MIN_INTERVAL:
-                return
+                return False
         old_content = storage.read_note(n.id)
-        if not old_content:
-            return
+        if not old_content or len(old_content.encode('utf-8')) != old_size:
+            return False
+        if n.content_checksum and _note_content_checksum(old_content) != n.content_checksum:
+            return False
         note_id, owner_id, saved_at = n.id, n.user_id, n.updated_at
         # Savepoint: a failed insert must leave the session usable for the save itself.
         with db.session.begin_nested():
@@ -284,8 +286,10 @@ def _notes_snapshot_version(n, force=False):
             stale = NoteVersion.query.with_entities(NoteVersion.id).filter_by(note_id=note_id).order_by(NoteVersion.id.desc()).offset(NOTES_VERSION_KEEP).all()
             if stale:
                 NoteVersion.query.filter(NoteVersion.id.in_([row[0] for row in stale])).delete(synchronize_session=False)
+        return True
     except Exception as e:
         print(f'[NOTES] Warning: could not snapshot note {n.id} before save: {e}')
+        return False
 
 def _notes_stage_permanent_delete(n):
     """Stage a note's permanent deletion in the caller's transaction: remote
@@ -350,7 +354,7 @@ def notes_list_notebooks():
         'notebooks': result,
         'total_notes': total_notes,
         'trash_count': trash_notes + trash_notebooks,
-        # The notes alone, as the Trash view lists them (trash_count also counts trashed notebooks).
+        # Notes alone, for clients that do not display trashed notebooks.
         'trash_notes_count': trash_notes,
     }
     if request.args.get('storage') == '1':
@@ -499,6 +503,8 @@ def notes_delete_notebook(notebook_id):
             note_local_targets = storage.stage_payload_deletes(
                 [_note_payload_delete_key(nid) for nid in note_ids]
             )
+            if note_ids:
+                NoteVersion.query.filter(NoteVersion.note_id.in_(note_ids)).delete(synchronize_session=False)
             for n in notebook_notes:
                 db.session.delete(n)
             db.session.flush()
@@ -596,8 +602,9 @@ def notes_list_search_text():
     if query is None:
         return jsonify({'error': 'INVALID NOTEBOOK ID'}), 400
     rows = query.filter(Note.encrypted_search_text.isnot(None)).with_entities(
-        Note.id, Note.encrypted_search_text, Note.search_text_nonce).all()
-    return jsonify({'notes': [{'id': r[0], 'encrypted_search_text': r[1], 'search_text_nonce': r[2]} for r in rows]})
+        Note.id, Note.encrypted_search_text, Note.search_text_nonce, Note.content_version).all()
+    return jsonify({'notes': [{'id': r[0], 'encrypted_search_text': r[1], 'search_text_nonce': r[2],
+                               'content_version': int(r[3] or 1)} for r in rows]})
 
 @app.route('/notes/api/notes/<string:note_id>', methods=['GET'])
 @login_required
@@ -901,9 +908,18 @@ def notes_update_note(note_id):
                 return jsonify({'error': 'STORAGE LIMIT EXCEEDED'}), 413
 
             # The old payload is still on disk here (the staged one replaces it after the commit).
-            # History counts toward quota and is skipped when it would not fit.
-            if not user or storage_used + content_size <= storage_limit:
-                _notes_snapshot_version(n, force=bool(data.get('force_version')))
+            # Keeping the old payload as history consumes the entire new payload's size.
+            force_version = bool(data.get('force_version'))
+            fits_history = not user or storage_used + content_size <= storage_limit
+            retained = fits_history and _notes_snapshot_version(n, force=force_version)
+            if force_version and not retained:
+                db.session.rollback()
+                storage.rollback_staged_note(note_id, staging_id=staging_id)
+                if not fits_history:
+                    return jsonify({'error': 'NOT ENOUGH STORAGE TO KEEP THE CURRENT VERSION'}), 413
+                if old_size > NOTES_VERSION_MAX_BYTES:
+                    return jsonify({'error': 'CURRENT VERSION EXCEEDS THE 2 MIB HISTORY LIMIT'}), 413
+                return jsonify({'error': 'COULD NOT KEEP THE CURRENT VERSION'}), 422
 
             new_version = expected_version + 1
             now = datetime.now(timezone.utc)
@@ -1005,7 +1021,7 @@ def notes_update_note(note_id):
             _release_user_quota_lock(quota_lock)
             _release_note_rewrite_lock(note_lock)
         return jsonify({'success': True, 'updated_at': now.isoformat(), 'size': content_size, 'content_version': new_version,
-                        'etag': _notes_etag_header(etag)})
+                        'version_saved': retained, 'etag': _notes_etag_header(etag)})
 
     # AUDIT FIX M4: optimistic-concurrency control for metadata-only PUTs.
     # Previously the metadata branch (title/key/notebook/pin/color/tags) did a
@@ -1300,6 +1316,11 @@ def notes_list_trash():
         'size': n.size or 0,
         'content_version': int(n.content_version or 1),
         'position': n.position or 0,
+        'is_trashed': True,
+        'encrypted_tags': n.encrypted_tags,
+        'tags_nonce': n.tags_nonce,
+        'received_from': n.received_from,
+        'updated_at': _utc_aware(n.updated_at).isoformat() if n.updated_at else None,
         'trashed_at': _utc_aware(n.trashed_at).isoformat() if n.trashed_at else None,
         'created_at': _utc_aware(n.created_at).isoformat() if n.created_at else None,
     } for n in trashed_notes]

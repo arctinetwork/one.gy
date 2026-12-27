@@ -58,7 +58,7 @@ class _StorageManagerReplicationCycle:
             # copy; if that is impossible, create the missing rows 'pending'.
             missing_note_rows = {}
             for nid, node_id in db.session.query(Note.id, StorageNode.id).join(
-                StorageNode, StorageNode.id.in_(enabled_node_ids)
+                StorageNode, db.and_(StorageNode.id.in_(enabled_node_ids), StorageNode.is_enabled.is_(True))
             ).outerjoin(NoteReplica, db.and_(
                 NoteReplica.note_id == Note.id, NoteReplica.node_id == StorageNode.id,
             )).filter(NoteReplica.id.is_(None)).all():
@@ -115,6 +115,7 @@ class _StorageManagerReplicationCycle:
             stale_query = db.session.query(Note.id).join(
                 NoteReplica, NoteReplica.note_id == Note.id
             ).filter(
+                NoteReplica.node_id.in_(enabled_node_ids),
                 db.or_(
                     NoteReplica.target_version.is_(None),
                     NoteReplica.target_version != Note.content_version,
@@ -154,6 +155,7 @@ class _StorageManagerReplicationCycle:
             _error_cooldown = timedelta(minutes=5)
             _tried = set()
             for nid, verified_at in db.session.query(NoteReplica.note_id, NoteReplica.verified_at).filter(
+                NoteReplica.node_id.in_(enabled_node_ids),
                 NoteReplica.status == 'error',
                 db.func.coalesce(NoteReplica.error_count, 0) < self.MAX_ERROR_RETRIES,
             ).all():
@@ -166,11 +168,11 @@ class _StorageManagerReplicationCycle:
                 if repaired:
                     healed_error_note_ids.add(nid)
                     print(
-                        f'[REPLICATION] Self-healed note {nid} from local '
-                        f'({repaired["local_size"]} bytes, reset {repaired["remote_reset"]} remote replicas)'
+                        f'[REPLICATION] Reconciled note {nid} '
+                        f'({repaired["local_size"]} bytes, queued {repaired["remote_reset"]} replicas)'
                     )
             if healed_error_note_ids:
-                print(f'[REPLICATION] Self-healed {len(healed_error_note_ids)} note(s) from local authoritative data')
+                print(f'[REPLICATION] Reconciled {len(healed_error_note_ids)} note(s) for retry')
         except Exception as e:
             print(f'[REPLICATION] Note reconciliation pass failed: {e}')
             try:
@@ -486,7 +488,7 @@ class _StorageManagerReplicationCycle:
         # replica row instead of loading every File id and passing them
         # back as an IN list each 10s cycle.
         _missing_file_pairs = db.session.query(File.id, StorageNode.id).join(
-            StorageNode, StorageNode.id.in_(_enabled_node_ids)
+            StorageNode, db.and_(StorageNode.id.in_(_enabled_node_ids), StorageNode.is_enabled.is_(True))
         ).outerjoin(FileReplica, db.and_(
             FileReplica.file_id == File.id, FileReplica.node_id == StorageNode.id,
         )).filter(FileReplica.id.is_(None)).all()
@@ -528,7 +530,7 @@ class _StorageManagerReplicationCycle:
         # Anti-join on the thumbnail variant matching the file's CURRENT
         # encryption mode ('e2e' if is_e2e_encrypted else 'jpg').
         _missing_thumb_rows = db.session.query(File.id, File.is_e2e_encrypted, StorageNode.id).join(
-            StorageNode, StorageNode.id.in_(_enabled_node_ids)
+            StorageNode, db.and_(StorageNode.id.in_(_enabled_node_ids), StorageNode.is_enabled.is_(True))
         ).outerjoin(ThumbnailReplica, db.and_(
             ThumbnailReplica.file_id == File.id,
             ThumbnailReplica.node_id == StorageNode.id,

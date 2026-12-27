@@ -200,6 +200,8 @@ type Capabilities struct {
 	MaxParallelTransfers int    `json:"max_parallel_transfers"`
 	PollMinSeconds       int    `json:"poll_min_seconds"`
 	Versioning           bool   `json:"versioning"`
+	RequireVersion       bool   `json:"require_version"`
+	GuardedFolderTrash   bool   `json:"guarded_folder_trash"`
 	Backups              bool   `json:"backups"`
 	MinClientVersion     string `json:"min_client_version"`
 }

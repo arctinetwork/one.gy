@@ -548,7 +548,7 @@ def _release_trashed_folder_dedupe_tokens(user_id, parent_id, client_token):
             Folder.is_trashed == True,
             Folder.parent_id.is_(None) if parent_id is None else Folder.parent_id == parent_id,
         ).update({'client_dedupe_token': None}, synchronize_session=False)
-        db.session.commit()
+        # Commit with the retry so the placement lock survives the release.
     except Exception as e:
         try:
             db.session.rollback()
@@ -596,34 +596,27 @@ def _create_folder_once(user, parent_id, folder_name, folder_is_e2e,
             folder.encrypted_name_key = encrypted_fields['encrypted_name_key']
             folder.name_key_nonce = encrypted_fields['name_key_nonce']
             folder.name = f'encrypted_folder_{uuid.uuid4().hex[:8]}'
-        db.session.add(folder)
-        touch_folder(parent_id)
-        try:
-            db.session.commit()
-        except _IdempotencyIntegrityError as _token_err:
-            # AUDIT FIX M9: uq_folder_dedupe_sibling is the DB-level backstop
-            # behind the folder creation lock. Losing that race is an idempotent
-            # retry, not a failure: return the live sibling the winner created
-            # (or release trashed duplicates and retry once) instead of 500-ing.
-            if not client_token or 'client_dedupe_token' not in str(getattr(_token_err, 'orig', _token_err)).lower():
-                raise
-            db.session.rollback()
-            winner = _find_live_folder_creation_winner(user.id, parent_id, client_token, plaintext_name)
-            if not winner and _release_trashed_folder_dedupe_tokens(user.id, parent_id, client_token):
+        for attempt in range(2):
+            try:
                 db.session.add(folder)
                 touch_folder(parent_id)
-                try:
-                    db.session.commit()
-                    print(f'[FOLDER] Committed folder after releasing trashed duplicate dedupe tokens (user {user.id})')
-                    return folder, False, None
-                except _IdempotencyIntegrityError:
+                db.session.commit()
+                return folder, False, None
+            except _IdempotencyIntegrityError as error:
+                # M9: losing the sibling-token race is an idempotent retry.
+                db.session.rollback()
+                if not client_token or not _matches_duplicate_key(error, {
+                        'uq_folder_dedupe_sibling': 'folder.user_id, folder.parent_id, folder.client_dedupe_token'}):
+                    raise
+                # Rollback released the parent's FOR UPDATE lock.
+                if not _lock_live_folder_for_placement(parent_id, user.id):
+                    return None, False, 'parent_not_found'
+                winner = _find_live_folder_creation_winner(user.id, parent_id, client_token, plaintext_name)
+                if winner:
+                    return winner, True, None
+                if attempt or not _release_trashed_folder_dedupe_tokens(user.id, parent_id, client_token):
                     db.session.rollback()
-                    winner = _find_live_folder_creation_winner(user.id, parent_id, client_token, plaintext_name)
-            if winner:
-                print(f'[FOLDER] Reused existing folder {winner.id} for dedupe token after DB unique backstop')
-                return winner, True, None
-            raise
-        return folder, False, None
+                    raise RuntimeError('Folder creation token is busy') from error
     finally:
         _release_lifecycle_lock(lifecycle_lock)
         _release_folder_creation_lock(creation_lock)
@@ -730,11 +723,25 @@ def create_folder():
         return jsonify({'error': 'Folder creation is busy. Please try again.'}), 503
     if create_error == 'parent_not_found':
         return jsonify({'error': 'Parent folder not found'}), 404
+    result = {'success': True, 'folder_id': folder.id}
     if existing:
-        return jsonify({'success': True, 'folder_id': folder.id, 'existing': True})
+        result['existing'] = True
+    else:
+        print(f'[FOLDER] Created folder: {_log_safe(folder.name)} by user: {user.username}')
 
-    print(f'[FOLDER] Created folder: {_log_safe(folder.name)} by user: {user.username}')
-    return jsonify({'success': True, 'folder_id': folder.id})
+    # A deduplicated create may have won with a different name key. Return
+    # the stored owner wrap, not the one supplied by this request.
+    if folder.encrypted_name_key and not (folder.link_encrypted_name_key and folder.link_name_key_nonce):
+        ancestor = get_shared_ancestor_info(folder.id)
+        if ancestor:
+            result.update({
+                'needs_link_keys': True,
+                'ancestor_share_token': ancestor['share_token'],
+                'ancestor_folder_id': ancestor['folder_id'],
+                'folders': [{'id': folder.id, 'encrypted_name_key': folder.encrypted_name_key,
+                             'name_key_nonce': folder.name_key_nonce}],
+            })
+    return jsonify(result)
 
 # AUDIT FIX D3 (recursive folder walks must provably terminate): a single bad
 # `parent_id` row (a cycle) used to hang any walker that lacked a visited set --

@@ -53,6 +53,8 @@ for (const target of targets) {
   build(['--linux', target, ...rest]);
   for (const f of updateFiles()) {
     const doc = yaml.load(fs.readFileSync(path.join(DIST, f), 'utf8'));
+    // Merging keeps the first target's version; don't mask a mismatched build.
+    if (doc?.version !== version) throw new Error(`${target}: expected version ${version} in ${f}`);
     if (!merged.has(f)) merged.set(f, { ...doc, files: [] });
     const into = merged.get(f).files;
     for (const file of doc.files || []) if (!into.some((x) => x.url === file.url)) into.push(file);

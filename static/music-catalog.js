@@ -37,7 +37,7 @@ window.MuCatalog = function (M) {
   function keep (kind, o) {
     var key = kind + ':' + o.dz_id, old = groups.get(key) || {}
     objs.set(key, o)
-    groups.set(key, { state: o.state || 'new', request_id: old.request_id, done: o.progress ? o.progress.done : old.done, total: o.progress ? o.progress.total : old.total })
+    groups.set(key, { state: o.state || 'new', request_id: o.request_id || old.request_id, done: o.progress ? o.progress.done : old.done, total: o.progress ? o.progress.total : old.total })
   }
   // A catalog Song as a track row: held songs are their library row
   function row (s) {
@@ -136,7 +136,7 @@ window.MuCatalog = function (M) {
       if (r && r.status === 403) level = 'off'
       return null
     }
-    var tracksState = d.state === 'pending' ? 'pending' : 'adding'
+    var tracksState = ['pending', 'rejected', 'unavailable'].includes(d.state) ? d.state : 'adding'
     if (kind === 'song') {
       songs.set(id, Object.assign(songs.get(id) || {}, { state: d.state === 'ready' ? 'adding' : d.state }))
       checkOnce.add(id)   // ready: the status call brings its library row
@@ -145,7 +145,8 @@ window.MuCatalog = function (M) {
       setGroup(key, { state: d.state, request_id: d.request_id, done: 0, total: (d.tracks || []).length })
       ;(d.tracks || []).forEach(function (t) {
         var tid = 'dz:' + t, s = stateOf(tid)
-        if (s !== 'ready' && s !== 'adding') setSong(tid, tracksState)
+        if (s !== 'ready' && (s !== 'adding' || tracksState === 'unavailable')) setSong(tid, tracksState)
+        if (tracksState === 'unavailable') checkOnce.add(tid)
       })
       if (kind === 'artist') loadFollows()
     }
@@ -209,7 +210,8 @@ window.MuCatalog = function (M) {
     })
     checkOnce.forEach(function (id) { if (ids.indexOf(id) < 0) ids.push(id) })
     groups.forEach(function (g, key) {
-      if (g.state === 'adding' && g.request_id && key.indexOf('album:') === 0 && onScreen('[data-album="dz:' + key.slice(6) + '"]')) reqs.push(g.request_id)
+      if (g.state === 'adding' && g.request_id && key.indexOf('album:') === 0 &&
+        (onScreen('[data-album="dz:' + key.slice(6) + '"]') || (page && page.key === key && onScreen('#muCatHead')))) reqs.push(g.request_id)
     })
     return { songs: ids.slice(0, 200), requests: reqs.slice(0, 50) }
   }
@@ -224,7 +226,7 @@ window.MuCatalog = function (M) {
   async function poll () {
     pollT = 0
     var p = pending()
-    checkOnce.clear()
+    p.songs.forEach(function (id) { checkOnce.delete(id) })
     if (p.songs.length || p.requests.length) {
       polling = true
       try {
@@ -250,9 +252,7 @@ window.MuCatalog = function (M) {
       var n = d.requests[rid]
       groups.forEach(function (g, key) {
         if (String(g.request_id) !== String(rid)) return
-        var st = n.state === 'pending' || n.state === 'rejected' ? n.state : n.total && n.done >= n.total ? 'ready' : 'adding'
-        if (key.indexOf('artist:') === 0) st = st === 'pending' || st === 'rejected' ? st : 'following'
-        setGroup(key, { state: st, done: n.done || 0, total: n.total || 0 })
+        setGroup(key, { state: n.state, done: n.done || 0, total: n.total || 0 })
       })
     })
     // The server rewrote ready placeholders to their library ids: show them as such
@@ -374,7 +374,7 @@ window.MuCatalog = function (M) {
     var ready = page.ids.filter(function (id) { return stateOf(id) === 'ready' }).length
     var adding = page.ids.some(function (id) { return stateOf(id) === 'adding' })
     var progress = adding ? ' · ' + ready + ' of ' + total + ' ready' : ''
-    if (page.kind === 'album' && total && ready === total) st = 'ready'
+    if (page.kind === 'album' && st === 'new' && total && ready === total && total === page.total) st = 'ready'
     if (st === 'new') return addButton(page.kind, page.dz, true)
     if (st === 'following') {
       return '<button type="button" class="mu-cat-btn is-on" data-cat-act="unfollow" data-dz="' + page.dz + '" aria-pressed="true" title="Unfollow">Following</button>' +
@@ -422,7 +422,7 @@ window.MuCatalog = function (M) {
       if (r.level) level = r.level
       var al = r.album, tracks = (r.tracks || []).map(function (s, i) { return Object.assign({}, row(s), { track_number: i + 1 }) })
       keep('album', al)
-      page = { key: 'album:' + al.dz_id, kind: 'album', dz: al.dz_id, ids: (r.tracks || []).map(function (s) { return s.id }) }
+      page = { key: 'album:' + al.dz_id, kind: 'album', dz: al.dz_id, total: al.total_tracks, ids: (r.tracks || []).map(function (s) { return s.id }) }
       M.setCur({ tracks: tracks, albumName: al.name, key: 'catalog-album:' + dz })
       M.wash(al.cover_url)
       var h = M.hero({ html: M.cover(al.cover_url, '', 640, true) }, M.typeLabel(al.album_type) || 'Album', al.name,

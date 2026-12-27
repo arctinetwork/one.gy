@@ -1,4 +1,4 @@
-# Available song IDs cache -- only songs with audio.opus on disk
+# Available song IDs cache -- published songs with streamable audio on disk
 _AVAILABLE_SONG_IDS = set()
 # AUDIT FIX A16: _scan_available_songs() used to run exactly ONCE at import with
 # no scheduler job, CLI command or admin route to re-run it, so songs added to
@@ -14,8 +14,8 @@ _MUSIC_AVAILABLE_TABLE = 'available_song_ids'
 # worker published or removed songs.
 _AVAILABLE_SONGS_DB_MTIME = None
 # Library-wide catalog payloads (the same for every user), rebuilt once per
-# library snapshot instead of on every request: name -> (key, value). The key is
-# the mtime of the last completed scan, set after its set swap, so a payload
+# library snapshot instead of on every request: name -> (key, value). The key
+# includes the available ids as well as the mtime, so a payload
 # cached under a key always saw that scan's songs.
 _MUSIC_CATALOG_CACHE = {}
 _MUSIC_CATALOG_KEY = None
@@ -45,20 +45,45 @@ def _music_library_mtime():
             stamps.append(st.st_mtime_ns)
     return max(stamps) if stamps else None
 
+def _music_audio_path(song_id):
+    """Use the same physical file check for scanning, readiness and streaming."""
+    import stat
+    if not song_id or song_id in ('.', '..') or os.path.basename(song_id) != song_id:
+        return None
+    folder = os.path.join(MUSIC_LIBRARY_PATH, 'songs', song_id)
+    if os.path.islink(folder):
+        return None
+    for name in ('audio.opus', 'audio.m4a'):
+        path = os.path.join(folder, name)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size:
+            return path
+    return None
+
+
+def _music_playable(song_id):
+    """Recheck request results even between scheduled inventory scans."""
+    return song_id in _AVAILABLE_SONG_IDS and _music_audio_path(song_id) is not None
+
+
 def _published_song_ids():
-    """Song ids listed in library.db `files` (libraries written by music_worker.py),
-    or None for an older library without that table."""
+    """Published ids with physical audio. Pre-inventory libraries use songs alone."""
     import sqlite3
     db_path = os.path.join(MUSIC_LIBRARY_PATH, 'library.db')
     if not os.path.isfile(db_path):
-        return None
+        return set()
     conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
     try:
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files'").fetchone():
-            return None
-        return {row[0] for row in conn.execute('SELECT song_id FROM files')}
+        sql = 'SELECT s.id FROM songs s'
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files'").fetchone():
+            sql += ' JOIN files f ON f.song_id = s.id'
+        ids = [row[0] for row in conn.execute(sql)]
     finally:
         conn.close()
+    return {song_id for song_id in ids if _music_audio_path(song_id)}
 
 def _music_catalog_version():
     """library.db's catalog_version, or None (no library, or one from a worker
@@ -93,21 +118,6 @@ def _scan_available_songs():
     except Exception as e:
         print(f'[MUSIC] Error reading library.db files: {e}')
         return
-    if available is None:
-        songs_dir = os.path.join(MUSIC_LIBRARY_PATH, 'songs')
-        if not os.path.isdir(songs_dir):
-            print(f'[MUSIC] Songs directory not found: {songs_dir}')
-            return
-        available = set()
-        try:
-            for entry in os.scandir(songs_dir):
-                if entry.is_dir():
-                    audio_path = os.path.join(entry.path, 'audio.opus')
-                    if os.path.isfile(audio_path):
-                        available.add(entry.name)
-        except Exception as e:
-            print(f'[MUSIC] Error scanning songs directory: {e}')
-            return
     previous = _AVAILABLE_SONG_IDS
     _AVAILABLE_SONGS_SCANNED_AT = time.monotonic()
     if available != previous:
@@ -116,7 +126,9 @@ def _scan_available_songs():
         print(f'[MUSIC] Found {len(available)} songs with audio on disk (was {len(previous)})')
     # Metadata may have changed even when the set did not.
     if version is None or version != _MUSIC_CATALOG_VERSION or available != previous or _MUSIC_CATALOG_KEY is None:
-        _MUSIC_CATALOG_KEY = mtime
+        # Losing or restoring audio alone does not change the database mtime.
+        digest = hashlib.sha256('\0'.join(sorted(available)).encode()).hexdigest()[:16]
+        _MUSIC_CATALOG_KEY = f'{mtime}-{digest}'
     _MUSIC_CATALOG_VERSION = version
 
 def maybe_rescan_available_songs(force=False):
@@ -698,14 +710,14 @@ def _music_search_score(tokens, text):
         score += 50
     return score
 
-def _enrich_songs_from_library(song_ids):
+def _enrich_songs_from_library(song_ids, user_id=None):
     """Given a list of song IDs, return enriched song data from library.db.
     Catalog ids ('dz:<id>', likes and playlist rows of songs not published yet)
     come back as placeholders (_music_dz_placeholders)."""
     if not song_ids:
         return []
     song_ids = list(song_ids)
-    catalog = _music_dz_placeholders(song_ids)
+    catalog = _music_dz_placeholders(song_ids, user_id)
     if not _music_library_available():
         return [catalog[sid] for sid in song_ids if sid in catalog]
     conn = _get_music_db()
@@ -765,18 +777,17 @@ def _enrich_songs_from_library(song_ids):
                 'cover_path': _resolve_cover_path(r['cover_path'], r['id']),
                 'artists': primary,
                 'featured_artists': featured,
-                'available': r['id'] in _AVAILABLE_SONG_IDS,
+                'available': _music_playable(r['id']),
             }
         song_map.update(catalog)
         return [song_map[sid] for sid in song_ids if sid in song_map]
     finally:
         conn.close()
 
-def _music_dz_placeholders(song_ids):
+def _music_dz_placeholders(song_ids, user_id=None):
     """'dz:<id>' -> placeholder song for the catalog ids among song_ids
     (412_music_requests.py): title, artist and cover from a song request of any
-    user, album name from the download job, state from the job (else from the
-    request: 'pending' or 'rejected')."""
+    user, album name from the job, request marks from the viewer alone."""
     ids = {}
     for song_id in song_ids:
         dz_id = _music_dz_id(song_id)
@@ -790,6 +801,7 @@ def _music_dz_placeholders(song_ids):
         for req in MusicRequest.query.filter(MusicRequest.kind == 'song', MusicRequest.dz_id.in_(chunk)) \
                 .order_by(MusicRequest.state, MusicRequest.id):
             reqs.setdefault(req.dz_id, req)
+    marks = _music_user_track_marks(user_id) if user_id is not None else {}
     jobs = _music_jobs(ids)
     result = {}
     for dz_id, song_id in ids.items():
@@ -800,7 +812,7 @@ def _music_dz_placeholders(song_ids):
             payload = json.loads(job.payload) if job is not None else {}
         except ValueError:
             payload = {}
-        mark = req.state if req is not None and req.state in ('pending', 'rejected') else None
+        mark = marks.get(dz_id)
         artist_dz = req.artist_dz if req is not None else payload.get('artist_dz')
         result[song_id] = {
             'id': song_id,

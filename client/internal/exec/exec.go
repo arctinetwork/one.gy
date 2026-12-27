@@ -108,17 +108,18 @@ func New(env *Env, s Sync) *Executor { return &Executor{env: env, s: s} }
 // record is the journal's pre_json: the planned op plus what the executor
 // learned on the way (persisted with every state change).
 type record struct {
-	Op       reconcile.Op               `json:"op"`
-	UploadID string                     `json:"upload_id,omitempty"` // random, so it is unique per user across devices and DB rebuilds
-	FileID   string                     `json:"file_id,omitempty"`   // proposed id of a new file
-	Folder   *api.CreateFolderRequest   `json:"folder,omitempty"`
-	Up       *upState                   `json:"up,omitempty"`
-	SHA256   string                     `json:"sha256,omitempty"` // verified plaintext hash (downloads)
-	E2EE     bool                       `json:"e2ee,omitempty"`   // the downloaded node was end-to-end encrypted
-	Seq      int64                      `json:"seq,omitempty"`    // if_seq for the next step of a move
-	Node     *api.Node                  `json:"node,omitempty"`   // remote result
-	Debris   string                     `json:"debris,omitempty"`
-	Meta     map[string]json.RawMessage `json:"meta,omitempty"`
+	Op            reconcile.Op               `json:"op"`
+	UploadID      string                     `json:"upload_id,omitempty"` // random, so it is unique per user across devices and DB rebuilds
+	FileID        string                     `json:"file_id,omitempty"`   // proposed id of a new file
+	Folder        *api.CreateFolderRequest   `json:"folder,omitempty"`
+	Up            *upState                   `json:"up,omitempty"`
+	SHA256        string                     `json:"sha256,omitempty"` // verified plaintext hash (downloads)
+	E2EE          bool                       `json:"e2ee,omitempty"`   // the downloaded node was end-to-end encrypted
+	Seq           int64                      `json:"seq,omitempty"`    // if_seq for the next step of a move
+	Node          *api.Node                  `json:"node,omitempty"`   // remote result
+	Debris        string                     `json:"debris,omitempty"`
+	DebrisPending bool                       `json:"debris_pending,omitempty"` // older records with a path already moved it
+	Meta          map[string]json.RawMessage `json:"meta,omitempty"`
 }
 
 type job struct {
@@ -158,7 +159,7 @@ func (j *job) commit(ctx context.Context, fn func(tx *sql.Tx) error) error {
 		if err := fn(tx); err != nil {
 			return err
 		}
-		return state.FinishOpTx(tx, j.row.ID, state.OpCommitted, "")
+		return j.finishTx(tx, state.OpCommitted, "")
 	})
 }
 
@@ -211,9 +212,12 @@ func (x *Executor) Recover(ctx context.Context) error {
 	x.dropStaleStashes()
 	for _, row := range ops {
 		var rec record
+		// Older journals don't distinguish ordinary edits from overwrites
+		// that must retain the old version. Current edits explicitly store false.
+		rec.Op.RequireVersion = row.Kind == string(reconcile.Upload)
 		if err := json.Unmarshal([]byte(row.Pre), &rec); err != nil {
 			slog.Error("journal: unreadable op, dropping it", "op", row.ID, "err", err)
-			if err := x.finish(row.ID, state.OpFailed, "unreadable journal record"); err != nil {
+			if err := x.env.DB.FinishOp(ctx, row.ID, state.OpFailed, "unreadable journal record"); err != nil {
 				return err
 			}
 			continue
@@ -227,7 +231,11 @@ func (x *Executor) Recover(ctx context.Context) error {
 			continue
 		}
 		slog.Info("journal: resuming op", "op", row.ID, "kind", row.Kind, "state", row.State)
-		err := x.run(ctx, &job{x: x, row: row, rec: &rec}, nil)
+		j := &job{x: x, row: row, rec: &rec}
+		if err := j.resumeDebris(); err != nil {
+			return err
+		}
+		err := x.run(ctx, j, nil)
 		if errors.Is(err, ErrCrashed) || errors.Is(err, api.ErrOffline) || ctx.Err() != nil {
 			return err
 		}
@@ -257,7 +265,7 @@ func (x *Executor) run(ctx context.Context, j *job, before func()) (err error) {
 		err = fmt.Errorf("%w: %v", logx.ErrPanic, r)
 		x.abortSession(j.row.ID)
 		x.cleanup(j.row.ID)
-		if ferr := x.finish(j.row.ID, state.OpFailed, err.Error()); ferr != nil {
+		if ferr := j.finish(state.OpFailed, err.Error()); ferr != nil {
 			err = errors.Join(err, ferr)
 		}
 	}()
@@ -274,23 +282,43 @@ func (x *Executor) run(ctx context.Context, j *job, before func()) (err error) {
 	case errors.Is(err, ErrSuperseded):
 		x.abortSession(j.row.ID)
 		x.cleanup(j.row.ID)
-		if ferr := x.finish(j.row.ID, state.OpSuperseded, ""); ferr != nil {
+		if ferr := j.finish(state.OpSuperseded, ""); ferr != nil {
 			return ferr // not dropped quietly: the journal still has the op
 		}
 		return err
 	}
 	x.abortSession(j.row.ID)
 	x.cleanup(j.row.ID)
-	if ferr := x.finish(j.row.ID, state.OpFailed, err.Error()); ferr != nil {
+	if ferr := j.finish(state.OpFailed, err.Error()); ferr != nil {
 		return errors.Join(err, ferr)
 	}
 	return err
 }
 
+// Keep the debris entry and the terminal journal state atomic even if a
+// concurrent edit supersedes the op or placement and rollback both fail.
+func (j *job) finishTx(tx *sql.Tx, st, msg string) error {
+	if j.hasDebris() {
+		o := j.rec.Op
+		reason := o.Reason
+		if o.Kind == reconcile.Download {
+			reason = "replaced by a download"
+			if st != state.OpCommitted {
+				reason += " that could not be applied"
+			}
+		}
+		if err := state.AddDebris(tx, j.x.s.ID, o.Path, j.rec.Debris, reason); err != nil {
+			return err
+		}
+	}
+	return state.FinishOpTx(tx, j.row.ID, st, msg)
+}
+
 // finish closes an op's journal row. A failure leaves the row open, so the
 // state DB no longer matches what happened (Recover would resume the op).
-func (x *Executor) finish(opID int64, st, msg string) error {
-	err := x.env.DB.FinishOp(context.Background(), opID, st, msg)
+func (j *job) finish(st, msg string) error {
+	opID := j.row.ID
+	err := j.x.env.DB.Tx(context.Background(), func(tx *sql.Tx) error { return j.finishTx(tx, st, msg) })
 	if err != nil {
 		slog.Error("journal: could not close op", "op", opID, "state", st, "err", err)
 		return fmt.Errorf("journal: could not close op %d: %w", opID, err)

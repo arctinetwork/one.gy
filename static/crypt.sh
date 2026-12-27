@@ -359,7 +359,15 @@ fi
 # ── handle output file conflict ──────────────────────────────
 # Note (F8): choosing "replace" no longer risks the original — the decrypt
 # runs into a temp file and is only renamed over the target on SUCCESS.
-if [[ -e "$OUTPUT_FILE" ]]; then
+REPLACE_OUTPUT=0
+while true; do
+  if [[ -z "$OUTPUT_FILE" || -L "$OUTPUT_FILE" || -d "$OUTPUT_FILE" || ( -e "$OUTPUT_FILE" && ! -f "$OUTPUT_FILE" ) || "$OUTPUT_FILE" -ef "$INPUT_FILE" ]]; then
+    printf '  Choose a different output file (not the input, a link or a directory): ' >&2
+    IFS= read -r OUTPUT_FILE
+    continue
+  fi
+  [[ "$OUTPUT_FILE" == -* ]] && OUTPUT_FILE="./$OUTPUT_FILE"
+  [[ -e "$OUTPUT_FILE" ]] || break
   header
   [[ $MODE -eq 0 ]] && echo -e "  Mode: ${GREEN}${BOLD}ENCRYPT${RESET}\n" \
                      || echo -e "  Mode: ${YELLOW}${BOLD}DECRYPT${RESET}\n"
@@ -381,10 +389,12 @@ if [[ -e "$OUTPUT_FILE" ]]; then
                        || echo -e "  Mode: ${YELLOW}${BOLD}DECRYPT${RESET}\n"
     echo -e "  Input:  ${DIM}${INPUT_FILE}${RESET}\n"
     echo -en "  ${BOLD}New output file name:${RESET} "
-    read -r OUTPUT_FILE
+    IFS= read -r OUTPUT_FILE
+    continue
   fi
-  # CONFLICT==0 (replace): OUTPUT_FILE kept — replaced only after success (F8)
-fi
+  REPLACE_OUTPUT=1
+  break
+done
 
 # ── step 4: password source ──────────────────────────────────
 header
@@ -445,7 +455,11 @@ _finalize() {
   # Replacing keeps the existing file's mode; a new ciphertext gets the umask
   # default, a new plaintext stays owner-only (0600).
   local mode
-  if [[ -e "$OUTPUT_FILE" ]]; then
+  if [[ $REPLACE_OUTPUT -eq 1 ]]; then
+    if [[ ! -f "$OUTPUT_FILE" || -L "$OUTPUT_FILE" || "$OUTPUT_FILE" -ef "$INPUT_FILE" ]]; then
+      printf 'Output destination changed; refusing to replace it.\n' >&2
+      return 1
+    fi
     mode="$(_mode_of "$OUTPUT_FILE")"
   elif [[ $MODE -eq 0 ]]; then
     mode="$(_default_mode)"
@@ -453,7 +467,20 @@ _finalize() {
     mode=600
   fi
   chmod "$mode" "$TMP_OUT" 2>/dev/null || true
-  mv -f "$TMP_OUT" "$OUTPUT_FILE"
+  if [[ $REPLACE_OUTPUT -eq 1 ]]; then
+    if [[ $OSTYPE == darwin* ]]; then
+      mv -fh "$TMP_OUT" "$OUTPUT_FILE"
+    else
+      mv -fT -- "$TMP_OUT" "$OUTPUT_FILE"
+    fi
+  else
+    # link(2) fails atomically if another writer already took the name.
+    if ! link "$TMP_OUT" "$OUTPUT_FILE"; then
+      printf 'Could not publish output without overwriting another file.\n' >&2
+      return 1
+    fi
+    rm -f "$TMP_OUT"
+  fi
   TMP_OUT=""
 }
 

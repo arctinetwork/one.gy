@@ -558,7 +558,7 @@ def api_permission_required(*perms):
 
 # ─── Desktop device tokens (desktop/docs/sync-api.md) ─────────────────────────
 DEVICE_TOKEN_PREFIX = 'dev_'
-# Devices get every API permission except key management.
+# Desktop devices get every API permission except key management.
 DEVICE_PERMISSIONS = frozenset({'read', 'download', 'write', 'delete', 'restore'})
 MIN_DESKTOP_CLIENT_VERSION = '0.1.0'
 
@@ -575,10 +575,58 @@ def _request_has_device_token():
     return request.headers.get('Authorization', '').startswith('Bearer ' + DEVICE_TOKEN_PREFIX)
 
 
+_PHOTO_UPLOAD_METHODS = {
+    'apiv1_device_delete_self': 'DELETE',
+    'apiv1_sync_upload_session_create': 'POST',
+    'apiv1_sync_upload_session_status': 'GET',
+    'apiv1_sync_upload_part': 'PUT',
+    'apiv1_sync_upload_complete': 'POST',
+}
+_PHOTO_BACKUP_ENDPOINTS = {
+    'ios': {**_PHOTO_UPLOAD_METHODS, 'apiv1_sync_upload_session_delete': 'DELETE'},
+    'macos': {**_PHOTO_UPLOAD_METHODS, 'apiv1_sync_upload_replication': 'GET'},
+}
+
+
+def _photo_backup_folder(user_id, folder_id):
+    # The client verifies the encrypted root folder's name before enrollment.
+    folder = Folder.query.filter_by(id=folder_id, user_id=user_id, parent_id=None, is_trashed=False).first()
+    return bool(folder and not folder.is_backup and (folder.encrypted_name or folder.name == 'iPhone Backup'))
+
+
+def _photo_backup_scope_allows(device):
+    if request.endpoint == 'apiv1_device_delete_self':
+        return True
+    try:
+        scope = json.loads(device.sync_scope or '{}')
+    except ValueError:
+        return False
+    folder_id = scope.get('backup_folder_id') if isinstance(scope, dict) else None
+    if type(folder_id) is not int or not 0 < folder_id < 2**31:
+        return False
+    if request.endpoint == 'apiv1_sync_upload_session_create':
+        body = _sync_json_body()
+        if not (body and body.get('mode') == 'e2ee' and body.get('replace_file_id') is None
+                and body.get('base_content_version') is None and type(body.get('folder_id')) is int
+                and body['folder_id'] == folder_id):
+            return False
+        # The relay neither probes caller-chosen file IDs nor publishes share keys.
+        if device.platform == 'macos' and any(body.get(key) is not None for key in ('file_id', *_SYNC_FOLDER_LINK_FIELDS)):
+            return False
+    else:
+        upload = _sync_load_session(request.view_args['session_id'])
+        if not (upload and upload.device_id == device.id and upload.mode == 'e2ee'
+                and upload.replace_file_id is None and upload.base_content_version is None
+                and upload.folder_id == folder_id):
+            return False
+        g.photo_upload = upload
+    return _photo_backup_folder(device.user_id, folder_id)
+
+
 def _request_device_auth():
     """Resolve this request's Bearer dev_ token once (cached on g; the rate
     limiter and the decorator both ask). Returns (device, user, error_code) with
-    error_code None, 'invalid_token' or 'device_revoked'; (None, None, None) when
+    error_code None on success; (None, None, None) when
     the request carries no device token."""
     cached = getattr(g, '_device_auth', None)
     if cached is not None:
@@ -593,6 +641,9 @@ def _request_device_auth():
             result = (None, None, 'device_revoked')
         elif device.pop_public_key and not _device_pop_signature_ok(device):
             result = (None, None, 'invalid_signature')
+        elif (device.platform in _PHOTO_BACKUP_ENDPOINTS
+              and _PHOTO_BACKUP_ENDPOINTS[device.platform].get(request.endpoint) != request.method):
+            result = (None, None, 'forbidden')
         else:
             user = db.session.get(User, device.user_id)
             result = (device, user, None) if user else (None, None, 'invalid_token')
@@ -665,7 +716,7 @@ def _session_device_state():
     if not device_id:
         return None
     device = db.session.get(Device, device_id)
-    if not device or not device.is_active:
+    if not device or not device.is_active or device.platform in _PHOTO_BACKUP_ENDPOINTS:
         return 'gone'
     return 'unlocked' if _device_grant_live(device) else 'locked'
 
@@ -861,6 +912,8 @@ def device_auth_required(f):
             return _sync_error(401, 'device_revoked', 'This device was removed')
         if error == 'invalid_signature':
             return _sync_error(401, 'invalid_signature', 'Request signature missing, stale or invalid')
+        if error == 'forbidden':
+            return _sync_error(403, 'forbidden', 'Device tokens cannot use this endpoint')
         if device is None:
             return _sync_error(401, 'invalid_token', 'Missing or invalid device token')
         if _device_client_too_old():
@@ -869,6 +922,16 @@ def device_auth_required(f):
         _touch_device_last_seen(device)
         g.api_user = user
         g.device = device
+        if device.platform in _PHOTO_BACKUP_ENDPOINTS:
+            g.device_unlocked = False
+            if not _photo_backup_scope_allows(device):
+                return _sync_error(403, 'forbidden', 'Outside backup upload scope')
+            # Committed session rows may still exist until the next cleanup sweep.
+            upload = getattr(g, 'photo_upload', None)
+            if (device.platform == 'macos' and upload is not None
+                    and _sync_aware(upload.expires_at) <= datetime.now(timezone.utc)):
+                return _sync_error(404, 'not_found', 'Upload session not found')
+            return f(*args, **kwargs)
         g.device_unlocked = not device.lock_enabled or _request_has_device_grant(device)
         if not g.device_unlocked:
             from werkzeug.exceptions import BadRequest, RequestEntityTooLarge

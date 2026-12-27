@@ -52,6 +52,21 @@ def generate_short_code(length=8):
 _SHORT_CODE_COMMIT_ATTEMPTS = 6
 
 
+def _matches_duplicate_key(error, indexes):
+    """Match SQLite's exact column list or MariaDB's 1062 index name, never the duplicate value."""
+    orig = error.orig
+    message = str(orig).lower().strip()
+    if message.startswith('unique constraint failed: '):
+        return message.partition(': ')[2] in indexes.values()
+    args = getattr(orig, 'args', ())
+    if getattr(orig, 'errno', None) != 1062 and (not args or args[0] != 1062):
+        return False
+    if len(args) > 1:
+        message = str(args[1]).lower().strip()
+    key = re.search(r'''for key ['"`]?([\w.]+)['"`]?$''', message)
+    return bool(key and key.group(1).rsplit('.', 1)[-1] in indexes)
+
+
 def _commit_with_short_code_retry(file_record):
     """Commit the session, redrawing File.short_code on a uniqueness collision.
 
@@ -70,13 +85,18 @@ def _commit_with_short_code_retry(file_record):
 
     Once step 2's flush succeeds, this transaction holds the unique-index entry,
     so the outer COMMIT cannot collide."""
-    from sqlalchemy.exc import IntegrityError as _IntegrityError
     desired_code = getattr(file_record, 'short_code', None)
-    if not desired_code:
-        db.session.commit()
-        return
-    file_record.short_code = None
-    db.session.flush()
+    if desired_code:
+        file_record.short_code = None
+        db.session.flush()
+        if not _assign_short_code_with_retry(file_record, desired_code):
+            raise RuntimeError('COULD NOT ALLOCATE A UNIQUE SHORT CODE')
+    db.session.commit()
+
+
+def _assign_short_code_with_retry(file_record, desired_code):
+    """Reserve a code on a flushed File without committing the upload transaction."""
+    from sqlalchemy.exc import IntegrityError as _IntegrityError
     for attempt in range(_SHORT_CODE_COMMIT_ATTEMPTS):
         savepoint = db.session.begin_nested()
         try:
@@ -88,16 +108,15 @@ def _commit_with_short_code_retry(file_record):
                 savepoint.rollback()
             except Exception:
                 raise e
-            message = str(getattr(e, 'orig', e)).lower()
-            if 'short_code' not in message:
+            if not _matches_duplicate_key(e, {'short_code': 'file.short_code'}):
                 raise
+            if attempt + 1 == _SHORT_CODE_COMMIT_ATTEMPTS:
+                return False
             desired_code = generate_short_code()
             print(f'[UPLOAD] Short code collision for {file_record.id}; redrew a fresh code '
                   f'(attempt {attempt + 1}/{_SHORT_CODE_COMMIT_ATTEMPTS})')
             continue
-        db.session.commit()
-        return
-    raise RuntimeError('COULD NOT ALLOCATE A UNIQUE SHORT CODE')
+        return True
 
 # AUDIT FIX (residual zip-slip): a Windows drive prefix survives the segment
 # walk above. After '\' -> '/' normalisation 'C:\evil.txt' becomes the two

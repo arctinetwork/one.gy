@@ -31,7 +31,13 @@ func TestRenameFallbackLinux(t *testing.T) {
 	if err := renameNoReplaceFallback(filepath.Join(dir, "d1"), filepath.Join(dir, "d2")); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("dir fallback over existing: %v", err)
 	}
-	if err := renameNoReplaceFallback(filepath.Join(dir, "d1"), filepath.Join(dir, "d3")); err != nil {
-		t.Fatal(err)
+	if err := renameNoReplaceFallback(filepath.Join(dir, "d1"), filepath.Join(dir, "d3")); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("directory fallback must fail closed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "d1")); err != nil {
+		t.Fatalf("source directory lost: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "d3")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("destination directory created: %v", err)
 	}
 }

@@ -252,6 +252,7 @@ def folder_files_list(folder_id):
                 result.append({
                     'id': f.id,
                     'name': f.orig_name,
+                    'revision': _file_edit_revision(f),
                     'is_e2e': f.is_e2e_encrypted,
                     'is_public': f.is_public,
                     'size': f.size,
@@ -642,6 +643,7 @@ def file_manage_data(file_id):
     return jsonify({
         'id': file.id,
         'name': file.orig_name,
+        'revision': _file_edit_revision(file),
         'size': file.size,
         'size_formatted': format_bytes_for_filesize(file.size),
         'uploaded': file.get_upload_time_aware().strftime('%b %d, %Y %H:%M'),
@@ -989,10 +991,22 @@ def set_folder_password(folder_id):
     return jsonify({'success': True, 'has_password': folder.password_hash is not None})
 
 def _staged_rewrite_pending(file):
-    """AUDIT FIX: a committed conversion whose payload swap failed leaves .new/.committed
-    until recovery; until then the row's encryption state does not describe the disk."""
-    return any(os.path.exists(storage._local_backend.get_path('files', file.filename + suffix))
-               for suffix in ('.new', '.committed'))
+    try:
+        backend = storage._require_local_backend()
+        for suffix in ('.new', '.committed', '.meta'):
+            try:
+                os.lstat(backend.get_path('files', file.filename + suffix))
+            except FileNotFoundError:
+                continue
+            return True
+    except (OSError, RuntimeError) as e:
+        # An unreadable slot is not an empty slot. No rollback belongs to this request.
+        print(f'[STORAGE] Cannot inspect staged rewrite for {file.id}: {e}')
+        return True
+    return False
+
+
+_REWRITE_PENDING_ERROR = 'FILE SAVED BUT PUBLICATION IS PENDING RECOVERY. TRY AGAIN LATER'
 
 
 def _finalize_staged_conversion(file, action_label):
@@ -1019,6 +1033,27 @@ def _conversion_upload_cap(user, file):
     ) + _quota_bytes_for_file(file)
 
 
+def _conversion_source_error(file, revision, encrypted):
+    if not file or file.is_trashed or file.version_of_id:
+        return jsonify({'error': 'FILE NOT FOUND'}), 404
+    if not revision:
+        return jsonify({'error': 'FILE REVISION REQUIRED. REFRESH AND TRY AGAIN.'}), 428
+    if file.is_e2e_encrypted != encrypted or _file_edit_revision(file) != revision:
+        return jsonify({'error': 'FILE CHANGED DURING CONVERSION. REFRESH AND TRY AGAIN.'}), 409
+    if _backup_read_only(file.folder_id):
+        return _backup_read_only_error()
+    return None
+
+
+def _locked_conversion_source(user_id, file_id):
+    # Read the current generation only after taking rewrite, quota and
+    # lifecycle locks. Lock the user before the file, as the sync feed does.
+    _refresh_quota_snapshot()
+    user = db.session.get(User, user_id, populate_existing=True, with_for_update=True)
+    file = File.query.filter_by(id=file_id, registered_user_id=user_id).populate_existing().with_for_update().first()
+    return user, file if user else None
+
+
 @app.route('/f/<file_id>/make-public', methods=['POST'])
 @login_required
 @limiter.limit(upload_rate_limit)
@@ -1031,16 +1066,10 @@ def make_file_public(file_id):
     from werkzeug.exceptions import RequestEntityTooLarge
     user = _current_session_user()
     file = File.query.filter_by(id=file_id, registered_user_id=user.id, is_trashed=False).first()
-    if not file:
-        return jsonify({'error': 'FILE NOT FOUND'}), 404
-    
-    if not file.is_e2e_encrypted:
-        if _staged_rewrite_pending(file):
-            return jsonify({'error': _CONVERSION_PENDING_ERROR}), 503
-        # Already non-E2E, nothing to convert
-        return jsonify({'success': True})
-    if _backup_read_only(file.folder_id):
-        return _backup_read_only_error()
+    revision = request.headers.get('X-File-Revision')
+    error = _conversion_source_error(file, revision, encrypted=True)
+    if error:
+        return error
 
     # AUDIT FIX (upload/download integrity): this route had NO request cap at
     # all, unlike /upload, apiv1_upload and save-content. It writes the new
@@ -1061,9 +1090,11 @@ def make_file_public(file_id):
     if 'file' not in request.files:
         return jsonify({'error': 'NO FILE DATA PROVIDED'}), 400
     
+    base_version = file.content_version
     uploaded = request.files['file']
     temp_dir = None
     quota_lock = None
+    lifecycle_lock = None
     rewrite_committed = False
     # AUDIT FIX (5th audit, concurrent staged rewrites): serialize rewrites of
     # this file so the shared .new/.committed/.meta staging slot cannot be
@@ -1071,6 +1102,8 @@ def make_file_public(file_id):
     _rewrite_lock = _acquire_file_rewrite_lock(file.id)
     
     try:
+        if _staged_rewrite_pending(file):
+            return jsonify({'error': _REWRITE_PENDING_ERROR}), 503
         temp_dir = create_work_dir(f'reencrypt_{file_id}_')
         temp_plain_path = os.path.join(temp_dir, 'plaintext')
         temp_encrypted_path = os.path.join(temp_dir, f'{file_id}.enc')
@@ -1092,11 +1125,11 @@ def make_file_public(file_id):
         # by this user for the whole transfer (the /upload DoS documented at the
         # guest path). Lock ORDER is rewrite-lock then quota-lock everywhere.
         quota_lock = _acquire_user_quota_lock(user.id)
-        _refresh_quota_snapshot()
-        user = db.session.get(User, user.id)
-        file = File.query.filter_by(id=file_id, registered_user_id=user.id, is_trashed=False).first()
-        if not file or not file.is_e2e_encrypted:
-            return jsonify({'error': 'FILE CHANGED DURING CONVERSION'}), 409
+        lifecycle_lock = _acquire_user_lifecycle_lock(user.id)
+        user, file = _locked_conversion_source(user.id, file_id)
+        error = _conversion_source_error(file, revision, encrypted=True)
+        if error:
+            return error
         _size_delta = fernet_disk_size - _quota_bytes_for_file(file)
         if _size_delta > 0 and not user.has_storage_available(_size_delta):
             return _storage_limit_json(user)
@@ -1107,6 +1140,9 @@ def make_file_public(file_id):
         
         # Update file record — only change encryption method, preserve visibility
         file.is_e2e_encrypted = False
+        file.content_version = int(base_version or 1) + 1
+        file.encrypted_meta = None
+        file.meta_nonce = None
         file.is_legacy_encrypted = False
         file.encrypted_file_key = None
         file.file_key_nonce = None
@@ -1212,6 +1248,7 @@ def make_file_public(file_id):
             print(f'[ERROR] make-public failed after commit for {file_id}; preserving staged recovery artifacts')
         return jsonify({'error': 'RE-ENCRYPTION FAILED'}), 500
     finally:
+        _release_lifecycle_lock(lifecycle_lock)
         _release_user_quota_lock(quota_lock)
         _release_file_rewrite_lock(_rewrite_lock)
         if temp_dir and os.path.exists(temp_dir):
@@ -1229,18 +1266,10 @@ def make_file_private(file_id):
     from werkzeug.exceptions import RequestEntityTooLarge
     user = _current_session_user()
     file = File.query.filter_by(id=file_id, registered_user_id=user.id, is_trashed=False).first()
-    if not file:
-        return jsonify({'error': 'FILE NOT FOUND'}), 404
-    
-    if file.is_e2e_encrypted:
-        if _staged_rewrite_pending(file):
-            return jsonify({'error': _CONVERSION_PENDING_ERROR}), 503
-        # Already E2E, just make it private
-        file.is_public = False
-        db.session.commit()
-        return jsonify({'success': True})
-    if _backup_read_only(file.folder_id):
-        return _backup_read_only_error()
+    revision = request.headers.get('X-File-Revision')
+    error = _conversion_source_error(file, revision, encrypted=False)
+    if error:
+        return error
 
     # AUDIT FIX (upload/download integrity): this route had NO request cap, no
     # quota check and no quota lock, yet it writes disk_size straight into quota
@@ -1276,15 +1305,19 @@ def make_file_private(file_id):
     if _wrap_err:
         return _wrap_err
 
+    base_version = file.content_version
     uploaded = request.files['file']
     temp_dir = None
     quota_lock = None
+    lifecycle_lock = None
     rewrite_committed = False
     _version_local_targets = []
     # AUDIT FIX (5th audit, concurrent staged rewrites): serialize same-file rewrites.
     _rewrite_lock = _acquire_file_rewrite_lock(file.id)
     
     try:
+        if _staged_rewrite_pending(file):
+            return jsonify({'error': _REWRITE_PENDING_ERROR}), 503
         temp_dir = create_work_dir(f'reencrypt_{file_id}_')
         temp_e2e_path = os.path.join(temp_dir, f'{file_id}.enc')
         
@@ -1321,11 +1354,11 @@ def make_file_private(file_id):
         # it is NOT held across the network transfer, and held through the
         # check -> commit window. Lock order is rewrite-lock then quota-lock.
         quota_lock = _acquire_user_quota_lock(user.id)
-        _refresh_quota_snapshot()
-        user = db.session.get(User, user.id)
-        file = File.query.filter_by(id=file_id, registered_user_id=user.id, is_trashed=False).first()
-        if not file or file.is_e2e_encrypted:
-            return jsonify({'error': 'FILE CHANGED DURING CONVERSION'}), 409
+        lifecycle_lock = _acquire_user_lifecycle_lock(user.id)
+        user, file = _locked_conversion_source(user.id, file_id)
+        error = _conversion_source_error(file, revision, encrypted=False)
+        if error:
+            return error
         _size_delta = e2e_size - _quota_bytes_for_file(file)
         if _size_delta > 0 and not user.has_storage_available(_size_delta):
             return _storage_limit_json(user)
@@ -1337,6 +1370,9 @@ def make_file_private(file_id):
         # Update file record
         was_public = file.is_public
         file.is_e2e_encrypted = True
+        file.content_version = int(base_version or 1) + 1
+        file.encrypted_meta = None
+        file.meta_nonce = None
         file.is_public = False
         file.is_legacy_encrypted = False
         file.encrypted_file_key = encrypted_file_key
@@ -1510,6 +1546,7 @@ def make_file_private(file_id):
             print(f'[ERROR] make-private failed after commit for {file_id}; preserving staged recovery artifacts')
         return jsonify({'error': 'RE-ENCRYPTION FAILED'}), 500
     finally:
+        _release_lifecycle_lock(lifecycle_lock)
         _release_user_quota_lock(quota_lock)
         _release_file_rewrite_lock(_rewrite_lock)
         if temp_dir and os.path.exists(temp_dir):
