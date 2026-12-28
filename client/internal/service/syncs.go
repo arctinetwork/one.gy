@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -228,10 +229,15 @@ func (s *Service) syncsValidate(ctx context.Context, params json.RawMessage) (an
 
 func (s *Service) syncsCreate(ctx context.Context, params json.RawMessage) (any, error) {
 	var in struct {
-		Config  json.RawMessage `json:"config"`
-		Initial string          `json:"initial"`
+		Config              json.RawMessage `json:"config"`
+		Initial             string          `json:"initial"`
+		ExpectedIgnoreRules json.RawMessage `json:"expected_ignore_rules"` // omitted: CLI; null: absent; string: exact original
 	}
 	if err := ipc.Params(params, &in); err != nil {
+		return nil, err
+	}
+	var expected *string
+	if err := ipc.Params(in.ExpectedIgnoreRules, &expected); err != nil {
 		return nil, err
 	}
 	if in.Initial == "" {
@@ -285,11 +291,23 @@ func (s *Service) syncsCreate(ctx context.Context, params json.RawMessage) (any,
 		State: "scanning", CreatedAt: now}
 	b, _ := json.Marshal(storedConfig{SyncConfig: c, Initial: in.Initial})
 	row.Config = string(b)
+	// Check the wizard's snapshot after validation, before claiming the root.
+	if in.ExpectedIgnoreRules != nil {
+		err = syncer.CreateIgnoreRules(row.LocalRoot, cfg.IgnoreRules, expected)
+		if errors.Is(err, syncer.ErrIgnoreRulesChanged) {
+			return nil, validationFailed([]problem{{Code: "ignore_rules_changed", Field: "ignore_rules", Message: err.Error()}})
+		}
+		if err != nil {
+			return nil, fmt.Errorf("could not write %s: %w", ignore.FileName, err)
+		}
+	}
 	if err := writeMarker(row, a.UserID, a.ServerURL); err != nil {
 		return nil, fmt.Errorf("could not write the sync marker: %w", err)
 	}
-	if err := writeRules(row.LocalRoot, cfg.IgnoreRules); err != nil {
-		return nil, fmt.Errorf("could not write %s: %w", ignore.FileName, err)
+	if in.ExpectedIgnoreRules == nil {
+		if err := writeRules(row.LocalRoot, cfg.IgnoreRules); err != nil {
+			return nil, fmt.Errorf("could not write %s: %w", ignore.FileName, err)
+		}
 	}
 	if err := s.db.PutSync(ctx, row); err != nil {
 		return nil, err
@@ -331,8 +349,12 @@ func writeRules(root string, text *string) error {
 		if _, err := os.Lstat(filepath.Join(root, ignore.FileName)); !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
-		d := ignore.DefaultRules()
-		text = &d
+		// If a file appeared since Lstat, keep it just like an existing file.
+		err := syncer.CreateIgnoreRules(root, nil, nil)
+		if errors.Is(err, syncer.ErrIgnoreRulesChanged) {
+			return nil
+		}
+		return err
 	}
 	return syncer.WriteIgnoreRules(root, *text)
 }
@@ -359,6 +381,10 @@ func (s *Service) syncsUpdate(ctx context.Context, params json.RawMessage) (any,
 	if err := ipc.Params(params, &in); err != nil {
 		return nil, err
 	}
+	// Concurrent patches must merge onto the last committed config. Keep
+	// pauses and progress independent of potentially slow type validation.
+	s.mgr.EditMu.Lock()
+	defer s.mgr.EditMu.Unlock()
 	row, err := s.db.GetSync(ctx, in.ID)
 	if err != nil {
 		return nil, err
@@ -412,8 +438,15 @@ func (s *Service) syncsUpdate(ctx context.Context, params json.RawMessage) (any,
 			return nil, err
 		}
 	}
-	if err := s.db.PutSync(ctx, row); err != nil {
+	row, err = s.db.UpdateSyncConfig(ctx, row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ipc.Errorf("not_found", "no such sync")
+	}
+	if err != nil {
 		return nil, err
+	}
+	if c.Type != cur.Type || c.PropagateDeletes != cur.PropagateDeletes {
+		s.mgr.Interrupt(row.ID) // do not continue applying the old deletion policy
 	}
 	s.mgr.Wake(row.ID)
 	out := s.toSync(ctx, row)
@@ -492,15 +525,12 @@ func (s *Service) setPaused(ctx context.Context, id string, pause bool) error {
 			continue
 		}
 		found = true
-		if r.Paused == pause {
-			continue
-		}
-		r.Paused = pause
-		if !pause {
-			r.State = "scanning"
-		}
-		if err := s.db.PutSync(ctx, r); err != nil {
+		r, err = s.db.SetSyncPaused(ctx, r.ID, pause)
+		if err != nil {
 			return err
+		}
+		if r == nil {
+			continue
 		}
 		if pause {
 			s.mgr.Interrupt(r.ID)

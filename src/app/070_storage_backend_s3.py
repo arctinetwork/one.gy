@@ -682,6 +682,7 @@ class _S3Backend(_StorageBackend):
         request with identical verification coverage.
 
         Returns {'exists': bool, 'size': int|None, 'checksum': hexstr|None}.
+        A composite SHA-256 is flagged separately; it is not a payload digest.
         Mirrors exists_verified() semantics: a confirmed-missing object (HTTP
         404) returns exists=False, while a connectivity/auth error RAISES so the
         caller can distinguish "missing" from "could not determine" and avoid a
@@ -739,12 +740,42 @@ class _S3Backend(_StorageBackend):
         checksum = None
         if use_checksum:
             checksum_b64 = resp.get('ChecksumSHA256')
-            if checksum_b64 and '-' not in checksum_b64:
+            if resp.get('ChecksumType') == 'COMPOSITE' or (checksum_b64 and '-' in checksum_b64):
+                return {'exists': True, 'size': size, 'checksum': None,
+                        'composite': True, 'etag': resp.get('ETag')}
+            if checksum_b64:
                 try:
                     checksum = base64.b64decode(checksum_b64).hex()
                 except Exception:
                     checksum = None
         return {'exists': True, 'size': size, 'checksum': checksum}
+
+    def stream_payload_checksum(self, category, file_id, size, etag=None):
+        """Hash the current object without staging it or accepting a partial GET."""
+        remaining = int(size)
+        if remaining < 0:
+            raise ValueError('Invalid S3 object size')
+        kwargs = {'Bucket': self._bucket, 'Key': self._key(category, file_id)}
+        if etag:
+            kwargs['IfMatch'] = etag
+        response = self._get_client().get_object(**kwargs)
+        body = response['Body']
+        try:
+            if response.get('ContentLength') != remaining or response.get('ContentRange'):
+                raise IOError('S3 verification GET did not return the expected full object')
+            digest = hashlib.sha256()
+            while True:
+                chunk = body.read(min(1024 * 1024, remaining + 1))
+                if not chunk:
+                    if remaining:
+                        raise IOError('Truncated S3 verification stream')
+                    return digest.hexdigest()
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise IOError('Oversized S3 verification stream')
+                digest.update(chunk)
+        finally:
+            body.close()
 
     def list_files(self, category):
         try:

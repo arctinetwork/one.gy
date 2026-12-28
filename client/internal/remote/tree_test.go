@@ -3,7 +3,11 @@ package remote
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +43,22 @@ func names(l []map[string]any) []string {
 		out = append(out, v["name"].(string))
 	}
 	return out
+}
+
+func TestListingPageByteBudget(t *testing.T) {
+	// JSON escapes each '<' as six bytes. Both files together exceed 16 MiB.
+	name := strings.Repeat("<", 1500000)
+	files := []map[string]any{{"id": "a", "name": name}, {"id": "b", "name": name}}
+	first := Listing{Files: files}
+	first.page(0, 2)
+	if len(first.Files) != 1 || first.Files[0]["id"] != "a" || first.NextOffset != 1 {
+		t.Fatalf("first: %d files, offset %d", len(first.Files), first.NextOffset)
+	}
+	last := Listing{Files: files}
+	last.page(first.NextOffset, 2)
+	if len(last.Files) != 1 || last.Files[0]["id"] != "b" || last.NextOffset != 0 {
+		t.Fatalf("last: %d files, offset %d", len(last.Files), last.NextOffset)
+	}
 }
 
 func TestSnapshotChangesAndList(t *testing.T) {
@@ -107,6 +127,119 @@ func TestSnapshotChangesAndList(t *testing.T) {
 	}
 	if _, err := tree.List(ctx, ptr(9999)); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
+	}
+}
+
+type feedKeys struct {
+	Keys
+	client *api.Client
+}
+
+func (k feedKeys) Client() (*api.Client, error) { return k.client, nil }
+
+type feedStep struct {
+	request string
+	body    string // empty announces an oversized response without allocating it
+}
+
+type feedTransport struct {
+	t     *testing.T
+	steps []feedStep
+}
+
+func (f *feedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if len(f.steps) == 0 {
+		f.t.Fatalf("unexpected request %s", r.URL)
+	}
+	step := f.steps[0]
+	f.steps = f.steps[1:]
+	if r.URL.RequestURI() != "/apiv1/sync/"+step.request {
+		f.t.Fatalf("request %s, want %s", r.URL, step.request)
+	}
+	length := int64(len(step.body))
+	if length == 0 {
+		length = (64 << 20) + 1
+	}
+	return &http.Response{StatusCode: 200, ContentLength: length, Body: io.NopCloser(strings.NewReader(step.body))}, nil
+}
+
+func feedTree(t *testing.T, steps []feedStep) *Tree {
+	t.Helper()
+	transport := &feedTransport{t, steps}
+	t.Cleanup(func() {
+		if len(transport.steps) != 0 {
+			t.Errorf("missing request %s", transport.steps[0].request)
+		}
+	})
+	c, err := api.New("https://example.invalid", api.Options{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetToken("dev_test")
+	db, err := state.Open(filepath.Join(t.TempDir(), "engine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.PutAccount(context.Background(), &state.Account{SignedIn: true, RemoteCursor: ptr(3)}); err != nil {
+		t.Fatal(err)
+	}
+	return New(db, feedKeys{client: c})
+}
+
+func TestOversizedChangesResnapshot(t *testing.T) {
+	ctx := context.Background()
+	tree := feedTree(t, []feedStep{
+		{"changes?cursor=3&limit=1000", ""},
+		{"tree?limit=2000&root=0", `{"as_of_seq":9,"folders":[{"type":"folder","id":1}],"next_page_token":"p2"}`},
+		{"tree?limit=2000&page_token=p2&root=0", ""},
+		{"tree?limit=1000&page_token=p2&root=0", `{"as_of_seq":9,"folders":[{"type":"folder","id":2}]}`},
+		{"changes?cursor=9&limit=1000", `{"changes":[{"type":"folder","id":3,"seq":10}],"next_cursor":10}`},
+	})
+	if changed, err := tree.Sync(ctx); err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	if cur, err := tree.Cursor(ctx); err != nil || cur == nil || *cur != 10 {
+		t.Fatalf("cursor=%v err=%v", cur, err)
+	}
+	for _, id := range []string{"1", "2", "3"} {
+		if n, err := tree.db.GetNode(ctx, "folder", id); err != nil || n == nil {
+			t.Fatalf("missing folder %s: %v", id, err)
+		}
+	}
+}
+
+func TestChangeRecoveryBounds(t *testing.T) {
+	ctx := context.Background()
+	const changes = "changes?cursor=3&limit=1000"
+	largeTree := []feedStep{{changes, ""}}
+	for limit := 2000; limit > 0; limit /= 2 {
+		largeTree = append(largeTree, feedStep{"tree?limit=" + strconv.Itoa(limit) + "&root=0", ""})
+	}
+	for _, tc := range []struct {
+		name      string
+		steps     []feedStep
+		cursor    int64
+		oversized bool
+	}{
+		{"malformed feed", []feedStep{{changes, `{"changes":[`}}, 3, false},
+		{"oversized single node", largeTree, 3, true},
+		{"oversized after snapshot", []feedStep{
+			{changes, ""},
+			{"tree?limit=2000&root=0", `{"as_of_seq":9}`},
+			{"changes?cursor=9&limit=1000", ""},
+		}, 9, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := feedTree(t, tc.steps)
+			_, err := tree.Sync(ctx)
+			if err == nil || errors.Is(err, api.ErrResponseTooLarge) != tc.oversized {
+				t.Fatalf("unexpected error %v", err)
+			}
+			if cur, err := tree.Cursor(ctx); err != nil || cur == nil || *cur != tc.cursor {
+				t.Fatalf("cursor=%v err=%v", cur, err)
+			}
+		})
 	}
 }
 

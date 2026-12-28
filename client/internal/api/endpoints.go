@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 )
 
@@ -199,7 +200,8 @@ func (c *Client) Cursor(ctx context.Context, etag string) (seq int64, newETag st
 	return out.Seq, resp.Header.Get("ETag"), true, nil
 }
 
-// Changes returns nodes with seq > cursor (410 cursor_expired → resnapshot).
+// Changes returns nodes with seq > cursor. A cursor_expired response or
+// ErrResponseTooLarge requires a new snapshot: one seq cannot be split.
 func (c *Client) Changes(ctx context.Context, cursor int64, limit int) (*Changes, error) {
 	q := url.Values{"cursor": {strconv.FormatInt(cursor, 10)}}
 	if limit > 0 {
@@ -307,9 +309,30 @@ func (c *Client) TrashFolder(ctx context.Context, id int64, ifSeq *int64) (*Node
 	return c.mutate(ctx, "folders", strconv.FormatInt(id, 10), "trash", ifSeqBody{ifSeq})
 }
 
-// TrashEmptyFolder only removes an empty duplicate left by a merge.
-func (c *Client) TrashEmptyFolder(ctx context.Context, id int64, ifSeq *int64) (*Node, error) {
-	return c.mutate(ctx, "folders", strconv.FormatInt(id, 10), "trash", map[string]any{"if_seq": ifSeq, "if_empty": true})
+// Subtree records the live descendants in the snapshot that authorized a
+// recursive delete. The target folder has its own if_seq, even at seq zero.
+type Subtree []string
+
+func (s *Subtree) Add(kind, id, parent string, seq int64) {
+	*s = append(*s, fmt.Sprintf("%s:%s:%s:%d\n", kind, id, parent, seq))
+}
+
+func (s Subtree) Guard() string {
+	if len(s) == 0 {
+		return "empty"
+	}
+	sort.Strings(s)
+	h := sha256.New()
+	for _, row := range s {
+		io.WriteString(h, row)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// TrashFolderChecked uses a separate endpoint so a downgraded server can
+// never silently ignore a new field and perform an unconditional trash.
+func (c *Client) TrashFolderChecked(ctx context.Context, id, seq int64, guard string) (*Node, error) {
+	return c.mutate(ctx, "folders", strconv.FormatInt(id, 10), "trash-checked", map[string]any{"if_seq": seq, "if_subtree": guard})
 }
 
 func (c *Client) RestoreFile(ctx context.Context, id string) (*Node, error) {
@@ -382,7 +405,7 @@ func (c *Client) rawCall(ctx context.Context, r request) ([]byte, int, error) {
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONBody))
+	b, err := readJSONBody(resp, maxJSONBody)
 	return b, resp.StatusCode, err
 }
 

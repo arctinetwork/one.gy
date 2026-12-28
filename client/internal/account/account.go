@@ -1236,21 +1236,24 @@ func (m *Manager) changed() {
 // refreshed at most once a minute and kept when the server is unreachable.
 // That refresh is one bounded try: account.status answers while offline too.
 func (m *Manager) Status(ctx context.Context) Status {
+	// /me can synchronously revoke this device. Snapshot only after it and
+	// the system unlock probe have returned, under one lock.
+	m.refreshMe(ctx)
+	var avail string
+	if a := m.Account(); a != nil && a.SignedIn {
+		avail = m.systemAvailable(ctx)
+	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	a, client, open := m.acct, m.client, m.keysOpen
-	m.mu.Unlock()
-	if a == nil || !a.SignedIn {
+	if a == nil || !a.SignedIn || client == nil {
 		st := Status{AppLocked: true, Revoked: m.db.Revoked(ctx)}
 		if a != nil {
 			st.Server, st.Username = a.ServerURL, a.Username
 		}
 		return st
 	}
-	m.refreshMe(ctx)
-	m.mu.Lock()
 	me, sec, hardware, full, ksErr := m.me, m.sec, m.popKey != nil && m.popKey.Hardware(), m.masterKey != nil, m.ksErr
-	m.mu.Unlock()
-	avail := m.systemAvailable(ctx)
 	st := Status{SignedIn: true, Locked: !open, FullKeys: full, AppLocked: client.Grant() == "", Server: a.ServerURL, Username: a.Username,
 		UserID: a.UserID, DeviceID: a.DeviceID, DeviceName: a.DeviceName,
 		// A device sealed at rest has been through a password unlock, which
@@ -1281,6 +1284,10 @@ func (m *Manager) refreshMe(ctx context.Context) {
 	cancel()
 	m.mu.Lock()
 	m.meBusy = false
+	if client != m.client {
+		m.mu.Unlock()
+		return
+	}
 	if err == nil {
 		m.me, m.meAt = fresh, time.Now()
 		m.sec = fresh.Device.Security

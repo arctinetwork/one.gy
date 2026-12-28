@@ -52,6 +52,12 @@ var errRestart = errors.New("upload spool lost; starting over")
 
 func (x *Executor) upload(ctx context.Context, j *job) (err error) {
 	o := j.rec.Op
+	// A staged request may already have opened a resumable session. Its
+	// version policy cannot be added retroactively; abort and re-plan.
+	if j.row.State == state.OpStaged && o.RemoteID != "" && o.RequireVersion &&
+		(j.rec.Up == nil || j.rec.Up.Fields["require_version"] != "true") {
+		return ErrSuperseded
+	}
 	t, tctx := x.env.Pool.Begin(ctx, x.s.ID, Up, o.Path, o.Size, false, x.s.Up)
 	defer func() { t.Finish(err) }()
 	return x.uploadSteps(tctx, j, t)
@@ -143,6 +149,8 @@ func (x *Executor) uploadSteps(ctx context.Context, j *job, t *Transfer) error {
 
 func (x *Executor) uploadError(err error, p string) error {
 	switch {
+	case api.IsCode(err, "version_unavailable"):
+		return issuef("version_unavailable", p, "Cannot preserve the current one.gy version. No file was replaced.", "retry")
 	case api.IsCode(err, "conflict"), api.IsCode(err, "not_found"):
 		return ErrSuperseded // changed on one.gy (409 replace) or target gone: re-plan
 	}
@@ -185,6 +193,9 @@ func (x *Executor) prepareUpload(ctx context.Context, rec *record, src sourceFil
 		}
 		up.Fields["replace_file_id"] = o.RemoteID
 		up.Fields["base_content_version"] = strconv.FormatInt(o.ContentVersion, 10)
+		if o.RequireVersion {
+			up.Fields["require_version"] = "true"
+		}
 	} else {
 		parent, err := x.remoteParent(ctx, o.ParentPath, o.ParentRemoteID)
 		if err != nil {
@@ -478,6 +489,10 @@ func (x *Executor) send(ctx context.Context, opID int64, uploadID string, up *up
 	caps, err := x.env.Caps(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// Recovery can resume a spool against a different server version.
+	if up.Fields["require_version"] == "true" && !caps.RequireVersion {
+		return nil, issuef("version_unavailable", "", "The server cannot guarantee a previous version. No file was replaced.", "retry")
 	}
 	var thumb []byte
 	if up.ThumbNonce != "" {

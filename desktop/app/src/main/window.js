@@ -289,13 +289,12 @@ class MainWindow {
 
   // App unlocked: sign the site view in with a one-use device ticket
   // (sent as a header, never in the URL) and open pathname.
-  unlockSite({ url, ticket }, pathname = this.takeResumePath()) {
+  unlockSite({ url, ticket }, pathname) {
     if (originOf(url) !== this.opts.serverOrigin()) {
-      console.error('[WINDOW] refusing a web session URL outside the server origin');
-      return;
+      throw new Error('Refusing a web session URL outside the server origin');
     }
     this.siteLocked = false;
-    const next = new URLSearchParams({ next: pathname });
+    const next = new URLSearchParams({ next: pathname || this.takeResumePath() });
     const wc = this.site.webContents;
     // Signed in, the pages before (sign-in, lock) are no place to go back to.
     wc.once('did-finish-load', () => {
@@ -324,7 +323,7 @@ class MainWindow {
     if (!wc || originOf(wc.getURL()) !== this.opts.serverOrigin()) return Promise.resolve(false);
     return wc.executeJavaScript('Boolean(window.OneGyUpdate && window.OneGyUpdate.busy())')
       .then((busy) => busy === true)
-      .catch(() => false);
+      .catch(() => true);
   }
 
   // Server URL changed: drop the old view (and its preload origin) and rebuild.

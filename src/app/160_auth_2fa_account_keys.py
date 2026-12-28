@@ -335,7 +335,7 @@ def verify_2fa():
 
         # 2FA verified — complete login
         old_guest_id = session.get('user_id')
-        was_just_registered = session.get('just_registered', False)
+        was_just_registered = session.get('just_registered') == str(user.id)
         session.clear()
         if old_guest_id:
             session['user_id'] = old_guest_id
@@ -352,7 +352,7 @@ def verify_2fa():
         session.pop('_session_notif_dismissed', None)
         session.pop('_session_notif_active', None)
         if was_just_registered:
-            session['just_registered'] = True
+            session['just_registered'] = str(user.id)
         
         print(f'[AUTH] User logged in (2FA verified): {user.username}')
         

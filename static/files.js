@@ -1681,12 +1681,22 @@
         fd.append('encrypted_name', enc.encryptedName); fd.append('name_nonce', enc.nameNonce)
         fd.append('encrypted_name_key', wrapped.encryptedNameKey); fd.append('name_key_nonce', wrapped.nonce)
         var r = await fetch('/folder/create', { method: 'POST', body: fd })
-        if (!r.ok) throw new Error()
+        var data = await r.json()
+        if (!r.ok || !data.success || !data.folder_id) throw new Error()
         revealTreeBranch(parent)
-        toast('Folder created', 'success'); reload()
+        var shared = true
+        if (data.needs_link_keys) {
+          shared = validShareToken(data.ancestor_share_token) && Array.isArray(data.folders) && data.folders.length === 1 &&
+            data.folders[0] && data.folders[0].id === data.folder_id && (await genFolderNameLinkKeys(data.folders, data.ancestor_share_token)).success
+        }
+        if (shared) toast('FOLDER CREATED', 'success')
+        else toast('FOLDER CREATED, BUT SHARE-LINK RECIPIENTS MAY NOT SEE ITS NAME', 'error')
+        reload()
       } catch (e) { toast('Could not create folder', 'error') }
     })
   }
+
+  function validShareToken (token) { return typeof token === 'string' && !!token.trim() }
 
   // ---- Upload (E2E, reuses OneGyCrypto) ------------------------------------
   var upInFlight = 0
@@ -1754,7 +1764,8 @@
   async function runUploads (jobs, destFolderId) {
     var tray = $('fxUptray')
     tray.classList.add('is-open')
-    var ok = 0, failed = 0, firstErr = '', linkIds = {}
+    var ok = 0, failed = 0, firstErr = '', unshared = 0
+    var pendingShares = new Map()
     upInFlight++
     setSpin(true)
     updateUnloadGuard()
@@ -1766,16 +1777,19 @@
         if (job.tooLarge) throw new Error(job.tooLarge)
         if (job.cancelled) throw cancelledError()
         var result = await (job.large ? sendInParts(job, row, destFolderId) : uploadOne(job, row, destFolderId))
-        doneRow(row, result)
         ok++
-        if (result && result.needs_link_key && result.ancestor_share_token) {
-          (linkIds[result.ancestor_share_token] = linkIds[result.ancestor_share_token] || []).push(result.file_id)
-        }
+        if (!result.needs_link_key) { doneRow(row, result); return }
+        row.querySelector('.fx-up-x').hidden = true
+        row.querySelector('.fx-up-pct').textContent = 'SHARING'
+        setSub(row, 'Uploaded. Confirming share-link access…')
+        var token = result.ancestor_share_token
+        if (!pendingShares.has(token)) pendingShares.set(token, [])
+        pendingShares.get(token).push({ id: result.file_id, row: row, receipt: result })
       } catch (e) {
         if (e && (e.cancelled || e.code === 'cancelled')) { cancelRow(row); return }
         failed++
         var retry = null
-        if (job.file) retry = job.tooLarge ? null : function () { row.remove(); uploadFiles([job.file], destFolderId) }
+        if (job.file) retry = job.tooLarge || (e && e.code === 'invalid_receipt') ? null : function () { row.remove(); uploadFiles([job.file], destFolderId) }
         // Sent completely in an earlier visit: only finishing it is tried
         // again, or the file asked for when the server lacks a part after all.
         else if (e && e.code === 'need_file') { row.remove(); addPendingRow(job.entry); return }
@@ -1784,30 +1798,52 @@
         if (!firstErr) firstErr = String((e && e.message) || 'Upload failed')
       }
     }
+    // Keep key storage outside the upload retry loop. A missing wrap does not
+    // undo the upload, and the batch key endpoint limits requests per minute.
+    async function finishShares () {
+      for (var [token, items] of pendingShares) {
+        var ids = items.map(function (it) { return it.id })
+        var result = validShareToken(token) && await genLinkKeys(ids, 'folder', token)
+        items.forEach(function (it) {
+          if (result && result.keyedIds && result.keyedIds.has(it.id)) {
+            doneRow(it.row, it.receipt)
+          } else {
+            unshared++
+            endRow(it.row, 'is-err')
+            setPct(it.row, 100)
+            it.row.querySelector('.fx-up-pct').textContent = 'SHARE INCOMPLETE'
+            it.row.title = 'Uploaded, but share-link key not confirmed'
+            setSub(it.row, it.row.title)
+          }
+        })
+      }
+      pendingShares.clear()
+    }
     try {
       await runPool(jobs.filter(function (j) { return !j.large }), UPLOAD_CONCURRENCY, one)
+      await finishShares()
       var large = jobs.filter(function (j) { return j.large })
       // All of them show (and can be cancelled) while they wait their turn.
       large.forEach(function (j) { j.row = addUpRow(j) })
-      for (var i = 0; i < large.length; i++) await one(large[i])
-      // A file that lands in a shared folder opens there only once its key is
-      // wrapped for the folder's link.
-      for (var token in linkIds) {
-        var linkRes = await genLinkKeys(linkIds[token], 'folder', token)
-        if (!linkRes.success) toast('Uploaded, but share-link keys failed for ' + Math.max(linkRes.total - linkRes.keyed, 1) + ' file(s). Recipients cannot decrypt them', 'error')
+      for (var i = 0; i < large.length; i++) {
+        await one(large[i])
+        await finishShares()
       }
     } finally {
       upInFlight = Math.max(0, upInFlight - 1)
       updateUnloadGuard()
     }
     if (!upInFlight) setSpin(false)   // another batch may still be running
-    if (failed) {
+    if (failed || unshared) {
       // The tray is collapsible — force it back open so the FAILED rows (and
       // their per-row reason) are actually on screen next to the toast.
       tray.classList.add('is-open'); tray.classList.remove('is-min'); foldLabel()
-      if (ok) toast('Uploaded ' + ok + ' of ' + jobs.length + ' files: ' + failed + ' failed' + (firstErr ? ': ' + firstErr : ''), 'error')
+      if (unshared) {
+        toast('UPLOADED ' + ok + ' OF ' + jobs.length + ' FILES' + (failed ? '; ' + failed + ' FAILED' : '') +
+          '. SHARE-LINK RECIPIENTS MAY BE UNABLE TO OPEN ' + unshared + ' UPLOADED FILE(S)', 'error')
+      } else if (ok) toast('Uploaded ' + ok + ' of ' + jobs.length + ' files: ' + failed + ' failed' + (firstErr ? ': ' + firstErr : ''), 'error')
       else toast((failed > 1 ? 'All ' + failed + ' uploads failed' : 'Upload failed') + (firstErr ? ': ' + firstErr : ''), 'error')
-    } else if (ok) toast('Upload complete', 'success')
+    } else if (ok) toast('UPLOAD COMPLETE', 'success')
     else toast('Upload cancelled', 'info')
     if (!ok) return
     searchIndex = null
@@ -1906,6 +1942,7 @@
     job.stop = up.cancel
     if (job.cancelled) up.cancel()
     var sent = await up.done
+    if (!validUploadReceipt(sent.result)) throw invalidReceipt()
     await up.forget()
     return sent.result
   }
@@ -2040,23 +2077,35 @@
     }
   }
 
+  // Both upload paths return a server UUID, distinct from the client progress ID.
+  function validUploadReceipt (data) {
+    return data && !data.error && data.success !== false && typeof data.file_id === 'string' &&
+      /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(data.file_id)
+  }
+  function invalidReceipt () {
+    var err = new Error('Invalid upload receipt. Check files before uploading again')
+    err.code = 'invalid_receipt'; err.retryable = true
+    return err
+  }
+
   function sendUpload (fd, row, job) {
     return new Promise(function (resolve, reject) {
       var xhr = job.xhr = new XMLHttpRequest()
       xhr.upload.onprogress = function (e) {
         if (!e.lengthComputable) return
-        setPct(row, 60 + (e.loaded / e.total) * 40)
+        setPct(row, 60 + (e.loaded / e.total) * 39)
         // From here on the server may already have stored the file.
         if (e.loaded === e.total) job.bodySent = true
       }
       xhr.onload = function () {
+        var data = null
+        try { data = JSON.parse(xhr.responseText) } catch (e) {}
         if (xhr.status === 200) {
-          var result = null
-          try { result = JSON.parse(xhr.responseText) } catch (e) {}
-          resolve(result); return
+          if (validUploadReceipt(data)) resolve(data)
+          else reject(invalidReceipt())
+          return
         }
-        var msg = 'UPLOAD FAILED (HTTP ' + xhr.status + ')'
-        try { var d = JSON.parse(xhr.responseText); if (d && d.error) msg = String(d.error) } catch (e) {}
+        var msg = data && data.error ? String(data.error) : 'UPLOAD FAILED (HTTP ' + xhr.status + ')'
         var err = new Error(msg); err.status = xhr.status; reject(err)
       }
       xhr.onabort = function () { reject(cancelledError()) }
@@ -2363,6 +2412,13 @@
     for (var w = 0; w < Math.min(n, items.length); w++) workers.push(worker())
     await Promise.all(workers)
   }
+  // Batch success only means the request ran. Require an acknowledgement
+  // for each submitted ID, not just a count or an absent failure list.
+  function confirmedLinkIds (data) {
+    var ids = new Set(Array.isArray(data.keyed) ? data.keyed.map(String) : [])
+    if (Array.isArray(data.failed)) data.failed.forEach(function (id) { ids.delete(String(id)) })
+    return ids
+  }
   // E2E share-link key generation (ported from dashboard.js so sharing E2E
   // content via the manage modal keeps working). Reuses OneGyCrypto only.
   async function genLinkKeys (fileIds, resourceType, resourceId) {
@@ -2373,7 +2429,7 @@
       if (!masterKey) return { success: false, keyed: 0, total: fileIds.length, error: 'E2E KEYS NOT AVAILABLE' }
       var ls = await OneGyCrypto.deriveLinkSecret(masterKey, resourceType, resourceId)
       var linkKey = ls.linkKey
-      var token = csrf(), keyed = 0, keyMap = {}, firstError = ''
+      var token = csrf(), keyedIds = new Set(), keyMap = {}, firstError = ''
       // The server answers at most 200 ids per request, so send them in chunks.
       for (var b = 0; b < fileIds.length; b += 200) {
         try {
@@ -2407,16 +2463,20 @@
         try {
           var sr = await fetch('/f/batch-link-key', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': token }, body: JSON.stringify({ keys: keys, scope: resourceType === 'folder' ? 'folder' : 'file' }) })
           var sd = await sr.json().catch(function () { return {} })
-          if (sr.ok && sd.success) { keyed += (sd.keyed || []).length; missed = sd.failed || []; why = 'LINK KEY NOT STORED' }
-          else why = 'LINK KEY HTTP ' + sr.status
+          if (sr.ok && sd.success) {
+            var confirmed = confirmedLinkIds(sd)
+            part.forEach(function (id) { if (confirmed.has(id)) keyedIds.add(id) })
+            missed = part.filter(function (id) { return !confirmed.has(id) })
+            why = 'LINK KEY NOT STORED'
+          } else why = 'LINK KEY HTTP ' + sr.status
         } catch (e) {}
         missed.forEach(function (id) { errs[at.get(String(id))] = 'FILE ' + id + ' ' + why })
       }
       if (!firstError) firstError = errs.filter(Boolean)[0] || ''
-      return { success: keyed === fileIds.length, keyed: keyed, total: fileIds.length, error: firstError }
+      return { success: keyedIds.size === fileIds.length, keyed: keyedIds.size, keyedIds: keyedIds, total: fileIds.length, error: firstError }
     } catch (e) { return { success: false, keyed: 0, total: fileIds.length, error: 'LINK KEY GENERATION FAILED' } }
   }
-  // Moved E2EE folders lost their link name-key wrap; re-wrap it for the new share.
+  // Newly created and moved E2EE folders need a name-key wrap for the share.
   async function genFolderNameLinkKeys (folders, shareToken) {
     if (!folders || !folders.length || !shareToken) return { success: true, keyed: 0, total: 0 }
     if (!haveKeys()) return { success: false, keyed: 0, total: folders.length, error: 'E2E KEYS NOT AVAILABLE' }
@@ -2437,15 +2497,15 @@
       var ready = []
       items.forEach(function (it, i) { if (it) ready.push(i) })
       for (var c = 0; c < ready.length; c += NAME_LINK_KEY_BATCH) {
-        var part = ready.slice(c, c + NAME_LINK_KEY_BATCH), failed = null, why = 'NAME LINK KEY FAILED'
+        var part = ready.slice(c, c + NAME_LINK_KEY_BATCH), confirmed = null, why = 'NAME LINK KEY FAILED'
         try {
           var r = await fetch('/folder/batch-name-link-key', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrf() }, body: JSON.stringify({ items: part.map(function (i) { return items[i] }) }) })
           var rd = await r.json().catch(function () { return {} })
-          if (r.ok && rd.success) { failed = (rd.failed || []).map(String); why = 'NAME LINK KEY NOT STORED' }
+          if (r.ok && rd.success) { confirmed = confirmedLinkIds(rd); why = 'NAME LINK KEY NOT STORED' }
           else why = 'NAME LINK KEY HTTP ' + r.status
         } catch (e) {}
         part.forEach(function (i) {
-          if (failed && failed.indexOf(String(items[i].folder_id)) === -1) keyed++
+          if (confirmed && confirmed.has(String(items[i].folder_id))) keyed++
           else errs[i] = 'FOLDER ' + folders[i].id + ' ' + why
         })
       }

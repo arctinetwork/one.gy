@@ -126,16 +126,33 @@ def _open_batches(*filters):
         yield rows
 
 
-def _apply(updates, skips):
-    """Write score updates [{'id', ...columns}] and skips {job id: code} (ready jobs only)."""
+def _apply(updates, skips, rows):
+    """Only write a batch member still ready with the same scoring inputs.
+    A promotion, lease or refresh between the scan and this write wins."""
+    from sqlalchemy import bindparam
+    before = {row.id: row for row in rows}
+    batches = {}
+    changes = updates + [dict(id=i, state='skipped', error_code=code) for i, code in skips.items()]
+    for change in changes:
+        row = before[change['id']]
+        columns = tuple(k for k in change if k != 'id')
+        params = {k: change[k] for k in columns}
+        params.update(_id=row.id, _bucket=row.bucket, _payload=row.payload)
+        batches.setdefault(columns, []).append(params)
+    updated = skipped = 0
     with app.app_context():
-        if updates:
-            db.session.bulk_update_mappings(MusicJob, updates)
-        for code in set(skips.values()):
-            ids = [i for i, c in skips.items() if c == code]
-            MusicJob.query.filter(MusicJob.id.in_(ids), MusicJob.state == 'ready').update(
-                {MusicJob.state: 'skipped', MusicJob.error_code: code}, synchronize_session=False)
+        table = MusicJob.__table__
+        stmt = table.update().where(table.c.id == bindparam('_id'), table.c.state == 'ready',
+                                    table.c.bucket > 0, table.c.bucket == bindparam('_bucket'),
+                                    table.c.payload == bindparam('_payload'))
+        for columns, params in batches.items():
+            result = db.session.execute(stmt.values({k: bindparam(k) for k in columns}), params)
+            if 'state' in columns:
+                skipped += result.rowcount
+            else:
+                updated += result.rowcount
         db.session.commit()
+    return updated, skipped
 
 
 def jobs_rescore(hot_only=False, artists=None, cfg=None):
@@ -163,8 +180,7 @@ def jobs_rescore(hot_only=False, artists=None, cfg=None):
                 bucket, score = job_score(json.loads(row.payload), weights.get(src, 1.0), cfg, today)
                 if bucket != row.bucket or abs(score - row.priority) > 1e-6 * max(score, 1.0):
                     updates.append({'id': row.id, 'bucket': bucket, 'priority': score})
-            _apply(updates, skips)
-            changed += len(updates) + len(skips)
+            changed += sum(_apply(updates, skips, rows))
     return changed
 
 
@@ -178,6 +194,7 @@ def jobs_migrate():
     weights, _blocked = artist_weights()
     fresh_days = priority_config()['fresh_days']
     migrated = dropped = 0
+    complete = True
     for rows in _open_batches():
         updates, skips = [], {}
         for row in rows:
@@ -202,8 +219,12 @@ def jobs_migrate():
             if payload.get('title') and payload.get('artist_dz') and payload.get('version'):
                 update['norm_key'] = song_norm_key(payload['artist_dz'], payload['title'], payload['version'])
             updates.append(update)
-        _apply(updates, skips)
-        migrated += len(updates)
-        dropped += len(skips)
-    meta_set('prio_version', PRIO_VERSION)
+        written, skipped = _apply(updates, skips, rows)
+        migrated += written
+        dropped += skipped
+        if written + skipped != len(updates) + len(skips):
+            # A leased or changed row may still need migration next startup.
+            complete = False
+    if complete:
+        meta_set('prio_version', PRIO_VERSION)
     log(f'queue: scores added to {migrated} songs; skipped {dropped} songs from other artists\' albums')

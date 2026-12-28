@@ -25,6 +25,7 @@ Exit status: 0 nothing critical open, 1 a critical issue is open, 2 misconfigure
 3 an alert was due but the webhook post failed.
 State is kept in instance/monitor_check_state.json.
 """
+import fcntl
 import json
 import os
 import re
@@ -33,6 +34,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(APP_DIR, 'instance', 'monitor_check_state.json')
@@ -40,7 +42,8 @@ REMIND_AFTER_SECONDS = 24 * 3600
 FETCH_TIMEOUT_SECONDS = 30
 _ISSUE_RE = re.compile(r'^onegy_issue\{(.*)\}\s+1\s*$')
 _LABEL_RE = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
-_ISSUES_SENTINEL_RE = re.compile(r'^onegy_issues\{severity="(\w+)"\}\s', re.M)
+_ISSUES_COUNT_RE = re.compile(r'onegy_issues\{severity="(critical|warning|info)"\}[ \t]+([0-9]+)[ \t]*')
+MAX_METRICS_BYTES = 8 * 1024 * 1024
 
 
 def _load_env():
@@ -52,45 +55,71 @@ def _load_env():
 
 
 def _unescape(value):
-    return value.replace('\\n', '\n').replace('\\"', '"').replace('\\\\', '\\')
+    return re.sub(r'\\([n"\\])', lambda m: '\n' if m[1] == 'n' else m[1], value)
 
 
 def parse_issues(text):
     """Map 'code:subject' -> issue dict for every critical/warning onegy_issue line."""
-    issues = {}
-    for line in text.splitlines():
-        m = _ISSUE_RE.match(line)
-        if not m:
+    issues, counters = {}, {}
+    counts = {'critical': 0, 'warning': 0, 'info': 0}
+    for line in text.split('\n'):
+        if line.startswith('onegy_issues{'):
+            counter = _ISSUES_COUNT_RE.fullmatch(line)
+            if not counter or counter[1] in counters:
+                raise ValueError('invalid issue counter')
+            counters[counter[1]] = int(counter[2])
+        if not line.startswith('onegy_issue{'):
             continue
-        labels = {k: _unescape(v) for k, v in _LABEL_RE.findall(m.group(1))}
-        if labels.get('severity') not in ('critical', 'warning'):
+        m = _ISSUE_RE.fullmatch(line)
+        labels = {k: _unescape(v) for k, v in _LABEL_RE.findall(m[1])} if m else {}
+        severity = labels.get('severity')
+        if severity not in counts or not labels.get('code') or 'subject' not in labels or not labels.get('summary'):
+            raise ValueError('invalid issue sample')
+        counts[severity] += 1
+        if severity == 'info':
             continue
-        issues[f"{labels.get('code', '')}:{labels.get('subject', '')}"] = {
-            'severity': labels['severity'], 'summary': labels.get('summary', ''),
-        }
+        key = f"{labels['code']}:{labels['subject']}"
+        if key in issues:
+            raise ValueError('duplicate issue')
+        issues[key] = {'severity': severity, 'summary': labels['summary']}
+    if not {'critical', 'warning'} <= counters.keys() or any(counts[k] != v for k, v in counters.items()):
+        raise ValueError('missing or inconsistent issue counters')
     return issues
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
 def fetch_issues(url, token):
+    parts = urlsplit(url)
+    local = parts.hostname in ('127.0.0.1', 'localhost', '::1')
+    if (not parts.hostname or parts.username is not None or parts.port == 0 or
+            not (parts.scheme == 'https' or (local and parts.scheme == 'http'))):
+        raise ValueError('invalid metrics endpoint')
     req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
-    ctx = None
-    if url.startswith('https://127.0.0.1') or url.startswith('https://localhost'):
-        # The local gunicorn listener uses a self-signed certificate.
-        ctx = ssl.create_default_context()
+    ctx = ssl.create_default_context()
+    handlers = [_NoRedirect()]
+    if local:
+        # Only the exact local listener may use a self-signed certificate.
+        handlers.append(urllib.request.ProxyHandler({}))
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
+    opener = urllib.request.build_opener(*handlers, urllib.request.HTTPSHandler(context=ctx))
     try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_SECONDS, context=ctx) as resp:
-            text = resp.read().decode('utf-8', 'replace')
+        with opener.open(req, timeout=FETCH_TIMEOUT_SECONDS) as resp:
+            body = resp.read(MAX_METRICS_BYTES + 1)
     except Exception as e:
         code, summary = fetch_failure(e)
-        return {f'{code}:': {'severity': 'critical', 'summary': summary}}
-    # AUDIT FIX: /metrics always emits onegy_issues per severity; a 200 without
-    # them (proxy page, truncated body) is not "all clear".
-    if not {'critical', 'warning'} <= set(_ISSUES_SENTINEL_RE.findall(text)):
-        return {'metrics_malformed:': {'severity': 'critical',
-                                       'summary': 'App /metrics response has no onegy_issues counters (not ONE.GY metrics or truncated)'}}
-    return parse_issues(text)
+    else:
+        try:
+            if len(body) > MAX_METRICS_BYTES:
+                raise ValueError('metrics response too large')
+            return parse_issues(body.decode('utf-8'))
+        except ValueError:
+            code, summary = 'metrics_malformed', 'App /metrics response is malformed, truncated or too large'
+    return {f'{code}:': {'severity': 'critical', 'summary': summary, 'check_failed': True}}
 
 
 def fetch_failure(e):
@@ -110,7 +139,7 @@ def fetch_failure(e):
 
 
 def build_message(current, previous, domain):
-    new = [k for k in current if k not in previous]
+    new = [k for k in current if k not in previous or current[k]['severity'] != previous[k]['severity']]
     resolved = [k for k in previous if k not in current]
     lines = [f'ONE.GY monitoring ({domain})' if domain else 'ONE.GY monitoring']
     for k in new:
@@ -126,11 +155,15 @@ def build_message(current, previous, domain):
 
 
 def post_webhook(url, message):
-    body = json.dumps({'content': message[:1900], 'text': message}).encode()
-    req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json',
-                                                          'User-Agent': 'onegy-monitor-check'})
-    with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_SECONDS):
-        pass
+    # Keep each delivery below the chat limit. If any part fails the caller
+    # retains the old issue set and retries the alert on the next tick.
+    for start in range(0, len(message), 1900):
+        part = message[start:start + 1900]
+        body = json.dumps({'content': part, 'text': part}).encode()
+        req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json',
+                                                              'User-Agent': 'onegy-monitor-check'})
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_SECONDS):
+            pass
 
 
 def main():
@@ -143,16 +176,34 @@ def main():
         f"https://127.0.0.1:{os.environ.get('WEB_PORT', '5000')}/metrics"
     webhook = (os.environ.get('MONITOR_WEBHOOK_URL') or '').strip()
 
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    with open(STATE_PATH + '.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('[MONITOR] Previous check still running')
+            return 2
+        return _check(url, token, webhook)
+
+
+def _check(url, token, webhook):
     try:
         with open(STATE_PATH) as fh:
             state = json.load(fh)
     except (OSError, ValueError):
         state = {}
     previous = state.get('issues', {})
-    current = fetch_issues(url, token)
+    try:
+        current = fetch_issues(url, token)
+    except ValueError:
+        print('[MONITOR] ERROR: invalid MONITOR_METRICS_URL; use HTTPS or a loopback listener')
+        return 2
+    if any(issue.get('check_failed') for issue in current.values()):
+        # An outage says nothing about recovery of the issues behind it.
+        current.update({k: v for k, v in previous.items() if not v.get('check_failed')})
     now = time.time()
 
-    changed = set(current) != set(previous)
+    changed = current.keys() != previous.keys() or any(current[k]['severity'] != previous[k]['severity'] for k in current)
     remind = bool(current) and now - state.get('notified_at', 0) >= REMIND_AFTER_SECONDS
     delivered = True
     if changed or remind:
@@ -163,14 +214,13 @@ def main():
                 post_webhook(webhook, message)
                 state['notified_at'] = now
             except Exception as e:
-                print(f'[MONITOR] ERROR: webhook post failed: {e}')
+                print(f'[MONITOR] ERROR: webhook post failed: {type(e).__name__}')
                 delivered = False
         else:
             state['notified_at'] = now
     # Keep the old issue set after a failed post so the change is announced again next run.
     state['issues'] = current if delivered else previous
     state['checked_at'] = now
-    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
     tmp = STATE_PATH + '.tmp'
     with open(tmp, 'w') as fh:
         json.dump(state, fh)

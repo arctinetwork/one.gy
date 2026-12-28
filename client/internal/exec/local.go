@@ -142,6 +142,59 @@ func orSuperseded(err error) error {
 	return ErrSuperseded
 }
 
+// Persist the exact destination before moving anything. Pending is an intent,
+// not a retention record: preconditions can still fail after staging.
+func (j *job) stageDebris(ctx context.Context) error {
+	j.rec.Debris = localfs.DebrisPath(j.rec.Op.Path, time.Now())
+	j.rec.DebrisPending = true
+	return j.set(ctx, state.OpStaged)
+}
+
+func (j *job) hasDebris() bool { return j.rec.Debris != "" && !j.rec.DebrisPending }
+
+// A crash can leave the move ahead of the journal, or the old file back at
+// its original path after a rollback. Never move a recreated source again.
+func (j *job) resumeDebris() error {
+	if j.rec.Debris == "" {
+		return nil
+	}
+	in, err := localfs.Lstat(j.x.abs(j.rec.Debris))
+	if errors.Is(err, fs.ErrNotExist) {
+		if !j.rec.DebrisPending {
+			j.rec.Debris = ""
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	e := j.rec.Op.Local
+	if e == nil || e.ID == "" || in.ID == e.ID {
+		j.rec.DebrisPending = false
+	}
+	return nil
+}
+
+func (j *job) moveToDebris(ctx context.Context) error {
+	if j.rec.Debris == "" { // staged by a client that journaled only after moving
+		if err := j.stageDebris(ctx); err != nil {
+			return err
+		}
+	}
+	x, o := j.x, j.rec.Op
+	err := localfs.MoveToDebrisAt(x.s.Root, o.Path, j.rec.Debris)
+	if err := renamed(x.abs(o.Path), err); err != nil {
+		// The Linux link fallback may have created dst but failed to unlink src.
+		if !errors.Is(err, fs.ErrExist) && same(x.abs(o.Path), x.abs(j.rec.Debris)) {
+			j.rec.DebrisPending = false
+		}
+		return permIssue(err, o.Path)
+	}
+	j.rec.DebrisPending = false
+	x.crash("debris-moved", o.Kind)
+	return nil
+}
+
 // deleteLocal moves Path (and its subtree) into the sync's debris folder.
 func (x *Executor) deleteLocal(ctx context.Context, j *job) error {
 	o := j.rec.Op
@@ -150,7 +203,7 @@ func (x *Executor) deleteLocal(ctx context.Context, j *job) error {
 		if err != nil || !ok {
 			return orSuperseded(err)
 		}
-		if err := j.set(ctx, state.OpStaged); err != nil {
+		if err := j.stageDebris(ctx); err != nil {
 			return err
 		}
 	}
@@ -159,40 +212,46 @@ func (x *Executor) deleteLocal(ctx context.Context, j *job) error {
 		if err != nil {
 			return err
 		}
-		if there { // else: moved before a crash, or deleted meanwhile
+		if there && !j.hasDebris() { // else: moved before a crash, or deleted meanwhile
 			if ok, err := x.matches(o.Path, o.Local); err != nil || !ok {
 				return orSuperseded(err)
 			}
 			// AUDIT FIX: checked when staged, so a folder Recover resumes after a
 			// crash keeps what was added inside it meanwhile.
-			if o.EntryKind == localfs.KindDir && o.Base != nil {
+			if o.EntryKind == localfs.KindDir {
 				if err := x.subtreeSynced(ctx, o); err != nil {
 					return err
 				}
 			}
-			d, err := localfs.MoveToDebris(x.s.Root, o.Path, time.Now())
-			if err != nil {
-				return permIssue(err, o.Path)
+			if err := j.moveToDebris(ctx); err != nil {
+				return err
 			}
-			j.rec.Debris = d
 		}
 		if err := j.set(ctx, state.OpLocalDone); err != nil {
 			return err
 		}
 	}
 	return j.commit(ctx, func(tx *sql.Tx) error {
-		if j.rec.Debris != "" {
-			if err := state.AddDebris(tx, x.s.ID, o.Path, j.rec.Debris, o.Reason); err != nil {
-				return err
-			}
-		}
 		return x.dropRows(tx, o.Base, o.Path)
 	})
+}
+
+// Without a synced subtree, only individually planned child deletes can
+// authorize moving the contents. A leftover child invalidates the folder op.
+func requireEmptyDir(p string) error {
+	children, err := os.ReadDir(p)
+	if err != nil || len(children) != 0 {
+		return ErrSuperseded
+	}
+	return nil
 }
 
 // subtreeSynced refuses to move a folder away while anything inside it is
 // not exactly as last synced (new or edited since the plan was made).
 func (x *Executor) subtreeSynced(ctx context.Context, o reconcile.Op) error {
+	if o.Base == nil {
+		return requireEmptyDir(x.abs(o.Path))
+	}
 	var basePath string
 	err := x.env.DB.Tx(ctx, func(tx *sql.Tx) error {
 		r, err := x.baseRow(tx, o.Base)
@@ -235,6 +294,11 @@ func (x *Executor) subtreeSynced(ctx context.Context, o reconcile.Op) error {
 		r := rows[key]
 		if r == nil {
 			return ErrSuperseded
+		}
+		if rel == "." && o.Base.Kind == "file" && r.Kind == "file" && in.Kind == localfs.KindDir {
+			// A mirror is reverting a local file-to-directory change. Its
+			// child operations must have completed, even after recovery.
+			return requireEmptyDir(p)
 		}
 		if (r.Kind == "folder") != (in.Kind == localfs.KindDir) {
 			return ErrSuperseded

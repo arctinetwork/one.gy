@@ -1,5 +1,12 @@
 #!/bin/bash
 
+# The old package's post-removal hook also runs during an upgrade, after
+# the replacement may have installed its launcher and AppArmor profile.
+case "$1" in
+  remove|purge|0) ;;
+  *) exit 0 ;;
+esac
+
 # Delete the link to the binary
 # update-alternatives --remove <name> <path>: 'path' must be the registered alternative binary,
 # not the generic symlink — see https://man7.org/linux/man-pages/man1/update-alternatives.1.html

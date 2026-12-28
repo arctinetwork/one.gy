@@ -8,6 +8,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# Keep this checkout locked through setup/startup. The Gunicorn master
+# inherits the descriptor, so a second start cannot run live maintenance.
+exec 9<.
+flock -n 9 || { echo 'ONE.GY is already running or being configured; stop it first.' >&2; exit 1; }
+
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/venv/bin/activate"
 
@@ -17,6 +22,5 @@ if [[ ! -x "$SCRIPT_DIR/venv/bin/flask" || ! -x "$SCRIPT_DIR/venv/bin/gunicorn" 
 fi
 
 "$SCRIPT_DIR/venv/bin/flask" --app app db-upgrade
-# --force: the service is down here, but a crashed process's lease heartbeat can still look fresh.
-"$SCRIPT_DIR/venv/bin/flask" --app app startup-maintenance --force
+"$SCRIPT_DIR/venv/bin/flask" --app app startup-maintenance
 exec "$SCRIPT_DIR/venv/bin/gunicorn" -c "$SCRIPT_DIR/gunicorn.conf.py" app:app

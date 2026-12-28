@@ -69,14 +69,16 @@ def api_notifications_active():
     now = datetime.now(timezone.utc)
 
     notifs = []
-    if _notifications_live():
+    # A stale negative from another worker must not consume a first-login window.
+    pending = session.get('just_logged_in') or session.get('just_registered')
+    if pending or _notifications_live():
         query = Notification.query.filter(
             Notification.is_active == True,
             db.or_(Notification.expires_at == None, Notification.expires_at > now)
         )
         notifs = query.order_by(Notification.created_at.desc()).all()
     # The usual case: nothing to show and no one-shot flag for the code below to consume.
-    if not notifs and not (session.get('just_logged_in') or session.get('just_registered')):
+    if not notifs and not pending:
         return _notif_nocache(jsonify([]))
 
     # AUDIT FIX H4: epoch-validating helper so a revoked session does not get
@@ -88,26 +90,20 @@ def api_notifications_active():
     # Read one-shot flags without consuming them on anonymous pages — a fetch
     # from /login after registration must not swallow on_register.
     just_logged_in = bool(logged_in_user_id and session.get('just_logged_in'))
-    just_registered = bool(logged_in_user_id and session.get('just_registered'))
+    just_registered = logged_in_user_id is not None and session.get('just_registered') == str(logged_in_user_id)
     # AUDIT FIX (N2): this GET is CSRF-exempt; a cross-site request must not
     # consume the one-shot flags (or the session state below) for the real page.
     first_party = (request.headers.get('Sec-Fetch-Site') in ('same-origin', 'none')
                    or request.headers.get('X-Requested-With') == 'XMLHttpRequest')
-    if logged_in_user_id and first_party:
-        session.pop('just_logged_in', None)
-        session.pop('just_registered', None)
-    if not notifs:
-        return _notif_nocache(jsonify([]))
 
     session_dismissed = _session_id_set('_session_notif_dismissed')
     session_active = _session_id_set('_session_notif_active')
 
     dismissed_ids = set()
-    if logged_in_user_id:
+    # Guest upload IDs survive logout. Never apply their dismissals to a signed-in account.
+    if notifs and logged_in_user_id:
         dismissed_ids = {d.notification_id for d in NotificationDismissal.query.filter_by(user_id=logged_in_user_id).all()}
-        if visitor_id:
-            dismissed_ids |= {d.notification_id for d in NotificationDismissal.query.filter_by(visitor_id=visitor_id).all()}
-    elif visitor_id:
+    elif notifs and visitor_id:
         dismissed_ids = {d.notification_id for d in NotificationDismissal.query.filter_by(visitor_id=visitor_id).all()}
 
     result = []
@@ -123,22 +119,12 @@ def api_notifications_active():
                 continue
             if n.id in session_dismissed:
                 continue
-        elif trigger == 'on_register':
-            if not logged_in_user_id:
+        elif trigger in _NOTIF_ONCE_EVER_TRIGGERS:
+            if not logged_in_user_id or n.id in dismissed_ids:
                 continue
-            if n.id in dismissed_ids or n.id in session_dismissed:
-                continue
-            if not (just_registered or n.id in session_active):
-                continue
-            if n.id not in session_active:
-                session_active.add(n.id)
-                active_changed = True
-        elif trigger == 'first_login':
-            if not logged_in_user_id:
-                continue
-            if n.id in dismissed_ids or n.id in session_dismissed:
-                continue
-            in_window = just_logged_in and (user.login_count or 0) == 1
+            # Registration and first login are separate triggers, even in the same session.
+            fresh = just_registered if trigger == 'on_register' else just_logged_in
+            in_window = fresh and user.login_count == 1
             if not (in_window or n.id in session_active):
                 continue
             if n.id not in session_active:
@@ -155,10 +141,14 @@ def api_notifications_active():
             'auto_dismiss': n.auto_dismiss,
             'dismiss_seconds': n.dismiss_seconds,
             'display_trigger': trigger,
+            'expires_at': _utc_aware(n.expires_at).isoformat() if n.expires_at else None,
         })
 
-    if active_changed and first_party:
-        session['_session_notif_active'] = list(session_active)
+    if logged_in_user_id and first_party:
+        session.pop('just_logged_in', None)
+        session.pop('just_registered', None)
+        if active_changed:
+            session['_session_notif_active'] = list(session_active)
 
     return _notif_nocache(jsonify(result))
 
@@ -175,52 +165,52 @@ def api_notifications_dismiss(notif_id):
     the banner can return on the next login.
     """
     notif = db.session.get(Notification, notif_id)
-    if not notif:
+    if (not notif or not notif.is_active or
+            (notif.expires_at and _utc_aware(notif.expires_at) <= datetime.now(timezone.utc))):
         return _notif_nocache(jsonify({'error': 'NOT FOUND'})), 404
 
+    # AUDIT FIX H4: epoch-validated user resolution.
+    user = _current_session_user()
     trigger = notif.display_trigger or 'always'
-    _session_id_add('_session_notif_dismissed', notif_id)
-
+    if trigger != 'always' and not user:
+        return _notif_nocache(jsonify({'error': 'LOGIN REQUIRED'})), 401
     if trigger in _NOTIF_SESSION_TRIGGERS:
+        _session_id_add('_session_notif_dismissed', notif_id)
         return _notif_nocache(jsonify({'success': True}))
 
-    # AUDIT FIX H4: epoch-validated user resolution.
-    _dismiss_user = _current_session_user()
-    logged_in_user_id = _dismiss_user.id if _dismiss_user else None
+    logged_in_user_id = user.id if user else None
     visitor_id = session.get('user_id')
 
     # Anonymous visitors on public pages (landing, docs, …) have no guest
     # user_id until they upload. Mint one so an `always` dismiss actually
     # sticks instead of returning success and re-showing on the next page.
-    if not logged_in_user_id and not visitor_id:
-        visitor_id = str(uuid.uuid4())
-        session['user_id'] = visitor_id
-
-    existing = None
     if logged_in_user_id:
-        existing = NotificationDismissal.query.filter_by(
-            notification_id=notif_id, user_id=logged_in_user_id
-        ).first()
-    elif visitor_id:
-        existing = NotificationDismissal.query.filter_by(
-            notification_id=notif_id, visitor_id=visitor_id
-        ).first()
+        actor = {'user_id': logged_in_user_id}
+    else:
+        visitor_id = visitor_id or str(uuid.uuid4())
+        actor = {'visitor_id': visitor_id}
 
-    if not existing:
-        dismissal = NotificationDismissal(
-            notification_id=notif_id,
-            user_id=logged_in_user_id,
-            visitor_id=visitor_id if not logged_in_user_id else None,
-        )
-        db.session.add(dismissal)
-        from sqlalchemy.exc import IntegrityError as _IntegrityError
-        try:
-            db.session.commit()
-        except _IntegrityError:
-            db.session.rollback()
-        except Exception as e:
-            db.session.rollback()
-            print(f'[WARNING] Failed to record notification dismissal {notif_id}: {e}')
+    from sqlalchemy.exc import IntegrityError
+    existing = NotificationDismissal.query.filter_by(notification_id=notif_id, **actor)
+    try:
+        if not existing.first():
+            if trigger in _NOTIF_ONCE_EVER_TRIGGERS and notif_id not in _session_id_set('_session_notif_active'):
+                return _notif_nocache(jsonify({'error': 'NOT FOUND'})), 404
+            db.session.add(NotificationDismissal(notification_id=notif_id, **actor))
+            try:
+                db.session.commit()
+            except IntegrityError:
+                db.session.rollback()
+                # Only a concurrent dismissal for this same actor counts as success.
+                if not existing.first():
+                    raise
+    except Exception:
+        db.session.rollback()
+        app.logger.warning('Failed to record notification dismissal %s', notif_id)
+        return _notif_nocache(jsonify({'error': 'COULD NOT DISMISS NOTIFICATION'})), 500
+
+    if not logged_in_user_id and not session.get('user_id'):
+        session['user_id'] = visitor_id
 
     return _notif_nocache(jsonify({'success': True}))
 

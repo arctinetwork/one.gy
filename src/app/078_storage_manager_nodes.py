@@ -332,7 +332,7 @@ class _StorageManagerNodes:
                     snapshot.append((node.id, node.node_type, backend, self._health_probe_file_id(node, backend)))
             except Exception as e:
                 print(f'[STORAGE] Health check setup failed: {e}')
-                return
+                raise
 
         # ── Phase B (UNLOCKED): probe each backend ──
         results = {}  # node_id -> {reachable, disk, backend, error}
@@ -352,7 +352,7 @@ class _StorageManagerNodes:
                     if probe_file_id:
                         backend.stat('files', probe_file_id)
                     entry['reachable'] = True
-                    if node_type in ('local', 'ssh'):
+                    if node_type in ('local', 'disk', 'ssh'):
                         try:
                             entry['disk'] = backend.disk_usage()
                         except Exception:
@@ -467,6 +467,7 @@ class _StorageManagerNodes:
                     db.session.rollback()
                 except Exception:
                     pass
+                raise
 
     def _health_probe_file_id(self, node, backend):
         """A file this S3 node is known to hold, for the object-level health
@@ -484,7 +485,7 @@ class _StorageManagerNodes:
         False -> size-only (SSH node without sha256sum/shasum, or S3 provider
                  without ChecksumSHA256 support)
         None  -> not yet determined (no checksum operation has run yet)."""
-        if isinstance(backend, _LocalBackend):
+        if isinstance(backend, _FilesystemBackend):
             return True
         if isinstance(backend, _SSHBackend):
             return getattr(backend, '_sha256sum_available', None)
@@ -562,6 +563,11 @@ class _StorageManagerNodes:
                 # set_primary/add_node in ANY worker then serialises behind
                 # these rows instead of interleaving its own demote/set pair.
                 self._lock_storage_node_rows()
+                if node_type == 'disk':
+                    if StorageNode.query.filter_by(node_type='disk').first():
+                        raise ValueError('A mounted replica is already registered')
+                    if is_primary or not self._create_backend(node).health_check():
+                        raise ValueError('A writable, independent secondary mount is required')
                 if is_primary:
                     StorageNode.query.filter_by(is_primary=True).update({'is_primary': False})
                 db.session.add(node)
@@ -667,8 +673,8 @@ class _StorageManagerNodes:
         That keeps the admin "check removal" page fast.
 
         Pass verify_stale_evidence=True (as remove_node does before a
-        NON-forced destructive removal) to live-verify every affected file and
-        stale surviving note/thumbnail copies. See
+        NON-forced destructive removal) to live-verify files without recent
+        generation-matched proof and stale surviving note/thumbnail copies. See
         _verify_removal_redundancy() for why a DB-only answer is not sufficient
         to authorise a removal.
 
@@ -814,6 +820,75 @@ class _StorageManagerNodes:
             ))
         return result
 
+    # Reuse a live removal check across bounded attempts, never a generic
+    # verified_at stamp: even a fresh one may be from a size-only audit.
+    REMOVAL_PROOF_MAX_AGE = timedelta(hours=1)
+
+    def _fresh_removal_proof(self, model, now, cutoff):
+        floor = now - self.REMOVAL_PROOF_MAX_AGE
+        if cutoff is not None:
+            floor = max(floor, cutoff)
+        return db.and_(model.checksum_verified.is_(True),
+                       model.removal_verified_at.between(floor, now))
+
+    def _verify_removal_replica(self, replica, backend, category, disk_id, size, checksum):
+        """Issue a proof only for the replica and target we actually probed."""
+        model = type(replica)
+        snapshot = dict(id=replica.id, node_id=replica.node_id, status='synced',
+                        verified_at=replica.verified_at, checksum=replica.checksum)
+        if model is NoteReplica:
+            snapshot.update(note_id=replica.note_id, synced_version=replica.synced_version,
+                            target_version=replica.target_version)
+        else:
+            snapshot.update(file_id=replica.file_id, size_bytes=replica.size_bytes)
+            if model is ThumbnailReplica:
+                snapshot['thumb_type'] = replica.thumb_type
+        started = datetime.now(timezone.utc)
+        if not self._verify_remote_replica_payload(
+                replica, backend, category, disk_id, size, checksum, 'NODE REMOVAL SAFETY CHECK'):
+            return False
+        values = dict(checksum=checksum, checksum_verified=True, verified_at=started,
+                      removal_verified_at=started, last_error=None)
+        if model is not NoteReplica and size is not None:
+            values['size_bytes'] = int(size)
+        return bool(model.query.filter_by(**snapshot).update(values, synchronize_session=False))
+
+    def _unverified_removal_files(self, node_id, cutoff=None):
+        """Return losing generations still needing a probe, including orphan rows."""
+        backends, local_backend, local_node_id, _version = self._backend_state_snapshot()
+        surviving = self._removal_survivor_node_ids(node_id)
+        now = datetime.now(timezone.utc)
+        losing = db.session.query(FileReplica.file_id).filter(
+            FileReplica.node_id == node_id, FileReplica.status == 'synced')
+        # Match the authoritative generation in SQL. A legacy NULL verification
+        # flag, a size-only upload or a fresh timestamp alone is not proof.
+        proofs = db.session.query(
+            FileReplica.file_id, FileReplica.node_id, FileReplica.removal_verified_at, File.disk_size
+        ).join(File, File.id == FileReplica.file_id).filter(
+            FileReplica.file_id.in_(losing),
+            FileReplica.node_id.in_([nid for nid in surviving if backends.get(nid)]),
+            FileReplica.status == 'synced',
+            self._fresh_removal_proof(FileReplica, now, cutoff),
+            FileReplica.checksum == File.payload_checksum,
+            File.payload_checksum != '',
+            FileReplica.size_bytes == File.disk_size,
+        )
+        proven = set()
+        for fid, nid, verified_at, size in proofs:
+            if nid == local_node_id:
+                # A missing or replaced local file must not survive on DB evidence.
+                try:
+                    st = os.stat(local_backend.get_path('files', f'{fid}.enc'))
+                    stamp = verified_at.replace(tzinfo=timezone.utc).timestamp()
+                    if st.st_size != size or max(st.st_ctime, st.st_mtime) > stamp:
+                        continue
+                except OSError:
+                    continue
+            proven.add(fid)
+        rows = losing.outerjoin(File, File.id == FileReplica.file_id).add_columns(
+            File.disk_size, File.payload_checksum).order_by(FileReplica.file_id)
+        return [row for row in rows if row.file_id not in proven]
+
     def _verify_removal_redundancy(self, node_id, exclusive_file_ids, exclusive_note_ids,
                                    exclusive_thumb_keys, local_files_set, local_notes_set,
                                    local_thumbs_set, verify_limit=500, max_verify_seconds=120,
@@ -845,17 +920,20 @@ class _StorageManagerNodes:
         survivor_node_ids = self._removal_survivor_node_ids(node_id)
         if stale_after_seconds is None:
             try:
-                stale_after_seconds = max(0, get_numeric_setting('integrity_scrub_min_reverify_interval'))
+                # Disabling the routine audit floor must not starve removal
+                # retries by expiring all progress at the next request.
+                stale_after_seconds = (max(0, get_numeric_setting('integrity_scrub_min_reverify_interval'))
+                                       or self.REMOVAL_PROOF_MAX_AGE.total_seconds())
             except Exception:
                 stale_after_seconds = 604800
-        cutoff = datetime.now(timezone.utc) - timedelta(seconds=int(stale_after_seconds or 0))
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(seconds=int(stale_after_seconds or 0))
         deadline = time.monotonic() + max_verify_seconds if max_verify_seconds and max_verify_seconds > 0 else None
         checked = 0
         failed = 0
         incomplete = False
 
-        def _stale_clause(model):
-            return db.or_(model.verified_at.is_(None), model.verified_at < cutoff)
+        remote_survivors = [nid for nid in survivor_node_ids if nid != local_node_id and backends.get(nid)]
 
         def _local_copy_matches(category, disk_id, expected_checksum):
             if not local_backend or not expected_checksum:
@@ -868,47 +946,47 @@ class _StorageManagerNodes:
                 return False
 
         # ── files ──────────────────────────────────────────────────────────
-        # Destructive removal needs current evidence for every file that loses
-        # a copy. A recently verified row is not proof that the object still
-        # exists, and a local filename is not proof that its bytes are intact.
-        losing_file_ids = [fid for (fid,) in db.session.query(FileReplica.file_id).filter(
-            FileReplica.node_id == node_id, FileReplica.status == 'synced'
-        ).distinct().all()]
-        for file_id in losing_file_ids:
+        # Filter previously proven generations BEFORE spending the next pass's
+        # count/time budget. Successful probes are committed even on refusal.
+        for file_id, expected_size, expected_checksum in self._unverified_removal_files(node_id, cutoff):
             if checked >= verify_limit or (deadline is not None and time.monotonic() > deadline):
                 incomplete = True
                 break
-            file_obj = db.session.get(File, file_id)
-            expected_size = file_obj.disk_size if file_obj else None
-            expected_checksum = file_obj.payload_checksum if file_obj else None
             if expected_size is None or not expected_checksum:
                 failed += 1
                 continue
 
             disk_id = f'{file_id}.enc'
             survivor_verified = False
-            if local_node_id != node_id and local_backend:
+            if local_node_id in survivor_node_ids and local_backend:
                 try:
                     if local_backend.exists('files', disk_id):
                         checked += 1
                         local_path = local_backend.get_path('files', disk_id)
+                        started = datetime.now(timezone.utc)
+                        before = os.stat(local_path)
                         survivor_verified = (
-                            os.path.getsize(local_path) == int(expected_size)
+                            before.st_size == int(expected_size)
                             and self._sha256_file(local_path) == expected_checksum
+                            and self._local_integrity_signature(before) == self._local_integrity_signature(os.stat(local_path))
                         )
                         if not survivor_verified:
                             self._forget_local_integrity(local_path)
                         if survivor_verified:
                             local_replica = FileReplica.query.filter_by(
                                 file_id=file_id, node_id=local_node_id).first()
-                            if local_replica:
-                                local_replica.status = 'synced'
-                                local_replica.size_bytes = int(expected_size)
-                                local_replica.checksum = expected_checksum
-                                local_replica.checksum_verified = True
-                                local_replica.verified_at = datetime.now(timezone.utc)
-                                local_replica.last_error = None
+                            if local_replica is None:
+                                local_replica = FileReplica(file_id=file_id, node_id=local_node_id)
+                                db.session.add(local_replica)
+                            local_replica.status = 'synced'
+                            local_replica.size_bytes = int(expected_size)
+                            local_replica.checksum = expected_checksum
+                            local_replica.checksum_verified = True
+                            local_replica.verified_at = started
+                            local_replica.removal_verified_at = started
+                            local_replica.last_error = None
                 except Exception as e:
+                    survivor_verified = False
                     print(f'[STORAGE] Local node-removal verification failed for file {file_id}: {e}')
 
             if not survivor_verified:
@@ -927,14 +1005,13 @@ class _StorageManagerNodes:
                     if not backend:
                         continue
                     checked += 1
-                    if self._verify_remote_replica_payload(
-                        replica, backend, 'files', disk_id,
-                        expected_size, expected_checksum,
-                        'NODE REMOVAL SAFETY CHECK', update_replica=True,
-                    ):
+                    if self._verify_removal_replica(
+                            replica, backend, 'files', disk_id, expected_size, expected_checksum):
                         survivor_verified = True
                         break
 
+            if incomplete:
+                break
             if not survivor_verified:
                 failed += 1
 
@@ -945,9 +1022,11 @@ class _StorageManagerNodes:
             NoteReplica.node_id == node_id, NoteReplica.status == 'synced'
         ).distinct().all()}
         local_note_candidates = (node_note_ids | set(exclusive_note_ids)) & set(local_notes_set)
+        # Local note and thumbnail checks repeat each pass. Don't charge
+        # them against the resumable probe budget or they can consume it
+        # forever before we reach any remote survivor.
         verified_local_notes = set()
         for nid in local_note_candidates:
-            checked += 1
             if _local_copy_matches('notes', nid, self._tracked_note_checksum_hex(nid, exclude_node_id=node_id, allow_local=False)):
                 verified_local_notes.add(nid)
         failed += len((set(exclusive_note_ids) & local_note_candidates) - verified_local_notes)
@@ -958,56 +1037,42 @@ class _StorageManagerNodes:
         if losing_note_ids:
             # Every losing note needs a survivor: fresh evidence or a live check
             # below, and only a copy of the CURRENT generation counts.
-            _current_note = db.and_(
-                NoteReplica.note_id == Note.id,
+            current = NoteReplica.query.join(Note, NoteReplica.note_id == Note.id).filter(
+                NoteReplica.note_id.in_(losing_note_ids),
+                NoteReplica.node_id.in_(remote_survivors),
+                NoteReplica.status == 'synced',
                 NoteReplica.synced_version == db.func.coalesce(Note.content_version, 1),
-                db.or_(Note.content_checksum.is_(None), NoteReplica.checksum == Note.content_checksum),
+                db.or_(NoteReplica.target_version.is_(None), NoteReplica.target_version == 0,
+                       NoteReplica.target_version == NoteReplica.synced_version),
             )
-            notes_with_survivor = {nid for (nid,) in db.session.query(NoteReplica.note_id).join(
-                Note, _current_note
-            ).filter(
-                NoteReplica.note_id.in_(losing_note_ids),
-                NoteReplica.node_id != node_id,
-                NoteReplica.node_id != local_node_id,
-                NoteReplica.node_id.in_(survivor_node_ids),
-                NoteReplica.status == 'synced',
+            notes_with_survivor = {nid for (nid,) in current.with_entities(NoteReplica.note_id).filter(
                 NoteReplica.checksum.isnot(None),
-                NoteReplica.checksum_verified.isnot(False),
-                db.not_(_stale_clause(NoteReplica)),
-            ).distinct().all()}
-            rows = NoteReplica.query.join(Note, _current_note).filter(
-                NoteReplica.note_id.in_(losing_note_ids),
-                NoteReplica.node_id != node_id,
-                NoteReplica.node_id.in_(survivor_node_ids),
-                NoteReplica.status == 'synced',
-                NoteReplica.checksum.isnot(None),
-                NoteReplica.checksum_verified.isnot(False),
-                _stale_clause(NoteReplica),
-            ).order_by(*_order_by_nulls_first_asc(NoteReplica.verified_at)).limit(verify_limit + 1).all()
-            if len(rows) > verify_limit:
-                incomplete = True
-                rows = rows[:verify_limit]
+                db.or_(Note.content_checksum.is_(None), NoteReplica.checksum == Note.content_checksum),
+                self._fresh_removal_proof(NoteReplica, now, cutoff),
+            ).distinct()}
+            # Seek past proven objects before applying the remaining probe budget.
+            remaining = max(0, verify_limit - checked)
+            rows = current.filter(
+                NoteReplica.note_id.in_(losing_note_ids - notes_with_survivor),
+            ).order_by(NoteReplica.id).limit(remaining + 1).all()
             for replica in rows:
-                if deadline is not None and time.monotonic() > deadline:
+                if replica.note_id in notes_with_survivor:
+                    continue
+                if checked >= verify_limit or (deadline is not None and time.monotonic() > deadline):
                     incomplete = True
                     break
-                if replica.node_id == local_node_id:
-                    continue
-                backend = backends.get(replica.node_id)
-                if not backend:
-                    incomplete = True
-                    continue
                 note_obj = db.session.get(Note, replica.note_id)
                 checked += 1
-                if self._verify_remote_replica_payload(
-                    replica, backend, 'notes', replica.note_id,
+                if self._verify_removal_replica(
+                    replica, backends[replica.node_id], 'notes', replica.note_id,
                     int(note_obj.size) if note_obj and note_obj.size is not None else None,
                     self._tracked_note_checksum_hex(replica.note_id, exclude_node_id=node_id, allow_local=False),
-                    'NODE REMOVAL SAFETY CHECK', update_replica=True,
                 ):
                     notes_with_survivor.add(replica.note_id)
                 else:
                     failed += 1
+            if len(rows) > remaining and losing_note_ids - notes_with_survivor:
+                incomplete = True
             if not incomplete:
                 failed += len(losing_note_ids - notes_with_survivor)
 
@@ -1026,7 +1091,6 @@ class _StorageManagerNodes:
         }
         verified_local_thumbs = set()
         for fid, ttype in local_thumb_candidates:
-            checked += 1
             if _local_copy_matches('thumbnails', f'{fid}.{"e2e" if ttype == "e2e" else "jpg"}',
                                    self._tracked_thumbnail_checksum_hex(fid, ttype, exclude_node_id=node_id)):
                 verified_local_thumbs.add((fid, ttype))
@@ -1036,59 +1100,48 @@ class _StorageManagerNodes:
             if key not in exclusive_thumb_set and key not in verified_local_thumbs
         }
         if losing_thumb_keys:
-            thumbs_with_survivor = {
-                (fid, ttype) for fid, ttype in db.session.query(
-                    ThumbnailReplica.file_id, ThumbnailReplica.thumb_type
-                ).filter(
-                    ThumbnailReplica.file_id.in_({fid for fid, _ in losing_thumb_keys}),
-                    ThumbnailReplica.node_id != node_id,
-                    ThumbnailReplica.node_id != local_node_id,
-                    ThumbnailReplica.node_id.in_(survivor_node_ids),
-                    ThumbnailReplica.status == 'synced',
-                    ThumbnailReplica.checksum.isnot(None),
-                    ThumbnailReplica.checksum_verified.isnot(False),
-                    db.not_(_stale_clause(ThumbnailReplica)),
-                ).distinct().all()
-            }
-            rows = ThumbnailReplica.query.filter(
-                ThumbnailReplica.file_id.in_({fid for fid, _ in losing_thumb_keys}),
-                ThumbnailReplica.node_id != node_id,
-                ThumbnailReplica.node_id.in_(survivor_node_ids),
+            key = db.tuple_(ThumbnailReplica.file_id, ThumbnailReplica.thumb_type)
+            current = ThumbnailReplica.query.filter(
+                ThumbnailReplica.node_id.in_(remote_survivors),
                 ThumbnailReplica.status == 'synced',
+            )
+            authority = case((ThumbnailReplica.thumb_type == 'e2e', File.thumbnail_e2e_checksum),
+                             else_=File.thumbnail_checksum)
+            thumbs_with_survivor = set(current.join(File, File.id == ThumbnailReplica.file_id).with_entities(
+                ThumbnailReplica.file_id, ThumbnailReplica.thumb_type,
+            ).filter(
+                key.in_(losing_thumb_keys),
                 ThumbnailReplica.checksum.isnot(None),
-                ThumbnailReplica.checksum_verified.isnot(False),
-                _stale_clause(ThumbnailReplica),
-            ).order_by(*_order_by_nulls_first_asc(ThumbnailReplica.verified_at)).limit(verify_limit + 1).all()
-            if len(rows) > verify_limit:
-                incomplete = True
-                rows = rows[:verify_limit]
+                db.or_(authority.is_(None), ThumbnailReplica.checksum == authority),
+                self._fresh_removal_proof(ThumbnailReplica, now, cutoff),
+            ).distinct().all())
+            remaining = max(0, verify_limit - checked)
+            rows = current.filter(
+                key.in_(losing_thumb_keys - thumbs_with_survivor),
+            ).order_by(ThumbnailReplica.id).limit(remaining + 1).all()
             for replica in rows:
-                if (replica.file_id, replica.thumb_type) not in losing_thumb_keys:
+                if (replica.file_id, replica.thumb_type) in thumbs_with_survivor:
                     continue
-                if deadline is not None and time.monotonic() > deadline:
+                if checked >= verify_limit or (deadline is not None and time.monotonic() > deadline):
                     incomplete = True
                     break
-                if replica.node_id == local_node_id:
-                    continue
-                backend = backends.get(replica.node_id)
-                if not backend:
-                    incomplete = True
-                    continue
                 ext = 'e2e' if replica.thumb_type == 'e2e' else 'jpg'
                 checked += 1
-                if self._verify_remote_replica_payload(
-                    replica, backend, 'thumbnails', f'{replica.file_id}.{ext}',
+                if self._verify_removal_replica(
+                    replica, backends[replica.node_id], 'thumbnails', f'{replica.file_id}.{ext}',
                     self._thumbnail_size_bytes(replica.file_id, replica.thumb_type),
                     self._tracked_thumbnail_checksum_hex(
                         replica.file_id, replica.thumb_type, exclude_node_id=node_id),
-                    'NODE REMOVAL SAFETY CHECK', update_replica=True,
                 ):
                     thumbs_with_survivor.add((replica.file_id, replica.thumb_type))
                 else:
                     failed += 1
+            if len(rows) > remaining and losing_thumb_keys - thumbs_with_survivor:
+                incomplete = True
             if not incomplete:
                 failed += len(losing_thumb_keys - thumbs_with_survivor)
 
+        checked += len(local_note_candidates) + len(local_thumb_candidates)
         try:
             db.session.commit()
         except Exception as e:

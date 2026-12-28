@@ -3,7 +3,7 @@
 
 # Release assets keep stable names, so /releases/latest/download/<name> always
 # serves the newest CI build.
-DESKTOP_REPO_URL = 'https://github.com/tifuck/one.gy'
+DESKTOP_REPO_URL = 'https://github.com/arctinetwork/one.gy'
 DESKTOP_RELEASES_URL = DESKTOP_REPO_URL + '/releases/latest'
 DESKTOP_DOWNLOADS = {
     'windows': DESKTOP_RELEASES_URL + '/download/ONE.GY-Desktop-Setup.exe',

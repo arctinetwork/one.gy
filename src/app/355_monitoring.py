@@ -162,6 +162,8 @@ def _build_monitor_state():
     # Fresh, not the storage manager's 5-minute cache: this state is itself
     # cached for MONITOR_STATE_TTL_SECONDS and the admin page polls it live.
     snap = storage._single_copy_snapshot(force=True)
+    if snap.get('status_unavailable'):
+        raise RuntimeError('PAYLOAD DURABILITY DATA UNAVAILABLE')
     state['multi_node'] = bool(snap.get('multi_node'))
     state['payloads'] = {'file': File.query.count(), 'note': Note.query.count()}
     state['single_copy'] = {k: int(snap.get(f'single_copy_{k}s', 0) or 0) for k in _MONITOR_KINDS}
@@ -215,14 +217,11 @@ def _monitor_state(max_age=MONITOR_STATE_TTL_SECONDS):
         return cached
     if cached is not None and max_age > 0:
         if not _monitor_cache_lock.acquire(blocking=False):
-            return cached
+            if time.monotonic() - _monitor_cache['at'] <= 2 * max_age:
+                return _monitor_cache['state']
+            raise RuntimeError('MONITORING STATE EXPIRED')
     elif not _monitor_cache_lock.acquire(timeout=MONITOR_STATE_LOCK_TIMEOUT):
-        # AUDIT FIX E9: a rebuild wedged in the DB must not pin every caller;
-        # past the timeout serve the cached state, or raise into the caller's 503.
-        if _monitor_cache['state'] is None:
-            raise RuntimeError('MONITORING STATE REBUILD TIMED OUT')
-        print('[METRICS] Monitoring state rebuild lock timed out; serving the cached state')
-        return _monitor_cache['state']
+        raise RuntimeError('MONITORING STATE REBUILD TIMED OUT')
     try:
         cached = _monitor_cache['state']
         if cached is not None and time.monotonic() - _monitor_cache['at'] < max_age:
@@ -245,6 +244,9 @@ def _monitor_issues(state):
     now = state['at']
     issues = []
 
+    def node_subject(node):
+        return 'node:' + str(node['id'])
+
     def add(severity, code, summary, subject=''):
         issues.append({'severity': severity, 'code': code, 'summary': summary, 'subject': subject})
 
@@ -259,7 +261,7 @@ def _monitor_issues(state):
             f'for longer than {state["single_copy_grace"] // 60} min')
     for n in state['nodes']:
         if n['enabled'] and not n['up']:
-            add('critical', 'node_down', f'{n["name"]} is {n["status"]}', n['name'])
+            add('critical', 'node_down', f'{n["name"]} is {n["status"]}', node_subject(n))
     hb = state['jobs']['scheduler']['last']
     if not hb or now - hb > MONITOR_HEARTBEAT_STALE_SECONDS:
         add('critical', 'scheduler_stalled', 'Scheduler heartbeat is stale: replication, scrub and deletes have stopped')
@@ -275,9 +277,9 @@ def _monitor_issues(state):
             add('warning', 'backup_unrecorded', f'No {label} backup run recorded yet', kind)
     for n in state['nodes']:
         if n['enabled'] and n.get('missing'):
-            add('warning', 'missing_replicas', f'{n["name"]} is missing {_plural(n["missing"], "copy", "copies")} and has no source to re-copy from', n['name'])
+            add('warning', 'missing_replicas', f'{n["name"]} is missing {_plural(n["missing"], "copy", "copies")} and has no source to re-copy from', node_subject(n))
         if n['enabled'] and n.get('verify_age', {}).get('older'):
-            add('warning', 'scrub_behind', f'{_plural(n["verify_age"]["older"], "copy", "copies")} on {n["name"]} not checked for over 30 days', n['name'])
+            add('warning', 'scrub_behind', f'{_plural(n["verify_age"]["older"], "copy", "copies")} on {n["name"]} not checked for over 30 days', node_subject(n))
     for index_name in state.get('missing_unique_indexes', []):
         add('warning', 'unique_index_missing', f'UNIQUE index {index_name} is missing: the database does not '
             'enforce that uniqueness (see the db-upgrade log)', index_name)
@@ -301,7 +303,7 @@ def _monitor_issues(state):
         add('warning', 'disk_full', f'Local disk is {round(100 * (disk["total"] - disk["free"]) / disk["total"])}% full')
     for n in state['nodes']:
         if n['enabled'] and n['checksum'] is False:
-            add('info', 'size_only_node', f'{n["name"]} can only verify sizes, not SHA-256', n['name'])
+            add('info', 'size_only_node', f'{n["name"]} can only verify sizes, not SHA-256', node_subject(n))
     order = {'critical': 0, 'warning': 1, 'info': 2}
     issues.sort(key=lambda i: order[i['severity']])
     return issues
@@ -329,7 +331,7 @@ _METRIC_HELP = {
     'onegy_remote_delete_queue': 'Deferred remote deletes waiting',
     'onegy_remote_delete_stalled': 'Deferred remote deletes past the warning retry count',
     'onegy_remote_delete_oldest_timestamp_seconds': 'Creation time of the oldest deferred delete',
-    'onegy_job_last_run_timestamp_seconds': 'Last start of a scheduled storage job',
+    'onegy_job_last_run_timestamp_seconds': 'Last successful completion of a scheduled storage job',
     'onegy_scheduler_heartbeat_timestamp_seconds': 'Last scheduler lease heartbeat',
     'onegy_backup_latest_timestamp_seconds': 'Finish time of the latest successful backup',
     'onegy_backup_latest_bytes': 'Archive size of the latest successful backup',
@@ -358,8 +360,8 @@ def build_metrics_text(state):
         samples.setdefault(name, []).append(f'{name}{label_text} {value}')
 
     for n in state['nodes']:
-        labels = {'node': n['name'], 'type': n['type']}
-        add('onegy_storage_node_info', 1, dict(labels, node_id=n['id'], status=n['status'],
+        labels = {'node': n['name'], 'node_id': n['id'], 'type': n['type']}
+        add('onegy_storage_node_info', 1, dict(labels, status=n['status'],
                                                primary='1' if n['primary'] else '0'))
         add('onegy_storage_node_up', int(n['up']), labels)
         add('onegy_storage_node_enabled', int(n['enabled']), labels)
@@ -392,7 +394,7 @@ def build_metrics_text(state):
     add('onegy_remote_delete_stalled', rd['stalled'])
     add('onegy_remote_delete_oldest_timestamp_seconds', rd['oldest'])
 
-    for job in ('health_check', 'integrity_scrub'):
+    for job in ('health_check', 'integrity_scrub', 'cleanup'):
         add('onegy_job_last_run_timestamp_seconds', state['jobs'][job]['last'], {'task': job})
     add('onegy_scheduler_heartbeat_timestamp_seconds', state['jobs']['scheduler']['last'])
 
@@ -591,5 +593,5 @@ def admin_api_monitoring():
         print(f'[ADMIN] Monitoring data failed: {e}')
         return jsonify({'error': 'MONITORING DATA UNAVAILABLE'}), 500
     return jsonify(state=state, history=history, now=int(time.time()), state_ttl=MONITOR_STATE_TTL_SECONDS,
-                   thresholds={'heartbeat': MONITOR_HEARTBEAT_STALE_SECONDS, 'db_backup': MONITOR_DB_BACKUP_MAX_AGE,
+                   thresholds={'heartbeat': MONITOR_HEARTBEAT_STALE_SECONDS, 'cleanup': MONITOR_CLEANUP_OVERDUE_SECONDS, 'db_backup': MONITOR_DB_BACKUP_MAX_AGE,
                                'full_backup': MONITOR_FULL_BACKUP_MAX_AGE, 'disk': MONITOR_DISK_WARN_PERCENT})

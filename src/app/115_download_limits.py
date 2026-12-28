@@ -94,6 +94,7 @@ def _mark_file_for_download_limit_delete(file):
             File.pending_delete_at.is_(None),
             File.max_downloads.isnot(None),
             db.func.coalesce(File.download_count, 0) >= File.max_downloads,
+            _no_zip_reservations(),
         ).update(
             {'pending_delete_at': datetime.now(timezone.utc)},
             synchronize_session=False
@@ -140,7 +141,7 @@ def check_download_allowed(file):
 # finalize_reserved_download() (commit), which enforce max_downloads
 # atomically; a second, unreferenced counting path only invited double counts.
 
-def check_and_reserve_download(file):
+def check_and_reserve_download(file, *, refundable=True):
     """
     Atomically reserve a download slot by incrementing count.
     Returns (success, error_message, reservation) where `reservation` is an
@@ -178,10 +179,11 @@ def check_and_reserve_download(file):
             {"download_count": db.func.coalesce(File.download_count, 0) + 1},
             synchronize_session=False
         )
+        reservation = _build_download_reservation(file.id) if result and refundable else None
         db.session.commit()
 
         if result:
-            return True, None, _build_download_reservation(file.id)
+            return True, None, reservation
 
         # Refreshed reads for the failure classification (the commit above
         # expired the identity map, so this re-read hits the DB).
@@ -197,20 +199,14 @@ def check_and_reserve_download(file):
     return False, 'unavailable', None
 
 def _build_download_reservation(file_id):
-    """Capture the counter position a just-taken reservation occupies.
+    """Persist the ZIP's refund right in the same transaction as its increment."""
+    token = str(uuid.uuid4())
+    db.session.add(ZipDownloadReservation(id=token, file_id=file_id))
+    return {'file_id': file_id, 'token': token}
 
-    Read back AFTER the commit; under concurrency another reservation may have
-    landed in between, which only makes the recorded position HIGHER and so
-    makes the release check below stricter (fail closed = the slot stays
-    consumed), never looser."""
-    reserved_count = None
-    try:
-        fresh = db.session.get(File, file_id)
-        if fresh:
-            reserved_count = int(fresh.download_count or 0)
-    except Exception as e:
-        print(f'[DOWNLOAD] Could not read back reserved slot position for {file_id}: {e}')
-    return {'file_id': file_id, 'count': reserved_count}
+
+def _no_zip_reservations():
+    return ~db.exists().where(ZipDownloadReservation.file_id == File.id)
 
 def check_and_increment_download(file):
     """
@@ -222,65 +218,49 @@ def check_and_increment_download(file):
     Callers that may need to RELEASE the slot again should use
     check_and_reserve_download() instead and keep the reservation token.
     """
-    success, error, _reservation = check_and_reserve_download(file)
+    success, error, _reservation = check_and_reserve_download(file, refundable=False)
     return success, error
 
-def rollback_reserved_download(file_id, reservation=None):
-    """Release a reserved download slot THIS REQUEST holds.
-
-    AUDIT FIX H3: use this ONLY for pre-delivery failures where NOTHING was
-    streamed to the client (e.g. a file that could not be decrypted/added to a
-    ZIP, or an error while building the response before any bytes were sent).
-    It rolls the reserved count back so a server-side exclusion never consumes a
-    limited/one-time link. Do NOT use it for a client-controlled mid-stream abort
-    -- that path must consume the slot (see finalize_reserved_download).
-
-    AUDIT FIX D8: the decrement used to be unconditional (`count > 0`), with no
-    proof that this request owned a slot at all. During a ZIP build a failed
-    member could therefore release a slot belonging to a CONCURRENT direct
-    download, letting a max_downloads=1 burn-after-reading link be consumed
-    twice. The caller must now present the reservation token returned by
-    check_and_reserve_download(), and the decrement only applies while the
-    counter is still at or above the position that reservation took."""
-    if not reservation or reservation.get('file_id') != file_id:
-        print(f'[WARNING] Refusing to release a download slot for {file_id} without a matching reservation token')
-        return
-    # AUDIT FIX (finding 2): a reservation with NO recorded slot position
-    # (count=None/0 -- the read-back in _build_download_reservation failed)
-    # cannot prove WHICH slot this request owns, so the positional guard below
-    # would be skipped and the decrement could undo a CONCURRENT request's
-    # slot (letting a max_downloads=1 link be consumed twice). Fail closed:
-    # an unprovable slot stays consumed.
-    try:
-        reserved_count = int(reservation.get('count'))
-    except (TypeError, ValueError):
-        reserved_count = None
-    if reserved_count is None or reserved_count < 1:
-        print(f'[WARNING] Reservation token for {file_id} carries no usable slot position '
-              f'(count={reservation.get("count")!r}); refusing to release a slot this request cannot prove it owns')
-        return
-    try:
-        # A burned row keeps its count at the cap so cleanup still deletes it.
-        query = db.session.query(File).filter(
-            File.id == file_id,
-            File.pending_delete_at.is_(None),
-            db.func.coalesce(File.download_count, 0) > 0,
-            db.func.coalesce(File.download_count, 0) >= reserved_count,
-        )
-        result = query.update(
-            {"download_count": db.func.coalesce(File.download_count, 0) - 1},
-            synchronize_session=False
-        )
-        if result:
+def _settle_zip_reservations(reservations, *, delivered=False, completed=False):
+    """Consume each ZIP ticket once. Undelivered members are refundable even
+    for limited files. A started limited download always counts, even on abort.
+    Each archive has at most one member per file; rotation follows the FK."""
+    tokens = [r['token'] for r in reservations]
+    for start in range(0, len(tokens), _ZIP_RESERVE_BATCH):
+        batch = tokens[start:start + _ZIP_RESERVE_BATCH]
+        try:
+            rows = db.session.query(ZipDownloadReservation.id, ZipDownloadReservation.file_id).filter(
+                ZipDownloadReservation.id.in_(batch)).with_for_update().all()
+            if not rows:
+                db.session.rollback()
+                continue
+            removed = ZipDownloadReservation.query.filter(
+                ZipDownloadReservation.id.in_([row.id for row in rows])).delete(synchronize_session=False)
+            if removed != len(rows):
+                raise RuntimeError('Reservation changed while closing ZIP')
+            ids = [row.file_id for row in rows]
+            if not delivered or not completed:
+                refundable = File.query.filter(File.id.in_(ids), File.download_count > 0)
+                if delivered:
+                    refundable = refundable.filter(File.max_downloads.is_(None))
+                refundable.update({File.download_count: File.download_count - 1}, synchronize_session=False)
+            File.query.filter(File.id.in_(ids), File.pending_delete_at.is_(None),
+                              File.max_downloads.isnot(None), File.download_count >= File.max_downloads,
+                              _no_zip_reservations()).update(
+                {File.pending_delete_at: datetime.now(timezone.utc)}, synchronize_session=False)
             db.session.commit()
-            print(f'[DOWNLOAD] Released reserved (undelivered) download slot for {file_id}')
-        else:
-            # No commit and no rollback: the conditional UPDATE matched nothing,
-            # so there is nothing to persist and no caller state to discard.
-            print(f'[DOWNLOAD] Reserved slot for {file_id} was already consumed or superseded; leaving the counter alone')
-    except Exception as e:
-        db.session.rollback()
-        print(f'[DOWNLOAD] Failed to roll back reserved download for {file_id}: {e}')
+            if delivered and completed:
+                _record_completed_downloads(removed)
+        except Exception as e:
+            db.session.rollback()
+            print(f'[DOWNLOAD] Failed to settle {len(batch)} ZIP reservation(s): {e}')
+
+
+def rollback_reserved_download(file_id, reservation=None):
+    """Refund a member skipped before delivery, never a direct download."""
+    if not reservation or reservation.get('file_id') != file_id or not reservation.get('token'):
+        return
+    _settle_zip_reservations([reservation])
 
 def _record_completed_downloads(count):
     """Count delivery, not reservations: an aborted stream can cross a snapshot boundary."""

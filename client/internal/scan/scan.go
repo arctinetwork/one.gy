@@ -1,7 +1,7 @@
 // Package scan owns the full walk of a sync root (plan 7.2): it builds the
 // LocalTree the reconciler compares, honouring .onegyignore files (loaded
 // top-down), staying on one mount, skipping .onegy/, and hashing a file only
-// when its size, timestamps or identity differ from local_cache. Problems
+// when its cached identity, timestamps or size are no longer reliable. Problems
 // (symlinks, bad names, permissions, bad rules) become issues and stalled
 // paths instead of errors; Run fails only when the root itself is unusable.
 package scan
@@ -277,6 +277,12 @@ func (s *scanner) hash(rel string, e *Entry, in localfs.Info) error {
 	}
 	if c := s.byFID[e.ID]; e.ID != "" && same(c) { // moved since the last scan
 		e.SHA256 = c.PlainSHA256
+		// Moving a cached hash is not a fresh read. Preserve its original evidence.
+		moved := *c
+		moved.RelPath = rel
+		s.upserts = append(s.upserts, &moved)
+		s.t.Entries[rel] = e
+		return nil
 	} else {
 		sum, err := s.readHash(rel, in)
 		if err := s.ctx.Err(); err != nil {
@@ -312,7 +318,8 @@ const racyWindow = 2 * time.Second
 // clean" rule). Hashing it again records a later HashedAt.
 func racy(c *state.LocalCacheRow) bool {
 	at, err := time.Parse(time.RFC3339, c.HashedAt)
-	return err != nil || c.MtimeNs >= at.Add(-racyWindow).UnixNano()
+	return err != nil || c.MtimeNs >= at.Add(-racyWindow).UnixNano() ||
+		(c.CtimeNs == 0 && time.Since(at) >= 24*time.Hour)
 }
 
 var openFile = localfs.Open // replaced in tests

@@ -3,9 +3,11 @@ def _run_isolated_task(prefix, name, task_fn):
 
     If the task raises, the exception is caught and logged with the given
     prefix, the DB session is rolled back, and execution returns normally so
-    later sub-tasks in the same scheduler tick still run."""
+    later sub-tasks in the same scheduler tick still run. Return whether the
+    task completed, independently of its own count or result."""
     try:
         task_fn()
+        return True
     except Exception as e:
         try:
             db.session.rollback()
@@ -14,6 +16,7 @@ def _run_isolated_task(prefix, name, task_fn):
         import traceback
         trace = traceback.format_exc().rstrip().replace('\n', f'\n[{prefix}] ')
         print(f'[{prefix}] Sub-task {name!r} failed: {type(e).__name__}: {e}\n[{prefix}] {trace}')
+        return False
 
 def _skip_if_already_running(job_fn):
     """Skip a job invocation while a previous run of it is still executing.
@@ -55,6 +58,7 @@ def cleanup_job():
             print('[CLEANUP] Skipping cycle: another cleanup run is still in progress')
             return
         try:
+            complete = True
             for name, fn in (
                 ('expired_files',          cleanup_expired_files),
                 ('orphaned_files',         cleanup_orphaned_files),
@@ -92,10 +96,12 @@ def cleanup_job():
                 if not _scheduler_owns_lease():
                     print(f'[CLEANUP] Aborting cycle before {name!r}: scheduler lease lost mid-run')
                     break
-                _run_isolated_task('CLEANUP', name, fn)
+                if not _run_isolated_task('CLEANUP', name, fn):
+                    complete = False
             else:
                 # AUDIT FIX E3: monitoring raises job_overdue when this stops advancing.
-                _persist_job_timestamp('last_cleanup_at', time.time())
+                if complete and _scheduler_owns_lease():
+                    _persist_job_timestamp('last_cleanup_at', time.time())
         finally:
             _release_cleanup_run_lock(run_lock)
             # Ensure no half-applied session state leaks into the next tick.
@@ -206,7 +212,8 @@ def health_check_job():
         # restart. The timestamp is wall-clock epoch (same basis as _time.time()),
         # so elapsed time is measured correctly across restarts.
         if not _health_check_time_loaded:
-            _last_health_check_time = _load_job_timestamp('last_health_check_at')
+            _last_health_check_time = (_load_job_timestamp('last_health_check_started_at') or
+                                       _load_job_timestamp('last_health_check_at'))
             _health_check_time_loaded = True
         # Health check gate
         try:
@@ -215,8 +222,9 @@ def health_check_job():
             # of 0 made `now - last >= 0` always true, running on every 60s tick.
             if interval > 0 and now - _last_health_check_time >= interval:
                 _last_health_check_time = now
-                _persist_job_timestamp('last_health_check_at', now)
-                _run_isolated_task('HEALTH', 'health_check_all', storage.health_check_all)
+                _persist_job_timestamp('last_health_check_started_at', now)
+                if _run_isolated_task('HEALTH', 'health_check_all', storage.health_check_all) and _scheduler_owns_lease():
+                    _persist_job_timestamp('last_health_check_at', _time.time())
         except Exception as e:
             print(f'[HEALTH] Sub-task scheduling failed: {e}')
         try:
@@ -239,13 +247,14 @@ def integrity_scrub_job():
             return
         now = _time.time()
         if not _integrity_scrub_time_loaded:
-            _last_integrity_scrub_time = _load_job_timestamp('last_integrity_scrub_at')
+            _last_integrity_scrub_time = (_load_job_timestamp('last_integrity_scrub_started_at') or
+                                          _load_job_timestamp('last_integrity_scrub_at'))
             _integrity_scrub_time_loaded = True
         try:
             scrub_interval = get_numeric_setting('integrity_scrub_interval')
             if scrub_interval > 0 and now - _last_integrity_scrub_time >= scrub_interval:
                 _last_integrity_scrub_time = now
-                _persist_job_timestamp('last_integrity_scrub_at', now)
+                _persist_job_timestamp('last_integrity_scrub_started_at', now)
                 scrub_batch_size = max(1, get_numeric_setting('integrity_scrub_batch_size'))
                 scrub_checksum_batch_size = max(0, get_numeric_setting('integrity_scrub_checksum_batch_size'))
                 # S3 COST FIX: deep-verify (download-back + re-hash for
@@ -264,7 +273,7 @@ def integrity_scrub_job():
                 # S3 COST FIX: skip replicas already verified within this window so
                 # a healthy object is not re-probed every pass. Default 7 days.
                 scrub_min_reverify = max(0, get_numeric_setting('integrity_scrub_min_reverify_interval'))
-                _run_isolated_task('SCRUB', 'run_integrity_scrub',
+                completed = _run_isolated_task('SCRUB', 'run_integrity_scrub',
                     lambda: storage.run_integrity_scrub(
                         max_items=scrub_batch_size,
                         max_checksum_items=scrub_checksum_batch_size,
@@ -272,6 +281,8 @@ def integrity_scrub_job():
                         max_seconds=scrub_max_seconds,
                         min_reverify_age_seconds=scrub_min_reverify,
                     ))
+                if completed and _scheduler_owns_lease():
+                    _persist_job_timestamp('last_integrity_scrub_at', _time.time())
         except Exception as e:
             print(f'[SCRUB] Sub-task scheduling failed: {e}')
         try:

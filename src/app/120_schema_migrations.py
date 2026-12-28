@@ -598,14 +598,6 @@ def _run_schema_upgrades():
     db.create_all()
     added_columns = _ensure_missing_model_columns()
     _widen_longtext_columns()
-    if ('folder', 'is_link_shared') in added_columns:
-        db.session.execute(text("UPDATE folder SET is_link_shared = 1 WHERE link_secret IS NOT NULL AND link_secret != ''"))
-        db.session.commit()
-        print('[DB] Backfilled folder.is_link_shared from legacy link_secret values')
-    if ('file', 'is_link_shared') in added_columns:
-        db.session.execute(text("UPDATE file SET is_link_shared = 1 WHERE link_secret IS NOT NULL AND link_secret != ''"))
-        db.session.commit()
-        print('[DB] Backfilled file.is_link_shared from legacy link_secret values')
     _ensure_model_indexes()
     return added_columns
 
@@ -650,20 +642,19 @@ def _run_post_schema_data_migrations():
         db.session.commit()
         print(f'[DB] Backfilled avatar colors for {len(users_without_color)} users')
 
+    # The legacy value, not this run's ALTER TABLE list, marks pending work.
+    # DDL may already have committed, or a SQLite copy may have just added rows.
     try:
-        cleared_folders = db.session.execute(text(
-            "UPDATE folder SET link_secret = NULL WHERE link_secret IS NOT NULL"
-        )).rowcount
-        cleared_files = db.session.execute(text(
-            "UPDATE file SET link_secret = NULL WHERE link_secret IS NOT NULL"
-        )).rowcount
+        for table_name in ('folder', 'file'):
+            db.session.execute(text(
+                f"UPDATE {_quote_identifier(table_name)} SET "
+                "is_link_shared = CASE WHEN link_secret != '' THEN 1 ELSE is_link_shared END, "
+                "link_secret = NULL WHERE link_secret IS NOT NULL"
+            ))
         db.session.commit()
-        if cleared_folders or cleared_files:
-            print(f'[DB] Cleared leftover link_secret values '
-                  f'(folders={cleared_folders}, files={cleared_files})')
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        print(f'[WARNING] [DB] Could not clear leftover link_secret values: {e}')
+        raise
 
     users_with_legacy_recovery_hash = User.query.filter(User.recovery_key_hash.isnot(None)).all()
     if users_with_legacy_recovery_hash:
@@ -972,23 +963,34 @@ def _staged_note_marker_has_live_row(note_id, marker_path):
 STARTUP_RECONCILE_MAX_ROWS = 2000
 
 
-def _startup_cursor_resume(query, ts_col, id_col, key, cursor_epoch):
-    """Continue a capped cold pass strictly after the last (timestamp, id) it
-    processed; a timestamp alone never steps past >MAX rows sharing one value.
-    Falls back to the legacy inclusive timestamp cursor when no position exists."""
-    try:
-        row = db.session.get(AppSetting, key + '_pos')
-        pos = json.loads(row.value)
+def _startup_cursor_resume(query, ts_col, id_col, key):
+    """Apply the continuation *after* the watermark filter. A legacy timestamp
+    lacks the original pass start, so replay that bounded pass from the start."""
+    row = db.session.get(AppSetting, key + '_cursor')
+    pos = json.loads(row.value) if row else None
+    if not isinstance(pos, dict):
+        return query, {'started': time.time(), 'failed': False}
+    if pos['ts'] is None:
+        after = db.or_(ts_col.isnot(None), db.and_(ts_col.is_(None), id_col > pos['id']))
+    else:
         ts = datetime.fromisoformat(pos['ts'])
-        return query.filter(db.or_(ts_col > ts, db.and_(ts_col == ts, id_col > pos['id'])))
-    except Exception:
-        return query.filter(ts_col >= datetime.fromtimestamp(cursor_epoch, tz=timezone.utc))
+        after = db.or_(ts_col > ts, db.and_(ts_col == ts, id_col > pos['id']))
+    return query.filter(after), pos
 
 
-def _persist_startup_cursor(key, last_ts, last_id):
-    _persist_job_timestamp(key, _utc_aware(last_ts).timestamp())
-    # Exact DB value (not a float epoch) so the equality branch above matches.
-    _persist_job_timestamp(key + '_pos', json.dumps({'ts': last_ts.isoformat(), 'id': last_id}))
+def _persist_startup_cursor(key, pos, complete, last_ts, last_id):
+    """Commit page position and watermark together. Revisit failed rows on
+    the next pass without trapping later rows behind a persistent error."""
+    if complete:
+        db.session.merge(AppSetting(key=key + '_cursor', value='0'))
+        if not pos['failed']:
+            db.session.merge(AppSetting(key=key + '_at', value=str(pos['started'])))
+    else:
+        pos.update(ts=last_ts.isoformat() if last_ts else None, id=last_id)
+        db.session.merge(AppSetting(key=key + '_cursor', value=json.dumps(pos)))
+    db.session.commit()
+
+
 # Re-examine a small window below the watermark so a row written in the same
 # second the previous pass finished cannot slip through unreconciled.
 STARTUP_RECONCILE_GRACE_SECONDS = 300

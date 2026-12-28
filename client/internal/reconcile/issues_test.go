@@ -62,7 +62,7 @@ func TestDuplicateFoldersMerge(t *testing.T) {
 	}
 	empty := newWorld().rd("f1", "root", "docs", 1).rd("f2", "root", "docs", 2).
 		rf("u2", "f2", "x.txt", "x", 1, 2).rf("u5", "f2", "y (2).txt", "other", 1, 3)
-	if o := opOf(t, empty.plan(t), TrashRemote); o.Path != "docs" || o.RemoteID != "f1" || !o.RequireEmpty {
+	if o := opOf(t, empty.plan(t), TrashRemote); o.Path != "docs" || o.RemoteID != "f1" || !o.RequireEmpty || o.RemoteSubtree != "empty" {
 		t.Errorf("wrong folder cleanup %+v", o)
 	}
 	w.cfg.IssueMode = "advanced"

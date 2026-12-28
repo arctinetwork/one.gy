@@ -643,6 +643,8 @@ class _StorageManagerInit:
                     'supported: remove this node and use an SSH or S3 node instead')
             _backends, local_backend, _local_node_id, _version = self._backend_state_snapshot()
             return local_backend
+        elif node.node_type == 'disk':
+            return _DiskBackend(node.get_config().get('path'), self._app.config['UPLOAD_FOLDER'])
         elif node.node_type == 'ssh':
             return _SSHBackend(node.get_config())
         elif node.node_type == 's3':

@@ -29,6 +29,7 @@ const DEFAULTS = Object.freeze({
   default_upload_folder: null, // {id, path}: one.gy folder for tray Upload…
   default_download_dir: '', // local folder for manual downloads ('' = ask)
   paused_until: null, // ms timestamp: tray "Pause for 1 hour" resumes then (main.js)
+  paused_device: null, // the sync account's server and device, not the website origin
   notify: Object.freeze(Object.fromEntries(NOTIFY_KINDS.map((k) => [k, true]))),
 });
 
@@ -68,6 +69,11 @@ const VALIDATORS = {
   },
   default_download_dir: (v) => (v === '' || (typeof v === 'string' && v.length <= 4096 && path.isAbsolute(v)) ? v : undefined),
   paused_until: (v) => (v === null || (Number.isSafeInteger(v) && v > 0) ? v : undefined),
+  paused_device: (v) => {
+    if (v === null) return null;
+    if (!v || !normalizeServerUrl(v.server) || typeof v.device_id !== 'string' || !v.device_id || v.device_id.length > 256) return undefined;
+    return { server: v.server, device_id: v.device_id };
+  },
   notify: (v) => {
     if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
     const out = {};
@@ -115,7 +121,7 @@ class SettingsStore {
   }
 
   get() {
-    return { ...this.data, notify: { ...this.data.notify } };
+    return { ...this.data, paused_device: this.data.paused_device && { ...this.data.paused_device }, notify: { ...this.data.notify } };
   }
 
   // Validates and persists; returns { settings, errors }.

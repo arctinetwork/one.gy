@@ -326,7 +326,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 	case p == "/apiv1/sync/capabilities":
 		caps := api.Capabilities{Protocol: 1, ChunkSize: s.ChunkSize, SmallUploadMax: s.SmallUploadMax, MaxUpload: s.MaxUpload,
-			MaxParallelTransfers: 2, PollMinSeconds: 5, MinClientVersion: "0.1.0"}
+			MaxParallelTransfers: 2, PollMinSeconds: 5, GuardedFolderTrash: true, MinClientVersion: "0.1.0"}
 		if !s.OldUploads {
 			caps.DeferredSHA256, caps.RemoteBackupMaxBytes = true, &s.RemoteBackupMax
 		}

@@ -499,20 +499,29 @@ func (s *Server) mutate(w http.ResponseWriter, r *http.Request, kind, id, action
 		} else {
 			n.Name = str("name")
 		}
-	case "trash":
-		if kind == "folder" && in["if_empty"] == true {
-			fid, _ := strconv.ParseInt(id, 10, 64)
-			for _, child := range s.folders {
-				if !child.IsTrashed && child.ParentID != nil && *child.ParentID == fid {
-					failCurrent(w, 412, "precondition_failed", n)
-					return
+	case "trash-checked", "trash":
+		_, guarded := in["if_subtree"]
+		checked := action == "trash-checked" || guarded
+		empty := in["if_empty"] == true
+		if checked || kind == "folder" && (in["if_seq"] != nil || empty) {
+			guard := str("if_subtree")
+			if !checked {
+				guard = "empty" // legacy if_seq or if_empty
+			}
+			if kind != "folder" || checked && (in["if_seq"] == nil || guard == "") {
+				fail(w, 400, "bad_request")
+				return
+			}
+			root, _ := strconv.ParseInt(id, 10, 64)
+			var subtree api.Subtree
+			for _, child := range s.all() {
+				if !child.IsTrashed && s.below(child.Parent(), root) {
+					subtree.Add(child.Type, child.IDString(), strconv.FormatInt(*child.Parent(), 10), child.Seq)
 				}
 			}
-			for _, child := range s.files {
-				if !child.IsTrashed && child.FolderID != nil && *child.FolderID == fid {
-					failCurrent(w, 412, "precondition_failed", n)
-					return
-				}
+			if subtree.Guard() != guard || (empty && len(subtree) != 0) {
+				failCurrent(w, 412, "precondition_failed", n)
+				return
 			}
 		}
 		s.setTrashed(kind, id, true, s.seq+1)

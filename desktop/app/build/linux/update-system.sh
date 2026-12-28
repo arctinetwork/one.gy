@@ -5,7 +5,7 @@
 # The download is checked against the sha512 in the release's latest-linux.yml.
 set -euo pipefail
 
-FEED=https://github.com/tifuck/one.gy/releases/latest/download
+FEED=https://github.com/arctinetwork/one.gy/releases/latest/download
 here="$(dirname "$(readlink -f "$0")")"
 kind="$(cat "$here/package-type")"
 

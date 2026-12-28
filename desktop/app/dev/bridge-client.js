@@ -23,6 +23,7 @@
     appSettings: { get: app('appSettings.get'), set: app('appSettings.set') },
     probeServer: app('probeServer'),
     pickFolder: app('pickFolder'),
+    readIgnoreRules: app('readIgnoreRules'),
     pickFiles: app('pickFiles'),
     openPath: app('openPath'),
     openExternal: app('openExternal'),

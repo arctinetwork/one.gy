@@ -25,8 +25,7 @@ func (r *run) decideBase(it *item) {
 		return
 	}
 	if !rd && !it.replaced && file && n.Kind == localfs.KindFile && b.E2EE && !n.E2EE {
-		r.issue("integrity", b.RelPath, DowngradeMessage, "keep_remote", "ignore")
-		r.stallPath(b.RelPath)
+		r.decision(it, "integrity", b.RelPath, DowngradeMessage, "keep_remote", "ignore")
 		return
 	}
 	lc := !ld && !ltype && file && it.l.SHA256 != b.PlainSHA256
@@ -140,9 +139,9 @@ func (r *run) create(e *localEntry, p, name string, b *stateRow, reason string) 
 	r.add(o)
 }
 
-func (r *run) upload(it *item, p string, cas int64, reason string) {
+func (r *run) upload(it *item, p string, cas int64, requireVersion bool, reason string) {
 	e := it.l
-	r.add(Op{Kind: Upload, Path: p, EntryKind: localfs.KindFile, RemoteID: it.rn.ID, RemoteName: it.rn.Name, ContentVersion: cas,
+	r.add(Op{Kind: Upload, Path: p, EntryKind: localfs.KindFile, RemoteID: it.rn.ID, RemoteName: it.rn.Name, ContentVersion: cas, RequireVersion: requireVersion,
 		Size: e.Size, SHA256: e.SHA256, Mode: e.Mode, Local: expect(e), Base: it.b, Reason: reason})
 }
 
@@ -188,7 +187,7 @@ func (r *run) twoWay(it *item, lc, rc, lm, rm bool) {
 	case lc && rc:
 		r.contentConflict(it, final)
 	case lc: // !rc: the one.gy content is the base content, maybe under a newer version
-		r.upload(it, final, n.ContentVersion, "changed on this computer")
+		r.upload(it, final, n.ContentVersion, false, "changed on this computer")
 	case rc:
 		r.download(n, final, expect(it.l), it.b, "changed on one.gy")
 	default:
@@ -223,14 +222,11 @@ func (r *run) contentConflict(it *item, p string) {
 	}
 	switch r.policy() {
 	case "ask":
-		r.issues = append(r.issues, Issue{Kind: "conflict", Path: p, Message: "Changed on both this computer and one.gy.",
-			Actions: []string{"keep_both", "keep_remote", "keep_local", "ignore"},
-			Detail:  map[string]any{"local": map[string]any{"size": e.Size, "sha256": e.SHA256}, "remote": map[string]any{"size": n.Size, "sha256": n.SHA256}}})
-		r.stallPath(p)
+		r.decision(it, "conflict", p, "Changed on both this computer and one.gy.", "keep_both", "keep_remote", "keep_local", "ignore")
 	case "prefer_remote":
 		r.download(n, p, expect(e), it.b, "conflict: one.gy preferred")
 	case "prefer_local":
-		r.upload(it, p, n.ContentVersion, "conflict: this computer preferred")
+		r.upload(it, p, n.ContentVersion, true, "conflict: this computer preferred")
 	default:
 		r.conflictCopy(e, n, p, it.b, "changed on both sides")
 	}
@@ -304,13 +300,11 @@ func (r *run) upOnly(it *item, lc, rc, lm, rm bool) {
 	}
 	switch {
 	case rc && r.cfg.Versioning:
-		r.upload(it, final, n.ContentVersion, "upload-only sync: replaces the one.gy change (kept as a version)")
+		r.upload(it, final, n.ContentVersion, true, "upload-only sync: replaces the one.gy change (kept as a version)")
 	case rc:
-		r.issues = append(r.issues, Issue{Kind: "conflict", Path: final, Message: "Changed on one.gy, but this sync only uploads.",
-			Actions: []string{"keep_local", "keep_remote", "ignore"}})
-		r.stallPath(final)
+		r.decision(it, "conflict", final, "Changed on one.gy, but this sync only uploads.", "keep_local", "keep_remote", "ignore")
 	case lc:
-		r.upload(it, final, n.ContentVersion, "changed on this computer")
+		r.upload(it, final, n.ContentVersion, false, "changed on this computer")
 	default:
 		r.modes(it, final)
 	}

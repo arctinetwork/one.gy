@@ -384,6 +384,14 @@ class File(db.Model):
             return self.upload_time.replace(tzinfo=timezone.utc)
         return self.upload_time
 
+class ZipDownloadReservation(db.Model):
+    """One refundable counter increment. The token survives a share ID rotation."""
+    id = db.Column(db.String(36), primary_key=True)
+    file_id = db.Column(db.String(36), db.ForeignKey('file.id', ondelete='CASCADE', onupdate='CASCADE'),
+                        nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
+
+
 class RevokedSession(db.Model):
     """AUDIT FIX M14: server-side revocation record for ONE logged-out session.
 
@@ -593,6 +601,7 @@ class SyncUploadSession(db.Model):
     header_b64 = db.Column(db.String(32), nullable=True)
     meta_json = db.Column(db.Text, nullable=True)
     # LONGTEXT: 1600 parts (100 GiB) take ~130 KB; TEXT caps at 64 KiB.
+    # 782 full 4 MiB photo parts already exceed MariaDB TEXT's 65,535 bytes.
     parts_received = db.Column(db.Text().with_variant(LONGTEXT(), 'mysql', 'mariadb'), nullable=True)
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
@@ -963,6 +972,15 @@ class MusicUserPref(db.Model):
     # Adding songs from the catalog: 'off' | 'request' | 'add'; None follows music_user_requests.
     request_level = db.Column(db.String(8), nullable=True)
     updated_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+
+class MusicPrivacyInterval(db.Model):
+    """Private listening windows retained only while delayed reports can arrive."""
+    from sqlalchemy.dialects.mysql import DATETIME as _MySQLDateTime
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id', ondelete='CASCADE'), nullable=False, index=True)
+    # Match player millisecond timestamps even on MySQL (DATETIME defaults to seconds).
+    started_at = db.Column(db.DateTime().with_variant(_MySQLDateTime(fsp=3), 'mysql', 'mariadb'), nullable=False)
+    ended_at = db.Column(db.DateTime().with_variant(_MySQLDateTime(fsp=3), 'mysql', 'mariadb'), nullable=False, index=True)
 
 # ─── Music requests (412_music_requests.py) ─────────────────────────────────
 # Songs, albums and artists users add from the catalog (Deezer). Ids are Deezer
@@ -1623,6 +1641,10 @@ class FileReplica(db.Model):
     # corroboration of an unknown payload checksum) must exclude `False`.
     # Read failover MAY use a False/None row but must re-hash before serving.
     checksum_verified = db.Column(db.Boolean, nullable=True, default=None)
+    # Only a live node-removal check can issue this short-lived proof. Unlike
+    # verified_at (also stamped by size checks), never backfill it. Invalidate
+    # on replica writes by default, including bulk requeues and target changes.
+    removal_verified_at = db.Column(db.DateTime, nullable=True, onupdate=lambda: None)
     status = db.Column(db.String(20), default='pending')           # synced, pending, syncing, error
     error_count = db.Column(db.Integer, default=0)                 # Number of consecutive replication failures
     last_error = db.Column(db.String(500), nullable=True)
@@ -1637,6 +1659,7 @@ class NoteReplica(db.Model):
     checksum = db.Column(db.String(64), nullable=True)             # SHA-256 hex digest of synced note
     # AUDIT FIX (size-only replicas excluded from failover): see FileReplica.
     checksum_verified = db.Column(db.Boolean, nullable=True, default=None)
+    removal_verified_at = db.Column(db.DateTime, nullable=True, onupdate=lambda: None)
     status = db.Column(db.String(20), default='pending')
     synced_version = db.Column(db.Integer, nullable=True)          # Version currently confirmed on this node
     target_version = db.Column(db.Integer, nullable=True)          # Version this node still needs to reach
@@ -1655,6 +1678,7 @@ class ThumbnailReplica(db.Model):
     checksum = db.Column(db.String(64), nullable=True)             # SHA-256 hex digest of synced thumbnail
     # AUDIT FIX (size-only replicas excluded from failover): see FileReplica.
     checksum_verified = db.Column(db.Boolean, nullable=True, default=None)
+    removal_verified_at = db.Column(db.DateTime, nullable=True, onupdate=lambda: None)
     status = db.Column(db.String(20), default='pending')
     error_count = db.Column(db.Integer, default=0)
     last_error = db.Column(db.String(500), nullable=True)

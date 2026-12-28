@@ -349,8 +349,23 @@ func idOrNull(id json.RawMessage) json.RawMessage {
 
 func encode(v any) []byte {
 	b, err := json.Marshal(v)
-	if err != nil {
-		b, _ = json.Marshal(response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: Errorf("internal", "unencodable result")})
+	// The scanner's frame budget includes the terminating newline.
+	if err != nil || len(b) >= maxFrame {
+		r, ok := v.(response)
+		if !ok {
+			slog.Warn("ipc: oversized or unencodable event dropped")
+			return nil
+		}
+		r.Result = nil
+		r.Error = Errorf("response_too_large", "response exceeds the 16 MiB IPC frame limit; request a smaller page")
+		if err != nil {
+			r.Error = Errorf("internal", "unencodable result")
+		}
+		b, _ = json.Marshal(r)
+		if len(b) >= maxFrame { // even the request ID is too large to echo
+			r.ID = json.RawMessage("null")
+			b, _ = json.Marshal(r)
+		}
 	}
 	return append(b, '\n')
 }
@@ -359,6 +374,9 @@ func encode(v any) []byte {
 // queue is full misses the event (the app re-reads state on reconnect).
 func (s *Server) Broadcast(typ string, data any) {
 	b := encode(map[string]any{"jsonrpc": "2.0", "method": "event", "params": map[string]any{"type": typ, "data": data}})
+	if b == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for c := range s.conns {

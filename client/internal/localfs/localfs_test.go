@@ -164,20 +164,41 @@ func TestIdentityAndRename(t *testing.T) {
 func TestDebris(t *testing.T) {
 	root := t.TempDir()
 	day := time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC)
-	for i, want := range []string{".onegy/debris/2026-11-09/docs/a.txt", ".onegy/debris/2026-11-09/docs/a (2).txt"} {
+	const prefix = ".onegy/debris/2026-11-09-op-"
+	var first string
+	for i := range 2 {
 		os.MkdirAll(filepath.Join(root, "docs"), 0o755)
 		os.WriteFile(filepath.Join(root, "docs", "a.txt"), []byte{byte(i)}, 0o644)
 		got, err := MoveToDebris(root, "docs/a.txt", day)
-		if err != nil || got != want {
+		if err != nil || !strings.HasPrefix(got, prefix) || !strings.HasSuffix(got, "/docs/a.txt") || got == first {
 			t.Fatalf("debris %d: %q %v", i, got, err)
+		}
+		if i == 0 {
+			first = got
 		}
 		if b, _ := os.ReadFile(filepath.Join(root, got)); len(b) != 1 || b[0] != byte(i) {
 			t.Fatal("debris content")
 		}
 	}
 	os.MkdirAll(filepath.Join(root, "dir", "sub"), 0o755)
-	if got, err := MoveToDebris(root, "dir", day); err != nil || got != ".onegy/debris/2026-11-09/dir" {
-		t.Fatalf("dir debris %q %v", got, err)
+	if b, err := os.ReadFile(filepath.Join(root, first)); err != nil || len(b) != 1 || b[0] != 0 {
+		t.Fatalf("first version replaced: %v %v", b, err)
+	}
+	dir, err := MoveToDebris(root, "dir", day)
+	if err != nil || !strings.HasPrefix(dir, prefix) || !strings.HasSuffix(dir, "/dir") {
+		t.Fatalf("dir debris %q %v", dir, err)
+	}
+	os.MkdirAll(filepath.Join(root, "dir", "sub"), 0o755)
+	os.WriteFile(filepath.Join(root, "dir", "sub", "later"), []byte("new"), 0o644)
+	later, err := MoveToDebris(root, "dir/sub/later", day)
+	if err != nil || !strings.HasPrefix(later, prefix) || !strings.HasSuffix(later, "/dir/sub/later") || strings.HasPrefix(later, dir+"/") {
+		t.Fatalf("nested debris %q %v", later, err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, dir)); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, later)); err != nil || string(b) != "new" {
+		t.Fatalf("later debris lost: %q %v", b, err)
 	}
 }
 

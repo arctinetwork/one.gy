@@ -34,6 +34,8 @@ def regenerate_file_link(file_id):
         file = db.session.get(File, file_id, populate_existing=True)
         if not file or file.is_trashed:
             return jsonify({'error': 'FILE NOT FOUND'}), 404
+        if _staged_rewrite_pending(file):
+            return jsonify({'error': _REWRITE_PENDING_ERROR}), 503
         staged = (file.filename, file.disk_size, file.payload_checksum)
 
         # AUDIT FIX (F6 connectivity-aware existence): do NOT gate on
@@ -125,21 +127,29 @@ def regenerate_file_link(file_id):
             # seq bump needs the user row, which deadlocked a device rename.
             if sync_owner:
                 _sync_lock_user_row(sync_owner)
-            db.session.execute(
-                db.text('UPDATE file SET id = :new_id, filename = :new_filename WHERE id = :old_id'),
+            # Desktop metadata embeds the original live UUID. Only the client can
+            # rebuild it; keep the payload and keys but invalidate both envelopes.
+            changed = db.session.execute(
+                db.text('UPDATE file SET id = :new_id, filename = :new_filename, '
+                        'encrypted_meta = NULL, meta_nonce = NULL WHERE id = :old_id'),
                 {'new_id': new_id, 'new_filename': new_filename, 'old_id': old_id}
             )
-            # AUDIT FIX (A1): versions and open/committed sync uploads reference
-            # the live id without an FK; left on old_id the versions were reaped.
+            if changed.rowcount != 1:
+                raise RuntimeError('File changed during link regeneration')
             db.session.execute(
-                db.text('UPDATE file SET version_of_id = :new_id WHERE version_of_id = :old_id'),
+                db.text('UPDATE file SET version_of_id = :new_id, encrypted_meta = NULL, meta_nonce = NULL '
+                        'WHERE version_of_id = :old_id'),
                 {'new_id': new_id, 'old_id': old_id}
             )
-            SyncUploadSession.query.filter_by(replace_file_id=old_id).update(
-                {'replace_file_id': new_id, 'file_id': new_id}, synchronize_session=False)
-            for upload_model in (SyncUploadSession, UploadSession):
-                upload_model.query.filter_by(committed_file_id=old_id).update(
-                    {'committed_file_id': new_id}, synchronize_session=False)
+            # Never install an in-flight replacement prepared for the old UUID.
+            SyncUploadSession.query.filter_by(replace_file_id=old_id, state='open').update(
+                {'state': 'aborted'}, synchronize_session=False)
+            SyncUploadSession.query.filter_by(replace_file_id=old_id, state='committed').update(
+                {'replace_file_id': new_id}, synchronize_session=False)
+            SyncUploadSession.query.filter_by(committed_file_id=old_id).update(
+                {'committed_file_id': new_id, 'file_id': new_id}, synchronize_session=False)
+            UploadSession.query.filter_by(committed_file_id=old_id).update(
+                {'committed_file_id': new_id}, synchronize_session=False)
             # The old id served the old link: it may never come back as a new file.
             _retire_file_ids(db.session, [old_id])
             # Desktop sync: the old id is gone (tombstone) and a new node appears.
@@ -667,6 +677,8 @@ def file_key_info(file_id):
         'has_legacy_passphrase': bool(file.e2e_salt and file.e2e_iv),
     }
     
+    if is_owner:
+        result['revision'] = _file_edit_revision(file)
     if file.encrypted_file_key and include_primary_key:
         result['encrypted_file_key'] = file.encrypted_file_key
         result['file_key_nonce'] = file.file_key_nonce
@@ -831,7 +843,7 @@ def download_encrypted(file_id):
 
     # Owner preview/play must not consume share-link slots. Deliberate downloads
     # omit ?preview=1 and still increment. Visitors cannot skip the counter.
-    owner_preview = is_owner and request.args.get('preview') == '1'
+    owner_preview = request.args.get('preview') == '1' and (is_owner or _guest_owns_temp_file(file))
     if not owner_preview:
         success, error = check_and_increment_download(file)
         if not success:
@@ -845,6 +857,9 @@ def download_encrypted(file_id):
     # Send the raw encrypted data back to client for decryption.
     # E2E files are NOT Fernet encrypted - they're stored as-is from client encryption.
     response_headers = {}
+    if owner_preview:
+        response_headers['X-File-Revision'] = _file_edit_revision(file)
+        response_headers['Cache-Control'] = 'private, no-store'
     # Legacy E2E metadata (old passphrase-based system)
     if file.e2e_salt:
         response_headers['X-E2E-Salt'] = file.e2e_salt

@@ -13,7 +13,9 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"os"
+	"time"
 
 	"github.com/tifuck/one.gy/client/internal/config"
 	"github.com/tifuck/one.gy/client/internal/ipc"
@@ -48,7 +50,10 @@ func runIPC(args []string) int {
 		}
 		return ipcCall(*socket, key, rest[1], params)
 	case len(rest) == 1 && rest[0] == "watch":
-		ipcWatch(*socket, key)
+		if err := ipcWatch(*socket, key); err != nil {
+			fmt.Fprintln(os.Stderr, "onegy ipc:", sanitizeTerminalText(err.Error()))
+			return 1
+		}
 		return 0
 	default:
 		fs.Usage()
@@ -61,7 +66,7 @@ func ipcFail(err error) {
 	os.Exit(1)
 }
 
-func ipcSend(socket, key, method, params string, id int) (*bufio.Reader, func()) {
+func ipcSend(socket, key, method, params string, id int) (*bufio.Reader, net.Conn) {
 	if !json.Valid([]byte(params)) {
 		ipcFail(fmt.Errorf("params are not valid JSON"))
 	}
@@ -73,13 +78,13 @@ func ipcSend(socket, key, method, params string, id int) (*bufio.Reader, func())
 	if _, err := c.Write(append(req, '\n')); err != nil {
 		ipcFail(err)
 	}
-	return r, func() { c.Close() }
+	return r, c
 }
 
 // ipcCall prints the result (exit 0) or the error (exit 1) as indented JSON.
 func ipcCall(socket, key, method, params string) int {
-	r, done := ipcSend(socket, key, method, params, 1)
-	defer done()
+	r, c := ipcSend(socket, key, method, params, 1)
+	defer c.Close()
 	for {
 		line, err := r.ReadBytes('\n')
 		if err != nil {
@@ -106,13 +111,22 @@ func ipcCall(socket, key, method, params string) int {
 }
 
 // ipcWatch subscribes and prints one event per line until the engine goes away.
-func ipcWatch(socket, key string) {
-	r, done := ipcSend(socket, key, "engine.subscribe", "null", 1)
-	defer done()
+func ipcWatch(socket, key string) error {
+	r, c := ipcSend(socket, key, "engine.subscribe", "null", 1)
+	defer c.Close()
+	if err := c.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	if err := readSubscription(r); err != nil {
+		return fmt.Errorf("engine.subscribe: %w", err)
+	}
+	if err := c.SetReadDeadline(time.Time{}); err != nil {
+		return err
+	}
 	for {
 		line, err := r.ReadBytes('\n')
 		if err != nil {
-			ipcFail(err)
+			return err
 		}
 		var msg struct {
 			Method string          `json:"method"`
@@ -121,5 +135,36 @@ func ipcWatch(socket, key string) {
 		if json.Unmarshal(line, &msg) == nil && msg.Method == "event" {
 			fmt.Println(string(msg.Params))
 		}
+	}
+}
+
+func readSubscription(r *bufio.Reader) error {
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			return err
+		}
+		var resp struct {
+			ID     *int       `json:"id"`
+			Method string     `json:"method"`
+			Result *struct{}  `json:"result"`
+			Error  *ipc.Error `json:"error"`
+		}
+		if err := json.Unmarshal(line, &resp); err != nil {
+			return err
+		}
+		if resp.ID == nil && resp.Method == "event" {
+			continue // a broadcast can race the subscription reply
+		}
+		if resp.ID == nil || *resp.ID != 1 {
+			return fmt.Errorf("unexpected subscription response ID")
+		}
+		if resp.Error != nil {
+			return resp.Error
+		}
+		if resp.Result == nil {
+			return fmt.Errorf("missing subscription result")
+		}
+		return nil
 	}
 }

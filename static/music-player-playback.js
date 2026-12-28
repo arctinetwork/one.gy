@@ -343,6 +343,7 @@
       mp._syncSendCommand('shuffle', { on: mp.shuffleMode })
       return
     }
+    if (mp._crossfadeActive) mp._cancelCrossfade()
     mp.shuffleMode = !mp.shuffleMode
     if (mp.shuffleBtn) {
       mp.shuffleBtn.classList.toggle('mp-btn-active', mp.shuffleMode)
@@ -537,11 +538,8 @@
 
   function _onTrackEnded() {
     if (mp._syncPhantomMode) return  // silent keepalive loops — should never fire ended, but guard anyway
-    if (mp._crossfadeActive) {
-      // Crossfade is in progress -- finalize the transition
-      mp._finalizeCrossfade()
-      return
-    }
+    // If the target changed during the fade, advance in the new order instead.
+    if (mp._crossfadeActive && mp._finalizeCrossfade()) return
     mp._listenEnd('done')
     if (mp.repeatMode === 'one') {
       mp._listenStart('repeat', mp.playlist[mp.currentIndex])

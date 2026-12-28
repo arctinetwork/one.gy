@@ -66,8 +66,8 @@
 //     chmod Path to Mode (Local = the scanned state). Row Mode = Mode.
 //   - DeleteLocal      move Path (and its subtree) to debris (Local = the
 //     scanned state). Delete the rows at and below Path.
-//   - TrashRemote      trash RemoteID, if_seq RemoteSeq. Delete the rows at
-//     and below Path.
+//   - TrashRemote      trash RemoteID, if_seq RemoteSeq. Folders also require
+//     if_subtree RemoteSubtree. Delete the rows at and below Path.
 //   - Forget           delete the Base row and the rows below it (no I/O).
 //
 // A file synced end-to-end encrypted (Base.E2EE) is never uploaded in
@@ -130,10 +130,13 @@ type Op struct {
 	Local           *Expect
 	Target          *Expect
 	RemoteSeq       int64
-	RequireEmpty    bool // TrashRemote of a merged duplicate folder only
+	RequireEmpty    bool   // TrashRemote of a merged duplicate folder only
+	RemoteSubtree   string // folder trash: "empty" or a live-descendant digest; absent in older journals
 	ContentVersion  int64
 	PayloadChecksum string
 	RemoteSize      int64 // Conflict: size of the one.gy version (preview)
+	RequireVersion  bool  // Upload: reject replacement unless the old version will be retained
+	AfterUpload     bool  // TrashRemote: only after a new upload of SHA256 at Path committed
 	Downgrade       bool  // Download: the user chose the one.gy version even if it is no longer end-to-end encrypted
 	Base            *state.SyncedRow
 	Reason          string

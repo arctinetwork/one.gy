@@ -13,7 +13,7 @@ SYNC_CHUNK_SIZE = 64 * 1024 * 1024
 SYNC_SMALL_UPLOAD_MAX = 8 * 1024 * 1024
 SYNC_MAX_PARALLEL_TRANSFERS = 2
 SYNC_POLL_MIN_SECONDS = 5
-_SYNC_PLATFORMS = ('windows', 'linux')
+_SYNC_PLATFORMS = ('windows', 'linux', *_PHOTO_BACKUP_ENDPOINTS)
 _SYNC_CLIENT_VERSION_RE = re.compile(r'[0-9A-Za-z.+-]{1,32}')
 _SYNC_CHANGES_DEFAULT_LIMIT = 500
 _SYNC_CHANGES_MAX_LIMIT = 1000
@@ -70,7 +70,33 @@ def _sync_folder_node(folder, link_tokens=None):
     }
 
 
+def _sync_relay_receipt(file):
+    """Never turn a retry into a receipt for moved, replaced or deleted content."""
+    if request.endpoint == 'apiv1_sync_upload_session_create':
+        # The idempotency key can outlive the staging session.
+        body, _ = _sync_body_or_error()
+        folder_id, upload_id = body['folder_id'], body['upload_id']
+        checksum, size = body['cipher_sha256'].lower(), int(body['cipher_size'])
+    else:
+        upload = g.photo_upload
+        if file.id != upload.file_id:
+            abort(_sync_error(404, 'not_found', 'Upload receipt unavailable'))
+        folder_id, upload_id = upload.folder_id, upload.upload_id
+        checksum, size = upload.cipher_sha256, upload.cipher_size
+    if not (file.registered_user_id == g.api_user.id and file.folder_id == folder_id
+            and file.upload_idempotency_key == upload_id and file.is_e2e_encrypted
+            and file.is_trashed is False and file.is_temp_upload is False and file.pending_delete_at is None
+            and file.expires_at is None and file.version_of_id is None and file.content_version == 1
+            and file.disk_size == size and _SYNC_SHA256_RE.fullmatch(checksum)
+            and file.payload_checksum == file.content_hash == checksum):
+        abort(_sync_error(404, 'not_found', 'Upload receipt unavailable'))
+    return {'id': file.id, 'payload_checksum': checksum}
+
+
 def _sync_file_node(file, link_tokens=None):
+    # Backup uploads (including idempotent retries) return a receipt, never file metadata.
+    if getattr(g, 'device', None) is not None and g.device.platform in _PHOTO_BACKUP_ENDPOINTS:
+        return _sync_relay_receipt(file)
     is_e2e = bool(file.is_e2e_encrypted)
     link_token = (link_tokens.get(file.folder_id) if link_tokens is not None
                   else _sync_folder_link_token(file.folder_id))
@@ -417,7 +443,11 @@ def apiv1_device_authorize():
         if not value:
             return _sync_error(400, 'bad_request', f'{field} is required', field=field)
     if platform not in _SYNC_PLATFORMS:
-        return _sync_error(400, 'bad_request', 'platform must be windows or linux', field='platform')
+        return _sync_error(400, 'bad_request', 'platform must be windows, linux, ios or macos', field='platform')
+    if platform in _PHOTO_BACKUP_ENDPOINTS:
+        folder_id = data.get('folder_id')
+        if type(folder_id) is not int or not 0 < folder_id < 2**31:
+            return _sync_error(400, 'bad_request', 'A positive folder_id is required', field='folder_id')
     if client_version and not _SYNC_CLIENT_VERSION_RE.fullmatch(client_version):
         return _sync_error(400, 'bad_request', 'Invalid client_version', field='client_version')
 
@@ -457,6 +487,11 @@ def apiv1_device_authorize():
         device = Device(user_id=user_id, name=device_name, platform=platform,
                         client_version=client_version, token_hash=_hash_device_token(raw_token),
                         pop_public_key=pop_public_key)
+        if platform in _PHOTO_BACKUP_ENDPOINTS:
+            if not _photo_backup_folder(user_id, folder_id):
+                return _sync_error(404, 'not_found', 'Backup folder not found', field='folder_id')
+            device.sync_scope = json.dumps({'backup_folder_id': folder_id})
+            device.lock_enabled = True
         db.session.add(device)
         db.session.commit()
     finally:
@@ -550,6 +585,8 @@ def apiv1_sync_capabilities():
         'max_parallel_transfers': SYNC_MAX_PARALLEL_TRANSFERS,
         'poll_min_seconds': SYNC_POLL_MIN_SECONDS,
         'versioning': get_numeric_setting('file_version_retention_count') > 0,
+        'require_version': True,
+        'guarded_folder_trash': True,
         'backups': True,
         'min_client_version': MIN_DESKTOP_CLIENT_VERSION,
     })
@@ -732,20 +769,32 @@ def _sync_etag_matches(if_match, checksum):
     return '*' in tags or (bool(checksum) and checksum in tags)
 
 
-def _sync_iter_range(path, start, length, expected_size):
-    """Yield bytes [start, start+length) of the payload; the open descriptor is
-    size-checked first so a concurrently replaced payload is never mixed in."""
-    with open(path, 'rb') as f:
-        if os.fstat(f.fileno()).st_size != expected_size:
-            raise ValueError(f'payload size changed while serving range of {path}')
-        f.seek(start)
-        remaining = length
-        while remaining > 0:
-            data = f.read(min(1024 * 1024, remaining))
-            if not data:
-                raise ValueError(f'short read while serving range of {path}')
-            remaining -= len(data)
-            yield data
+def _sync_open_range(path, size, checksum):
+    """Pin the verified inode, not a pathname that a writer can replace."""
+    f = open(path, 'rb')
+    try:
+        st = os.fstat(f.fileno())
+        if st.st_size != size:
+            raise ValueError('Payload size changed')
+        entry = (storage._local_integrity_signature(st), checksum)
+        with storage._local_integrity_cache_lock:
+            verified = storage._local_integrity_cache.get(path) == entry
+        if not verified and hashlib.file_digest(f, 'sha256').hexdigest() != checksum:
+            raise ValueError('Payload generation changed')
+        return f
+    except BaseException:
+        f.close()
+        raise
+
+
+def _sync_iter_range(f, start, length):
+    f.seek(start)
+    while length > 0:
+        data = f.read(min(1024 * 1024, length))
+        if not data:
+            raise ValueError('Short read while serving range')
+        length -= len(data)
+        yield data
 
 
 def _sync_parse_range(header, size):
@@ -798,17 +847,27 @@ def _sync_send_content(file, current):
 
     if file.is_e2e_encrypted:
         size = int(file.disk_size)
-        headers['Accept-Ranges'] = 'bytes'
-        byte_range = _sync_parse_range(request.headers['Range'], size) if request.headers.get('Range') else None
+        headers['Accept-Ranges'] = 'bytes' if file.payload_checksum else 'none'
+        byte_range = (_sync_parse_range(request.headers['Range'], size)
+                      if file.payload_checksum and request.headers.get('Range') else None)
         if byte_range == 'unsatisfiable':
             resp = _sync_error(416, 'bad_request', 'Range not satisfiable')
             resp.headers['Content-Range'] = f'bytes */{size}'
             return resp
         if byte_range:
             start, end = byte_range
-            resp = _build_streaming_response(
-                lambda: _sync_iter_range(path, start, end - start + 1, size),
-                'application/octet-stream', content_length=end - start + 1, headers=headers)
+            try:
+                handle = _sync_open_range(path, size, file.payload_checksum)
+            except (OSError, ValueError):
+                return _sync_error(503, 'busy', 'Payload unavailable or changed; retry the read')
+            try:
+                resp = _build_streaming_response(
+                    lambda: _sync_iter_range(handle, start, end - start + 1),
+                    'application/octet-stream', content_length=end - start + 1, headers=headers,
+                    on_finalize=lambda completed: handle.close())
+            except BaseException:
+                handle.close()
+                raise
             resp.status_code = 206
             resp.headers['Content-Range'] = f'bytes {start}-{end}/{size}'
             return resp
@@ -839,12 +898,46 @@ def _sync_send_content(file, current):
         'application/octet-stream', content_length=file.size, headers=headers)
 
 
+@app.route('/apiv1/sync/uploads/<session_id>/replication', methods=['GET'])
+@csrf.exempt
+@device_auth_required
+def apiv1_sync_upload_replication(session_id):
+    """Snapshot for this relay's committed upload only; never probe or modify storage."""
+    if g.device.platform != 'macos':
+        return _sync_error(403, 'forbidden', 'Device tokens cannot use this endpoint')
+    upload = g.photo_upload  # Device, live folder and expiry checked by device_auth_required.
+    if upload.state != 'committed' or upload.committed_file_id != upload.file_id:
+        return _sync_error(404, 'not_found', 'Upload receipt unavailable')
+    file = _sync_load_owned_file(upload.file_id)
+    if file is None:
+        return _sync_error(404, 'not_found', 'Upload receipt unavailable')
+    receipt = _sync_relay_receipt(file)
+    # One row per enabled target, including nodes without a replica. No implicit local copy.
+    rows = db.session.query(FileReplica.status, FileReplica.checksum, FileReplica.size_bytes,
+                            FileReplica.checksum_verified).select_from(StorageNode).outerjoin(
+        FileReplica, db.and_(FileReplica.node_id == StorageNode.id, FileReplica.file_id == file.id)
+    ).filter(StorageNode.is_enabled.is_(True)).all()
+    matching = [row for row in rows if row.status == 'synced' and row.checksum == file.payload_checksum
+                and row.size_bytes == file.disk_size]
+    response = jsonify(**receipt, replicas=len(matching), targets=len(rows),
+                       verified_replicas=sum(row.checksum_verified is True for row in matching))
+    response.cache_control.no_store = True
+    return response
+
+
 # ─── Mutations ───────────────────────────────────────────────────────────────
 
 def _sync_body_or_error():
     body = _sync_json_body()
     if body is None:
         return None, _sync_error(400, 'bad_request', 'JSON object body required')
+    if request.endpoint == 'apiv1_sync_upload_session_create' and g.device.platform in _PHOTO_BACKUP_ENDPOINTS:
+        # Sync retries look up files and sessions by (user, upload_id) before
+        # checking the target. Give each backup token a private retry namespace.
+        upload_id = body.get('upload_id')
+        if isinstance(upload_id, str) and _SYNC_UPLOAD_ID_RE.fullmatch(upload_id):
+            key = hmac.new(g.device.token_hash.encode(), upload_id.encode(), hashlib.sha256).hexdigest()
+            body = dict(body, upload_id=key)
     return body, None
 
 
@@ -1151,16 +1244,44 @@ def apiv1_sync_folder_rename(folder_id):
     return jsonify(_sync_folder_node(folder))
 
 
+def _sync_subtree_guard(folder_id, subtree_ids):
+    """Fingerprint live descendants under the user's write lock. Include even
+    temp files: recursive trash affects them although the sync feed hides them."""
+    rows = [f'folder:{fid}:{parent}:{seq}\n' for fid, parent, seq in db.session.query(
+        Folder.id, Folder.parent_id, Folder.change_seq).filter(
+            Folder.id.in_(subtree_ids), Folder.id != folder_id)]
+    rows.extend(f'file:{fid}:{parent}:{seq}\n' for fid, parent, seq in db.session.query(
+        File.id, File.folder_id, File.change_seq).filter(
+            File.folder_id.in_(subtree_ids), File.is_trashed == False))
+    if not rows:
+        return 'empty'
+    digest = hashlib.sha256()
+    for row in sorted(rows):
+        digest.update(row.encode('utf-8'))
+    return digest.hexdigest()
+
+
+@app.route('/apiv1/sync/folders/<int:folder_id>/trash-checked', methods=['POST'], defaults={'guarded': True})
 @app.route('/apiv1/sync/folders/<int:folder_id>/trash', methods=['POST'])
 @csrf.exempt
 @device_auth_required
-def apiv1_sync_folder_trash(folder_id):
+def apiv1_sync_folder_trash(folder_id, guarded=False):
     body, error = _sync_body_or_error()
     if error:
         return error
     if_empty = body.get('if_empty', False)
     if not isinstance(if_empty, bool):
         return _sync_error(400, 'bad_request', 'if_empty must be a boolean', field='if_empty')
+    guard = body.get('if_subtree')
+    if guarded or 'if_subtree' in body:
+        if body.get('if_seq') is None or not isinstance(guard, str) or not re.fullmatch(r'empty|[0-9a-f]{64}', guard):
+            return _sync_error(400, 'bad_request', 'Expected if_seq and an empty or SHA-256 if_subtree guard')
+        if if_empty and guard != 'empty':
+            return _sync_error(400, 'bad_request', 'Conflicting folder contents guards')
+    elif if_empty or body.get('if_seq') is not None:
+        # Check everything recursive trash would touch, including items not
+        # visible in the sync feed. Only explicit manual trash is unguarded.
+        guard = 'empty'
     uid = g.api_user.id
     lifecycle_lock = _acquire_user_lifecycle_lock(uid)
     try:
@@ -1176,11 +1297,11 @@ def apiv1_sync_folder_trash(folder_id):
             return _backup_read_only_error()
         parent_id_before = folder.parent_id
         subtree_ids = list(_collect_descendant_folder_ids([folder.id], include_roots=True))
+        if guard is not None and guard != _sync_subtree_guard(folder.id, subtree_ids):
+            return _sync_error(412, 'precondition_failed', 'Folder contents changed on the server',
+                               current=_sync_folder_node(folder))
         files_in_subtree = _sync_owned_files_query(uid).filter(
             File.folder_id.in_(subtree_ids), File.is_trashed == False).all()
-        # A child may have arrived after the device planned a duplicate-folder merge.
-        if if_empty and (len(subtree_ids) > 1 or files_in_subtree):
-            return _sync_error(412, 'precondition_failed', 'Folder is not empty', current=_sync_folder_node(folder))
         trash_folder_recursive(folder.id)
         for file in files_in_subtree:
             if file.is_trashed:

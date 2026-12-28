@@ -69,10 +69,9 @@ func (r *run) newPair(it *item) {
 	case r.initial() == "local_source":
 		r.replaceRemote(it, p)
 	case !r.k.down && r.cfg.Versioning:
-		r.upload(it, p, n.ContentVersion, "upload-only sync: replaces the one.gy file (kept as a version)")
+		r.upload(it, p, n.ContentVersion, true, "upload-only sync: replaces the one.gy file (kept as a version)")
 	case !r.k.down:
-		r.issue("conflict", p, "A different file with this name is already on one.gy, but this sync only uploads.", "keep_local", "keep_remote", "ignore")
-		r.stallPath(p)
+		r.decision(it, "conflict", p, "A different file with this name is already on one.gy, but this sync only uploads.", "keep_local", "keep_remote", "ignore")
 	case r.initial() == "remote_source":
 		r.download(n, p, expect(e), nil, "one.gy is the source")
 	default:
@@ -84,22 +83,20 @@ func (r *run) newPair(it *item) {
 // versions the old file goes to the one.gy trash instead of being overwritten.
 func (r *run) replaceRemote(it *item, p string) {
 	if r.cfg.Versioning {
-		r.upload(it, p, it.rn.ContentVersion, "this computer is the source (old version kept)")
+		r.upload(it, p, it.rn.ContentVersion, true, "this computer is the source (old version kept)")
 		return
 	}
 	r.create(it.l, p, it.rn.Name, nil, "this computer is the source")
 	r.add(Op{Kind: TrashRemote, Path: p, EntryKind: it.rn.Kind, RemoteID: it.rn.ID, RemoteSeq: it.rn.Seq, Size: it.rn.Size,
-		Reason: "replaced by this computer's version (moved to the one.gy trash)"})
+		AfterUpload: true, SHA256: it.l.SHA256, Reason: "replaced by this computer's version (moved to the one.gy trash)"})
 }
 
 func (r *run) localOnly(p string, e *localEntry) {
 	it := &item{kind: e.Kind, lpath: p, l: e}
 	switch {
 	case !r.k.up:
-		r.newDeletes[len(r.ops)] = true
 		r.deleteLocal(it, "download-only sync: local additions are reverted")
 	case r.k.down && r.initial() == "remote_source":
-		r.newDeletes[len(r.ops)] = true
 		r.deleteLocal(it, "one.gy is the source")
 	case r.localDests[r.key(p)]:
 		r.conflictCopy(e, nil, r.lp(p), nil, "a one.gy item arrives at this name")

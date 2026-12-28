@@ -203,6 +203,9 @@ class _StorageManagerScrub:
             'category': item.category,
             'file_id': item.file_id,
             'generation': item.generation,
+            'created_at': item.created_at,
+            'target_json': item.target_node_ids,
+            'deleted_json': item.deleted_node_ids,
             'target': set(target_node_ids),
             'deleted': set(deleted_node_ids),
             'vanished': vanished,
@@ -210,6 +213,34 @@ class _StorageManagerScrub:
             'attempt_nodes': attempt_nodes,
             'unreachable_nodes': set(unreachable_node_ids),
         })
+
+    def _claimed_pending_remote_delete(self, entry):
+        """Only the staged tombstone may authorize a delete or receive its results."""
+        item = db.session.get(PendingRemoteDelete, entry['id'], populate_existing=True, with_for_update=True)
+        if (item is None or item.category != entry['category'] or item.file_id != entry['file_id']
+                or item.generation != entry['generation'] or item.created_at != entry['created_at']
+                or item.target_node_ids != entry['target_json'] or item.deleted_node_ids != entry['deleted_json']):
+            return None
+        return item
+
+    def _pending_remote_delete_current(self, entry):
+        """Recheck after acquiring this target's write fence, not once per batch."""
+        # Discard any previous REPEATABLE READ snapshot. A locking read also
+        # waits for an upload clearing this key's tombstone to commit or abort.
+        db.session.rollback()
+        try:
+            item = self._claimed_pending_remote_delete(entry)
+            if item is None:
+                return False
+            live = self._current_delete_generation(item.category, item.file_id)
+            if live is not None and live != item.generation:
+                # A legacy NULL marker cannot authorize deleting a live generation.
+                entry['stale_tombstone'] = True
+                return False
+            return True
+        finally:
+            # Keep the target fence, not a DB lock, across backend I/O.
+            db.session.rollback()
 
     def _attempt_pending_remote_delete(self, entry, backends_snapshot):
         """Phase B (UNLOCKED): delete one tombstone's object on its target nodes. Returns the backend error count."""
@@ -227,44 +258,6 @@ class _StorageManagerScrub:
         attempt_deferred_count = 0
         disk_id = self._inflight_remote_disk_id(entry['category'], entry['file_id'])
         _unreachable = entry.get('unreachable_nodes', set())
-        # AUDIT FIX H4: a tombstone outlives the row it deleted. If a live
-        # row now exists under the same key but with a DIFFERENT generation
-        # marker (re-created object, DB restore, regenerated thumbnail), the
-        # tombstone is stale: blindly deleting would destroy the new
-        # generation's remote copies (which then re-replicate as 'synced',
-        # leaving the scrub's 7-day reverify floor to self-heal very slowly).
-        # Drop the stale tombstone instead of deleting. NULL generation =
-        # legacy tombstone: keep the old delete-anyway behavior.
-        if entry.get('generation'):
-            _stale = False
-            try:
-                with db.session.no_autoflush:
-                    _live = self._current_delete_generation(entry['category'], entry['file_id'])
-                if _live is not None and _live != entry['generation']:
-                    _stale = True
-            except Exception as _gen_err:
-                # AUDIT FIX (finding 9): a generation-lookup ERROR used to
-                # fail open ('proceeding with delete') — an unknown DB
-                # state authorised deleting remote bytes, which could
-                # destroy a re-created object's only copies. Fail closed:
-                # defer this cycle without burning retry budget; the next
-                # cycle re-checks with a healthy DB.
-                print(f'[STORAGE] Generation check failed for {entry["category"]}/{entry["file_id"]}; '
-                      f'DEFERRING remote delete this cycle (fail-closed): {_gen_err}')
-                entry['generation_check_failed'] = True
-                entry['newly_deleted'] = set()
-                entry['attempt_error_count'] = 0
-                entry['attempt_unreachable_count'] = 0
-                return errors
-            if _stale:
-                print(f'[STORAGE] AUDIT FIX H4: skipping deferred delete for '
-                      f"{entry['category']}/{entry['file_id']}: live row generation differs from the "
-                      f'tombstone (object re-created after delete); dropping stale tombstone')
-                entry['stale_tombstone'] = True
-                entry['newly_deleted'] = set()
-                entry['attempt_error_count'] = 0
-                entry['attempt_unreachable_count'] = 0
-                return errors
         for nid in entry['attempt_nodes']:
             backend = backends_snapshot.get(nid)
             if not backend:
@@ -277,6 +270,14 @@ class _StorageManagerScrub:
                 if not acquired:
                     attempt_deferred_count += 1
                     continue
+                try:
+                    if not self._pending_remote_delete_current(entry):
+                        break
+                except Exception as check_error:
+                    print(f'[STORAGE] Deferring remote delete for {entry["category"]}/{entry["file_id"]}: '
+                          f'tombstone or generation check failed: {check_error}')
+                    entry['generation_check_failed'] = True
+                    break
                 backend.delete(entry['category'], entry['file_id'])
                 newly_deleted.add(nid)
             except Exception as e:
@@ -307,7 +308,7 @@ class _StorageManagerScrub:
             try:
                 _now2 = datetime.now(timezone.utc)
                 for entry in work:
-                    item = db.session.get(PendingRemoteDelete, entry['id'])
+                    item = self._claimed_pending_remote_delete(entry)
                     if item is None:
                         continue  # removed concurrently — nothing to persist
                     if entry.get('stale_tombstone'):
@@ -473,7 +474,7 @@ class _StorageManagerScrub:
         #   Phase B (UNLOCKED) -- run all remote/local probes (the slow part)
         #   Phase C (locked)   -- apply verdicts with concurrency-safe conditional
         #                         UPDATEs (skip rows a concurrent writer moved out
-        #                         of 'synced'), self-heal notes, then commit.
+        #                         of 'synced'), then commit.
         self._encrypt_legacy_plaintext_thumbnails()
         return self._run_integrity_scrub_locked(
             max_items=max_items, max_checksum_items=max_checksum_items,
@@ -547,8 +548,18 @@ class _StorageManagerScrub:
             return False
         try:
             update_cols = {getattr(model, k): v for k, v in values.items()}
+            # An unchanged audit must not reset bounded removal progress, or
+            # refresh it. Keep the DB value, never a pre-probe snapshot. Other
+            # updates (including a size/checksum repair) clear it via onupdate.
+            if values.keys() <= {'verified_at', 'checksum_verified'}:
+                update_cols[model.removal_verified_at] = model.removal_verified_at
             conditions = [model.id == rid, model.status == 'synced']
             for key, expected in (snapshot or {}).items():
+                if key == 'note_version':
+                    conditions.append(db.session.query(Note.id).filter(
+                        Note.id == NoteReplica.note_id, Note.content_version == expected,
+                    ).exists())
+                    continue
                 col = getattr(model, key)
                 if expected is None:
                     conditions.append(col.is_(None))
@@ -565,7 +576,7 @@ class _StorageManagerScrub:
                 db.session.rollback()
             except Exception:
                 pass
-            return False
+            raise
 
     def _run_integrity_scrub_locked(self, max_items=100, max_checksum_items=10, max_deep_verify_items=2, max_seconds=0, min_reverify_age_seconds=0):
         """3-phase integrity scrub (method name retained for the regression
@@ -574,15 +585,15 @@ class _StorageManagerScrub:
         Phase B performs the slow probes WITHOUT the lock, and Phase C applies
         verdicts under the lock using concurrency-safe conditional UPDATEs.
 
-        Any mismatch is marked 'error' so the normal replication loop heals it;
-        notes self-heal from the local authoritative copy before being errored.
+        Any mismatch is marked 'error' so the normal replication loop heals it.
+        A queued retry is not a verified repair of the failed replica.
 
         The local-replica audit detects local disk corruption (bit rot, partial
         writes) by comparing the local copy against remote sibling sizes and the
         canonical checksum. Without it, corrupted local data would become the
         "source of truth" and silently propagate to every remote node."""
         stats = dict.fromkeys(('audited', 'corrupted', 'metadata_fixed', 'checksum_verified',
-                               'local_audited', 'note_self_healed', 'deep_verified'), 0)
+                               'local_audited', 'deep_verified'), 0)
         checksum_enabled = self._is_checksum_enabled()
 
         # S3 COST FIX: optional re-verification floor. When >0, replicas whose
@@ -599,17 +610,15 @@ class _StorageManagerScrub:
         work = self._scrub_snapshot_work(max_items, max_checksum_items, checksum_enabled, _reverify_cutoff)
         stats['deep_verified'] = self._scrub_probe_work(work, max_seconds, max_deep_verify_items)
         _now = datetime.now(timezone.utc)
-        heal_queue = self._scrub_apply_verdicts(work, _now, stats)
-        self._scrub_heal_notes(heal_queue, _now, stats)
+        self._scrub_apply_verdicts(work, _now, stats)
 
         audited = stats['audited']
         corrupted = stats['corrupted']
         metadata_fixed = stats['metadata_fixed']
         checksum_verified = stats['checksum_verified']
         local_audited = stats['local_audited']
-        note_self_healed = stats['note_self_healed']
         deep_verified = stats['deep_verified']
-        if audited or corrupted or metadata_fixed or checksum_verified or note_self_healed or deep_verified:
+        if audited or corrupted or metadata_fixed or checksum_verified or deep_verified:
             local_note = f', {local_audited} local' if local_audited > 0 else ''
             deep_note = f', deep-verified {deep_verified}' if deep_verified > 0 else ''
             print(
@@ -617,8 +626,6 @@ class _StorageManagerScrub:
                 f'fixed {metadata_fixed} metadata rows, '
                 f'checksum-verified {checksum_verified}{deep_note}, found {corrupted} mismatches'
             )
-        if note_self_healed > 0:
-            print(f'[SCRUB] Self-healed {note_self_healed} note(s) from local authoritative data')
         return corrupted
 
     def _scrub_snapshot_work(self, max_items, max_checksum_items, checksum_enabled, _reverify_cutoff):
@@ -626,7 +633,13 @@ class _StorageManagerScrub:
         def _reverify_clause(model):
             if _reverify_cutoff is None:
                 return db.true()
-            return db.or_(model.verified_at.is_(None), model.verified_at < _reverify_cutoff)
+            due = db.or_(model.verified_at.is_(None), model.verified_at < _reverify_cutoff)
+            # A recent size check is not a reason to delay a first local hash for a week.
+            if checksum_enabled and _total_checksum_budget and local_node_id:
+                return db.or_(due, db.and_(model.node_id == local_node_id,
+                                           model.checksum_verified.isnot(True),
+                                           model.checksum.isnot(None)))
+            return due
 
         # ─────────────────────────── Phase A (locked) ───────────────────────────
         # Snapshot the replica batch and compute the currently-authoritative
@@ -724,7 +737,7 @@ class _StorageManagerScrub:
                 db.session.rollback()
             except Exception:
                 pass
-            work = []
+            raise
         finally:
             try:
                 self._state_lock.release()
@@ -781,13 +794,13 @@ class _StorageManagerScrub:
             if not note_obj:
                 continue
             note_version = int(note_obj.content_version or 1)
-            exp_sum = note_obj.content_checksum or self._tracked_note_checksum_hex(
-                r.note_id, exclude_node_id=r.node_id, allow_local=False)
+            exp_sum = note_obj.content_checksum or self._current_note_sibling_checksum(note_obj, r.node_id)
             # DB-only prechecks (version / recorded checksum) -- no network.
             precheck_bad = (
                 (r.synced_version or 0) != note_version
                 or (r.target_version or 0) not in (0, note_version)
-                or bool(exp_sum and r.checksum != exp_sum)
+                # A legacy NULL digest is a read fallback, not a contradiction.
+                or bool(exp_sum and r.checksum is not None and r.checksum != exp_sum)
             )
             want_csum = bool(checksum_enabled and not precheck_bad and exp_sum
                              and (note_csum_budget > 0 or _csum_free(backend)) and hasattr(backend, 'checksum'))
@@ -798,6 +811,7 @@ class _StorageManagerScrub:
                 'backend': backend, 'cat': 'notes',
                 'disk_id': r.note_id, 'resource_id': r.note_id,
                 'note_version': note_version, 'note_size': note_obj.size,
+                'cur_synced_version': r.synced_version, 'cur_target_version': r.target_version,
                 'cur_checksum': r.checksum, 'cur_verified_at': r.verified_at, 'exp_checksum': exp_sum,
                 'precheck_bad': precheck_bad, 'want_csum': want_csum,
                 'deep_verify_eligible': bool(want_csum and hasattr(backend, 'get')),
@@ -887,6 +901,7 @@ class _StorageManagerScrub:
                 'cat': 'notes',
                 'disk_id': r.note_id, 'resource_id': r.note_id,
                 'note_version': note_version, 'note_size': note_obj.size if note_obj else None,
+                'cur_synced_version': r.synced_version, 'cur_target_version': r.target_version,
                 'cur_checksum': r.checksum, 'cur_verified_at': r.verified_at, 'exp_checksum': exp_sum,
                 'precheck_bad': precheck_bad, 'want_csum': want_csum,
             })
@@ -1078,7 +1093,12 @@ class _StorageManagerScrub:
 
     @staticmethod
     def _scrub_item_snapshot(item):
-        return {'checksum': item.get('cur_checksum'), 'verified_at': item.get('cur_verified_at')}
+        snapshot = {'node_id': item['node_id'], 'checksum': item.get('cur_checksum'),
+                    'verified_at': item.get('cur_verified_at')}
+        if 'cur_synced_version' in item:
+            snapshot.update(synced_version=item['cur_synced_version'], target_version=item['cur_target_version'],
+                            note_version=item['note_version'])
+        return snapshot
 
     def _scrub_mark_error(self, stats, item, model, label, reason):
         if item['kind'].startswith('local_') and item.get('local_path'):
@@ -1087,33 +1107,25 @@ class _StorageManagerScrub:
         # detection is not a failed delivery attempt. The conditional
         # UPDATE also guarantees we never clobber a row a concurrent
         # re-upload already moved to 'pending' during the probe window.
-        if self._scrub_persist(model, item['replica'], {'status': 'error', 'last_error': f'{self.SCRUB_VERDICT_MARK}{label}: {reason}'[:500]},
-                               snapshot=self._scrub_item_snapshot(item)):
+        values = {'status': 'error', 'last_error': f'{self.SCRUB_VERDICT_MARK}{label}: {reason}'[:500]}
+        if model is NoteReplica:
+            # Reconciliation skips matching 'synced' metadata. Condemn this
+            # exact mirror first, and don't delay repair for a retry cooldown.
+            values.update(checksum_verified=False, verified_at=None)
+        if self._scrub_persist(model, item['replica'], values, snapshot=self._scrub_item_snapshot(item)):
             print(f'[SCRUB] {label}: {reason}')
             stats['corrupted'] += 1
 
     def _scrub_apply_verdicts(self, work, _now, stats):
-        """Phase C (locked): apply probe verdicts. Returns the queue of drifted notes for Phase D."""
+        """Phase C (locked): apply each probe verdict to the generation probed."""
         _replica_models = {
             'files': FileReplica,
             'notes': NoteReplica,
             'thumbnails': ThumbnailReplica,
         }
 
-        # Drifted notes are self-healed AFTER the lock is released (Phase D):
-        # reconcile_note_to_local may download a remote copy. Other items of
-        # a queued note are left untouched this pass.
-        _heal_queue = []
-        _heal_pending_ids = set()
-
-        def _heal_note(item, model, label, reason):
-            """Queue a drifted note for self-heal from the local authoritative
-            copy (Phase D) before erroring it. Returns True (always handled)."""
-            _heal_pending_ids.add(item['resource_id'])
-            _heal_queue.append((item, model, label, reason))
-            return True
-
         probe_errors = []
+        failed_verdicts = 0
         self._state_lock.acquire()
         try:
             for item in work:
@@ -1148,9 +1160,10 @@ class _StorageManagerScrub:
 
                     # ===== NOTE (remote or local) =====
                     if kind in ('remote_note', 'local_note'):
-                        self._scrub_note_verdict(item, model, kind, _now, stats, _heal_note, _heal_pending_ids)
+                        self._scrub_note_verdict(item, model, kind, _now, stats)
                         continue
                 except Exception as e:
+                    failed_verdicts += 1
                     print(f'[SCRUB] Error applying verdict for {kind} {item.get("disk_id")}: {e}')
                     try:
                         db.session.rollback()
@@ -1162,6 +1175,7 @@ class _StorageManagerScrub:
                 db.session.rollback()
             except Exception:
                 pass
+            raise
         finally:
             try:
                 self._state_lock.release()
@@ -1169,7 +1183,8 @@ class _StorageManagerScrub:
                 pass
         if probe_errors:
             print(f'[SCRUB] {len(probe_errors)} probe error(s) left untouched this pass; first: {probe_errors[0]}')
-        return _heal_queue
+        if failed_verdicts:
+            raise RuntimeError(f'{failed_verdicts} scrub verdicts could not be applied')
 
     def _scrub_file_verdict(self, item, model, kind, _now, stats):
         if not item.get('p_exists'):
@@ -1272,18 +1287,16 @@ class _StorageManagerScrub:
                 stats['local_audited'] += 1
         return
 
-    def _scrub_note_verdict(self, item, model, kind, _now, stats, _heal_note, _heal_pending_ids):
+    def _scrub_note_verdict(self, item, model, kind, _now, stats):
         nid = item['resource_id']
-        if nid in _heal_pending_ids:
-            return
         if item.get('precheck_bad'):
             label = ('LOCAL NOTE VERSION MISMATCH' if kind == 'local_note'
                      else 'STALE NOTE VERSION/CHECKSUM')
-            _heal_note(item, model, label, f'{nid} on node {item["node_id"]} drifted from canonical v{item.get("note_version")}')
+            self._scrub_mark_error(stats, item, model, label, f'{nid} on node {item["node_id"]} drifted from canonical v{item.get("note_version")}')
             return
         if not item.get('p_exists'):
             label = 'MISSING LOCAL NOTE' if kind == 'local_note' else 'MISSING NOTE REPLICA'
-            _heal_note(item, model, label, f'{nid} on node {item["node_id"]}')
+            self._scrub_mark_error(stats, item, model, label, f'{nid} on node {item["node_id"]}')
             return
         p_size = item.get('p_size')
         nsize = item.get('note_size')
@@ -1292,57 +1305,28 @@ class _StorageManagerScrub:
             return
         if p_size is not None and nsize is not None and int(p_size) != int(nsize):
             label = 'LOCAL NOTE SIZE MISMATCH' if kind == 'local_note' else 'NOTE SIZE MISMATCH'
-            _heal_note(item, model, label, f'{nid} on node {item["node_id"]} expected {nsize} bytes, got {p_size}')
+            self._scrub_mark_error(stats, item, model, label, f'{nid} on node {item["node_id"]} expected {nsize} bytes, got {p_size}')
             return
         if item.get('want_csum') and item.get('p_checksum') and item.get('exp_checksum'):
             if item['p_checksum'] != item['exp_checksum']:
                 label = 'LOCAL NOTE CHECKSUM MISMATCH' if kind == 'local_note' else 'NOTE CHECKSUM MISMATCH'
-                _heal_note(item, model, label, f'{nid} on node {item["node_id"]} checksum drift')
+                self._scrub_mark_error(stats, item, model, label, f'{nid} on node {item["node_id"]} checksum drift')
                 return
-            stats['checksum_verified'] += 1
-        elif kind == 'remote_note' and item.get('exp_checksum') and item.get('cur_checksum') != item['exp_checksum']:
-            # NOTE CHECKSUM UNKNOWN: recorded checksum disagrees
-            # with the canonical and we could not verify remotely.
-            self._scrub_mark_error(stats, item, model, 'NOTE CHECKSUM UNKNOWN',
-                        f'{nid} on node {item["node_id"]} lacks a verified checksum for the current version')
-            return
+        # Phase A already rejects conflicting recorded hashes. If this pass
+        # could only check size, leave a missing hash unknown for read failover.
         vals = {'verified_at': _now}
         if item.get('p_checksum') and item.get('cur_checksum') != item['p_checksum']:
             vals['checksum'] = item['p_checksum']
-            stats['metadata_fixed'] += 1
         # AUDIT FIX (size-only replicas excluded from failover):
         # promote a hash-confirmed note replica to verified.
         if item.get('want_csum') and item.get('p_checksum') and item.get('exp_checksum'):
             vals['checksum_verified'] = True
         if self._scrub_persist(model, item['replica'], vals, snapshot=self._scrub_item_snapshot(item)):
             stats['audited'] += 1
+            if vals.get('checksum_verified'):
+                stats['checksum_verified'] += 1
+            if 'checksum' in vals:
+                stats['metadata_fixed'] += 1
             if kind == 'local_note':
                 stats['local_audited'] += 1
         return
-
-    def _scrub_heal_notes(self, _heal_queue, _now, stats):
-        """Phase D (UNLOCKED): self-heal drifted notes from the local copy, else mark them error."""
-        _healed_note_ids = set()
-        for item, model, label, reason in _heal_queue:
-            nid = item['resource_id']
-            if nid in _healed_note_ids:
-                continue
-            try:
-                repaired = self.reconcile_note_to_local(nid, verified_at=_now)
-                if repaired:
-                    # Reconciliation only stages ORM mutations. Commit before
-                    # claiming a heal so a later failure cannot roll it back.
-                    db.session.commit()
-                    if repaired.get('size_changed'):
-                        stats['metadata_fixed'] += 1
-                    _healed_note_ids.add(nid)
-                    stats['note_self_healed'] += 1
-                    continue
-                with self._state_lock:
-                    self._scrub_mark_error(stats, item, model, label, reason)
-            except Exception as e:
-                print(f'[SCRUB] Note self-heal failed for {nid}: {e}')
-                try:
-                    db.session.rollback()
-                except Exception:
-                    pass

@@ -115,6 +115,39 @@ func TestServer(t *testing.T) {
 	}
 }
 
+func TestOversizedReplyKeepsConnection(t *testing.T) {
+	s := NewServer()
+	s.Handle("large", func(context.Context, json.RawMessage) (any, error) {
+		return strings.Repeat("é", maxFrame/2), nil
+	})
+	s.Handle("small", func(context.Context, json.RawMessage) (any, error) { return true, nil })
+	c, server := net.Pipe()
+	s.ServeTrusted(t.Context(), server)
+	defer s.Close()
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	r := bufio.NewReader(c)
+	for _, method := range []string{"large", "small"} {
+		if _, err := io.WriteString(c, `{"jsonrpc":"2.0","id":"test","method":"`+method+`"}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		line, err := r.ReadBytes('\n')
+		if err != nil || len(line) > maxFrame {
+			t.Fatalf("%s: %d bytes, %v", method, len(line), err)
+		}
+		var reply response
+		if err := json.Unmarshal(line, &reply); err != nil || string(reply.ID) != `"test"` {
+			t.Fatalf("%s: id %s, %v", method, reply.ID, err)
+		}
+		if method == "large" && (reply.Result != nil || reply.Error == nil || reply.Error.Data.Code != "response_too_large") {
+			t.Fatalf("expected structured error, got %v", reply.Error)
+		}
+		if method == "small" && reply.Result != true {
+			t.Fatalf("second request failed: %v", reply.Error)
+		}
+	}
+}
+
 func TestSecretGate(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "run", "engine.sock")
 	s := NewServer()

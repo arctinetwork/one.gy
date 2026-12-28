@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -126,6 +127,11 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	s.applySettings(s.cfg, Settings{RequirePasswordOnStart: s.cfg.RequirePasswordOnStart})
 	s.rpc.OnSubscribe = func() (string, any) { return "status", s.status(context.Background()) }
 	s.register()
+	// The updater needs a fresh snapshot, not the last throttled event.
+	s.rpc.Handle("engine.status", func(ctx context.Context, _ json.RawMessage) (any, error) {
+		return s.status(ctx), nil
+	})
+	s.rpc.Handle("syncs.timedPause", s.timedPause)
 	return s, nil
 }
 
@@ -325,7 +331,7 @@ func (s *Service) capabilities(ctx context.Context) (*api.Capabilities, error) {
 		return nil, err
 	}
 	out := *c
-	out.Versioning = c.Versioning && s.acct.Versioning(ctx)
+	out.Versioning = c.Versioning && c.RequireVersion && s.acct.Versioning(ctx)
 	return &out, nil
 }
 
@@ -414,8 +420,62 @@ func (s *Service) onAccountChange() {
 	s.mgr.Wake("")
 }
 
+// timedPause changes only running syncs or ones still owned by this timer.
+// The internal paused state carries the deadline across restarts. toSync
+// always presents it as "paused". A normal resume replaces that state, so
+// even a subsequent manual pause while the app is away is not ours to undo.
+func (s *Service) timedPause(ctx context.Context, params json.RawMessage) (any, error) {
+	var in struct {
+		Server   string `json:"server"`
+		DeviceID string `json:"device_id"`
+		Previous int64  `json:"previous"`
+		Until    int64  `json:"until"` // zero ends the timer
+	}
+	if err := ipc.Params(params, &in); err != nil {
+		return nil, err
+	}
+	if in.Server == "" || in.DeviceID == "" || in.Previous < 0 || in.Until < 0 || (in.Until == 0 && in.Previous == 0) {
+		return nil, ipc.Errorf("invalid_params", "missing timed pause identity or deadline")
+	}
+	pause := in.Until != 0
+	next := "scanning"
+	if pause {
+		next = fmt.Sprintf("paused_until:%d", in.Until)
+	}
+	// Claim and release in one statement. Reading syncs.list and later
+	// resuming by id would race manual pauses, removal and device changes.
+	rows, err := s.db.QueryContext(ctx, `UPDATE sync SET paused = ?, state = ?
+		WHERE ((paused = 0 AND ?) OR (paused = 1 AND state = ?))
+		AND EXISTS (SELECT 1 FROM account WHERE signed_in = 1 AND server_url = ? AND device_id = ?)
+		RETURNING id`, pause, next, pause, fmt.Sprintf("paused_until:%d", in.Previous), in.Server, in.DeviceID)
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, rpcError(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, rpcError(err)
+	}
+	for _, id := range ids {
+		if pause {
+			s.mgr.Interrupt(id)
+		}
+		s.mgr.Wake(id)
+		s.syncChanged(id)
+	}
+	s.publishStatus()
+	return map[string]int{"changed": len(ids)}, nil
+}
+
 // overall computes the status event's state.
-func (s *Service) overall(ctx context.Context) string {
+func (s *Service) overall(ctx context.Context, syncing bool) string {
 	a := s.acct.Account()
 	if a == nil || !a.SignedIn {
 		return "signed_out"
@@ -440,7 +500,7 @@ func (s *Service) overall(ctx context.Context) string {
 	if paused {
 		return "paused"
 	}
-	if _, busy := s.mgr.Busy(); busy || len(s.pool.List(exec.TActive)) > 0 {
+	if syncing {
 		return "syncing"
 	}
 	return "up_to_date"
@@ -448,10 +508,14 @@ func (s *Service) overall(ctx context.Context) string {
 
 // status is the status event's data.
 func (s *Service) status(ctx context.Context) map[string]any {
-	pending, _ := s.mgr.Busy()
+	pending, busy := s.mgr.Busy()
+	syncing := busy || len(s.pool.List(exec.TActive)) > 0
+	// Issues, paused syncs and offline state take display priority. Even
+	// queued manual transfers would be lost on an unattended restart.
+	active := syncing || len(s.pool.List(exec.TQueued)) > 0
 	up, down := s.pool.Rates()
 	pausedUp, pausedDown := s.pool.Paused()
-	return map[string]any{"state": s.overall(ctx), "pending": pending, "bps_up": up, "bps_down": down, "paused_up": pausedUp, "paused_down": pausedDown}
+	return map[string]any{"state": s.overall(ctx, syncing), "active_work": active, "pending": pending, "bps_up": up, "bps_down": down, "paused_up": pausedUp, "paused_down": pausedDown}
 }
 
 // publishStatus broadcasts a status event when anything in it changed.

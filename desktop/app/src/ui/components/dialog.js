@@ -4,7 +4,7 @@ import {
   h, icon, field, nextId,
 } from './dom.js';
 
-// actions: [{label, kind: 'primary'|'danger'|'ghost', run: async () => keepOpen?}]
+// actions: [{label, kind: 'primary'|'danger'|'ghost', disabled?: () => boolean, run: async () => keepOpen?}]
 // A run() that throws shows the message in the dialog and keeps it open.
 export function openDialog({ title, body, actions = [], wide = false, onClose }) {
   const error = h('p', { class: 'rd-field-error', role: 'alert' });
@@ -33,8 +33,9 @@ export function openDialog({ title, body, actions = [], wide = false, onClose })
       buttons.length ? h('div', { class: 'rd-modal-foot' }, buttons) : null));
 
   function setBusy(busy) {
-    for (const b of buttons) b.disabled = busy;
+    buttons.forEach((b, i) => { b.disabled = busy || Boolean(actions[i].disabled?.()); });
   }
+  setBusy(false);
   let closed = false;
   function close() {
     if (closed) return;

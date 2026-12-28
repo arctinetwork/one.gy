@@ -201,12 +201,25 @@ func (s *Service) register() {
 
 	h("remote.list", unlocked(func(ctx context.Context, p json.RawMessage) (any, error) {
 		var in struct {
-			FolderID *int64 `json:"folder_id"`
+			FolderID    *int64 `json:"folder_id"`
+			Limit       *int   `json:"limit"`
+			Offset      int    `json:"offset"`
+			FoldersOnly bool   `json:"folders_only"`
 		}
 		if err := ipc.Params(p, &in); err != nil {
 			return nil, err
 		}
-		return s.tree.List(ctx, zeroIsRoot(in.FolderID))
+		limit := 0 // legacy clients must never mistake a partial response for the whole folder
+		if in.Limit != nil {
+			limit = *in.Limit
+			if limit < 1 || limit > 10000 {
+				return nil, validationFailed([]problem{{Code: "invalid", Field: "limit", Message: "limit must be between 1 and 10000"}})
+			}
+		}
+		if in.Offset < 0 || (in.Offset != 0 && limit == 0) {
+			return nil, validationFailed([]problem{{Code: "invalid", Field: "offset", Message: "offset must be nonnegative and requires a limit"}})
+		}
+		return s.tree.ListPage(ctx, zeroIsRoot(in.FolderID), in.Offset, limit, in.FoldersOnly)
 	}))
 	h("remote.createFolder", unlocked(func(ctx context.Context, p json.RawMessage) (any, error) {
 		in := struct {

@@ -610,9 +610,9 @@ func (c *countReader) Read(p []byte) (int, error) {
 
 // oneShot sends a file of at most one chunk as a single POST /upload.
 //
-// The encrypted data is streamed into a multipart body. Transport and
-// response-read ambiguity and a busy server are retried with the same
-// idempotency key and crypto metadata; each attempt recreates its stream.
+// The encrypted data is streamed into a multipart body. Each retry recreates
+// its stream with the same idempotency key and crypto metadata. Ambiguous
+// failures also require the server-issued guest identity.
 //
 // A failure inside the encryption (e.g. the source file shrank or grew
 // mid-read) must abort the whole upload, not finish a well-formed but short
@@ -634,31 +634,52 @@ func (u *guestUploader) oneShot(ctx context.Context, f *guestFile, bar *progress
 	if err != nil {
 		return nil, err
 	}
-	client := *u.http
-	if client.Jar, err = cookiejar.New(nil); err != nil {
-		return nil, fmt.Errorf("could not create upload cookie jar: %w", err)
+	result, err := u.sendUpload(ctx, f, crypt, bar)
+	if err != nil {
+		return nil, err
 	}
+	return newGuestLink(result, crypt.passphrase, time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339))
+}
+
+// A busy server explicitly refused this attempt, unlike a lost response.
+type uploadBusy int
+
+func (status uploadBusy) Error() string {
+	return fmt.Sprintf("upload failed: the server is busy (HTTP %d); try again later", status)
+}
+
+func (u *guestUploader) sendUpload(ctx context.Context, f *guestFile, crypt *uploadCrypto, bar *progress) (uploadResponse, error) {
+	client := *u.http
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return uploadResponse{}, fmt.Errorf("could not create upload cookie jar: %w", err)
+	}
+	client.Jar = jar
 	const maxUploadAttempts = 5
+	var ambiguous error
 	for attempt := 1; ; attempt++ {
 		sent := func(n int64) { bar.set("Uploading", min(n, f.info.Size())) }
 		result, wait, retryErr, err := sendUploadAttempt(ctx, &client, f.path, f.info, attempt, crypt, sent)
-		if err != nil {
-			return nil, err
-		}
-		if retryErr == nil {
-			return newGuestLink(result, crypt.passphrase, time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339))
+		if err != nil || retryErr == nil {
+			return result, err
 		}
 		if attempt == maxUploadAttempts || ctx.Err() != nil {
-			return nil, retryErr
+			return result, retryErr
+		}
+		if _, busy := retryErr.(uploadBusy); !busy {
+			ambiguous = retryErr
 		}
 		wait = min(max(wait, oneShotRetryWait<<(attempt-1)), 2*time.Minute)
 		bar.wait(fmt.Sprintf("Connection problem or busy server; trying again in %s", wait.Round(time.Second)))
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return result, ctx.Err()
 		case <-time.After(wait):
 		}
 		bar.wait("")
+		if ambiguous != nil && !hasUploadIdentity(jar) {
+			return result, fmt.Errorf("%w; not retrying without a guest identity", ambiguous)
+		}
 	}
 }
 
@@ -724,6 +745,21 @@ func (c *uploadCrypto) fields() map[string]string {
 		"name_nonce":         e2ee.EncodeBase64(c.nameNonce),
 		"stored_extension":   c.storedExtension,
 	}
+}
+
+// The server scopes upload_id to the owner. Without a server-issued
+// cookie valid for /upload, replay would create a second guest upload.
+func hasUploadIdentity(jar http.CookieJar) bool {
+	u, err := url.Parse(baseURL() + "/upload")
+	if err != nil {
+		return false
+	}
+	for _, c := range jar.Cookies(u) {
+		if c.Value != "" && (c.Name == "onegy_manager" || c.Name == "session") {
+			return true
+		}
+	}
+	return false
 }
 
 // sendUploadAttempt streams one upload attempt. err is final; retryErr is an
@@ -794,7 +830,7 @@ func sendUploadAttempt(ctx context.Context, client *http.Client, filePath string
 		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
 			wait = time.Duration(s) * time.Second
 		}
-		return result, wait, fmt.Errorf("upload failed: the server is busy (HTTP %d); try again later", resp.StatusCode), nil
+		return result, wait, uploadBusy(resp.StatusCode), nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		var errResp uploadResponse
@@ -808,6 +844,10 @@ func sendUploadAttempt(ctx context.Context, client *http.Client, filePath string
 		return result, 0, nil, fmt.Errorf("server returned HTTP 200 but its response was invalid: %w; the upload may have completed (upload ID %s)", err, crypt.uploadID)
 	}
 	return result, 0, nil, nil
+}
+
+func sameUploadSource(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // writeUploadBody encrypts the source into the multipart body (file part
@@ -828,7 +868,7 @@ func writeUploadBody(writer *multipart.Writer, filePath string, info os.FileInfo
 	if !st.Mode().IsRegular() {
 		return uploadStreamResult{fmt.Errorf("not a regular file: %s", filePath), true}
 	}
-	if !os.SameFile(info, st) || st.Size() != info.Size() || !st.ModTime().Equal(info.ModTime()) {
+	if !sameUploadSource(info, st) {
 		return uploadStreamResult{fmt.Errorf("source file changed before upload attempt %d; upload aborted", attempt), true}
 	}
 
@@ -841,9 +881,23 @@ func writeUploadBody(writer *multipart.Writer, filePath string, info os.FileInfo
 		return uploadStreamResult{fmt.Errorf("encryption failed: %w", err), trackedPart.writeErr == nil}
 	}
 
+	// Check both the open inode and its name before WriteField closes the
+	// file part. Equal-length edits and atomic replacements evade byte counts.
+	after, err := in.Stat()
+	if err != nil {
+		return uploadStreamResult{fmt.Errorf("could not recheck open file: %w", err), true}
+	}
+	current, err := os.Stat(filePath)
+	if err != nil {
+		return uploadStreamResult{fmt.Errorf("could not recheck source file: %w", err), true}
+	}
+	if !sameUploadSource(st, after) || !sameUploadSource(st, current) {
+		return uploadStreamResult{fmt.Errorf("source file changed during upload attempt %d; upload aborted", attempt), true}
+	}
+
 	fields := crypt.fields()
 	fields["e2e"], fields["is_temp"] = "true", "true"
-	fields["upload_id"], fields["user_id"] = crypt.uploadID, crypt.uploadID
+	fields["upload_id"] = crypt.uploadID
 	for name, value := range fields {
 		if err := writer.WriteField(name, value); err != nil {
 			return uploadStreamResult{err: fmt.Errorf("could not write form field %s: %w", name, err)}

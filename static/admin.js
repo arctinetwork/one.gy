@@ -184,27 +184,27 @@
       function tile (label, val, sub) { return '<div class="adm-tile"><div class="adm-tile-label">' + esc(label) + '</div><div class="adm-tile-val">' + esc(val) + '</div>' + (sub ? '<div class="adm-tile-sub">' + esc(sub) + '</div>' : '') + '</div>' }
       var tiles = '<div class="adm-tiles">' +
         tile('Users', num(o.total_users), num(o.admin_users) + ' admin · ' + num(o.regular_users) + ' regular') +
-        tile('Files', num(o.total_files), num(o.registered_files) + ' stored · ' + num(o.temp_files) + ' temp') +
+        tile('Active files', num(o.total_files), num(o.registered_files) + ' stored · ' + num(o.temp_files) + ' temp') +
         tile('Folders', num(o.total_folders), 'Across all accounts') +
-        tile('Downloads', num(o.total_downloads), plural(o.unique_visitors, 'unique visitor')) +
+        tile('File downloads', num(o.total_downloads), plural(o.unique_visitors, 'temp upload session')) +
         '</div>'
       var diskPct = st.disk_percent || 0
       var storage = card('Storage',
         '<div class="adm-gauge"><b>' + esc(diskPct) + '%</b><span>of disk used · ' + esc(st.disk_free_gb || 0) + ' GB free of ' + esc(st.disk_total_gb || 0) + ' GB</span></div>' +
         '<div class="adm-meter"><div class="adm-meter-fill' + (diskPct >= 90 ? ' is-bad' : diskPct >= 75 ? ' is-warn' : '') + '" style="width:' + diskPct + '%"></div></div>' +
-        kvs([['Stored files', esc(st.total_file_size_gb || 0) + ' GB'], ['Temp payload', esc(st.temp_file_size_gb || 0) + ' GB']]),
+        kvs([['Active file payload', esc(st.total_file_size_gb || 0) + ' GB'], ['Of which temp', esc(st.temp_file_size_gb || 0) + ' GB']]),
         { extra: '<span class="adm-meta">' + esc(st.app_used_gb || 0) + ' GB tracked</span>' })
       var repl = card('Replication',
         kvs([
           ['Nodes', num(ro.nodes) + ' · ' + num(ro.online_nodes) + ' online'],
-          ['Pending items', num(ro.pending_items)],
-          ['Errored items', num(ro.error_items)],
+          ['Pending items', ro.status_unavailable ? 'n/a' : num(ro.pending_items)],
+          ['Errored items', ro.status_unavailable ? 'n/a' : num(ro.error_items)],
           ['Speed', esc(sentence(rc.speed || 'None'))],
           ['Source', esc(sentence(String(rc.source || 'None').replace(/_/g, ' ')))],
           ['Workers', esc(rc.workers || 'None')],
           ['Checksum verify', rc.checksum ? 'On' : 'Off']
         ]),
-        { extra: pill(ro.fully_synced ? 'In sync' : 'Work pending', ro.fully_synced ? 'good' : 'warn', true),
+        { extra: ro.status_unavailable ? pill('Unavailable', 'warn', true) : pill(ro.fully_synced ? 'In sync' : 'Work pending', ro.fully_synced ? 'good' : 'warn', true),
           foot: '<button class="rd-btn rd-btn-sm rd-btn-ghost" data-goto="storage">Open storage</button>' })
       paint(head('Overview', 'Accounts, content and storage health at a glance.') +
         '<div class="adm-stack">' + tiles + '<div class="adm-grid2">' + storage + repl + '</div></div>')
@@ -396,13 +396,16 @@
       if (!isCurrentRender('notifications', epoch)) return
       var arr = Array.isArray(d) ? d : (d.notifications || [])
       var rows = arr.map(function (n) {
-        return '<li class="adm-notif' + (n.is_active ? '' : ' is-off') + '"><span class="adm-notif-swatch" style="background:' + esc(n.bg_color || 'var(--accent)') + '" aria-hidden="true"></span>' +
-          '<div class="adm-notif-main"><div class="adm-notif-title"><b>' + esc(n.title || 'Banner') + '</b>' + (n.is_active ? pill('Active', 'good', true) : pill('Off')) + '</div>' +
+        var expiry = n.expires_at ? new Date(n.expires_at) : null
+        var expired = expiry && expiry.getTime() <= Date.now()
+        var status = expired ? pill('Expired') : (n.is_active ? pill('Active', 'good', true) : pill('Off'))
+        return '<li class="adm-notif' + (n.is_active && !expired ? '' : ' is-off') + '"><span class="adm-notif-swatch" style="background:' + esc(n.bg_color || 'var(--accent)') + '" aria-hidden="true"></span>' +
+          '<div class="adm-notif-main"><div class="adm-notif-title"><b>' + esc(n.title || 'Banner') + '</b>' + status + '</div>' +
           '<p class="adm-notif-msg">' + esc(n.message || '') + '</p>' +
           '<div class="adm-notif-meta">' + esc(triggerLabel(n.display_trigger)) +
           (n.auto_dismiss && n.dismiss_seconds ? ' · auto-dismiss after ' + n.dismiss_seconds + ' s' : '') +
-          (n.expires_at ? ' · expires ' + esc(fmtDate(n.expires_at)) : '') + '</div></div>' +
-          '<div class="adm-notif-actions"><button class="rd-btn rd-btn-sm rd-btn-ghost" data-notif-toggle="' + n.id + '">' + (n.is_active ? 'Disable' : 'Enable') + '</button>' +
+          (expiry ? (expired ? ' · expired ' : ' · expires ') + esc(expiry.toLocaleString()) : '') + '</div></div>' +
+          '<div class="adm-notif-actions">' + (expired ? '' : '<button class="rd-btn rd-btn-sm rd-btn-ghost" data-notif-toggle="' + n.id + '">' + (n.is_active ? 'Disable' : 'Enable') + '</button>') +
           iconBtn('data-notif-del="' + n.id + '"', 'Delete banner') + '</div></li>'
       }).join('')
       var form = card('New banner',
@@ -423,7 +426,8 @@
         { sub: 'Banners overlay the full nav bar on every page.', foot: '<button class="rd-btn rd-btn-primary" id="admNotifCreate">Create banner</button>' })
       var help = '<div class="rd-callout">' + I.info + '<div><b>Always show until dismissed</b> stays until ×, then never again. ' +
         '<b>Once per login session</b> stays until ×, then comes back on the next login. ' +
-        'Register and first-login banners show in that window until ×, then never again.</div></div>'
+        'Register and first-login banners show in that window until ×, then never again. ' +
+        'Auto-dismiss hides a banner only on the current page.</div></div>'
       var list = card('Banners', rows ? '<ul class="adm-notif-list">' + rows + '</ul>' : emptyState(I.bell, 'No banners yet', 'Banners you create show up here.'),
         { flush: true, extra: '<span class="adm-meta">' + plural(arr.length, 'banner') + '</span>' })
       paint(head('Notifications', 'Announcement banners for everyone who visits the site.') + '<div class="adm-stack">' + form + help + list + '</div>')
@@ -516,7 +520,7 @@
 
   // ---- Storage -------------------------------------------------------------
   var SPEEDS = null, SOURCES = null, WORKERS = null, HEALTH = null
-  var TYPE_LABEL = { local: 'Local disk', ssh: 'SSH', s3: 'S3' }
+  var TYPE_LABEL = { local: 'Local disk', disk: 'Local Disk', ssh: 'SSH', s3: 'S3' }
 
   function nodeState (n) {
     if (n.is_enabled === false) return 'disabled'
@@ -767,12 +771,14 @@
     return cfg('path', 'Path', 'placeholder="Absolute path on this host"', true)
   }
 
-  function purgeCard () {
+  function purgeCard (nodes) {
+    var localEnabled = nodes.some(function (n) { return n.node_type === 'local' && n.is_enabled })
     return card('Local disk reclaim',
       '<div id="admPurgeStatus" class="adm-st-purge"><span class="adm-meta">Idle</span></div>' +
-      '<p class="adm-note">Removes local payloads that are already synced to at least one remote node. ' +
-      'Anything without a verified remote copy is skipped.</p>',
-      { extra: '<button class="rd-btn rd-btn-sm rd-btn-ghost" id="admPurgeLocal">Purge local copies</button>' })
+      '<p class="adm-note">' + (localEnabled
+        ? 'Local disk is an enabled replica. Reclaim is only available in relay/cache mode.'
+        : 'Removes local copies only after verifying at least two remote replicas.') + '</p>',
+      { extra: '<button class="rd-btn rd-btn-sm rd-btn-ghost" id="admPurgeLocal"' + (localEnabled ? ' disabled' : '') + '>Purge local copies</button>' })
   }
 
   function diskMarkup (d) {
@@ -832,7 +838,7 @@
           (cards || emptyState(I.db, 'No storage nodes configured', 'Using local storage. Add a node below to start replicating.')) +
         '</div></div>' +
         '<div>' + sectionHead('Fleet health') + '<div class="adm-grid2">' + residencyCard(st) + replicationCard(st) + '</div></div>' +
-        '<div>' + sectionHead('Operations') + '<div class="adm-grid2">' + tuningCard() + purgeCard() + '</div></div>' +
+        '<div>' + sectionHead('Operations') + '<div class="adm-grid2">' + tuningCard() + purgeCard(nodes) + '</div></div>' +
         addNodeCard() + '</div>')
       var fields = $('admNodeFields')
       if (fields) fields.innerHTML = nodeFields('local')
@@ -952,9 +958,9 @@
       function val (v) { return v == null ? 'n/a' : (typeof v === 'number' ? num(v) : esc(v)) }
       var groups = [
         ['Accounts', [['Total users', o.total_users], ['Admin users', o.admin_users], ['Regular users', o.regular_users]]],
-        ['Content', [['Total files', o.total_files], ['Registered files', o.registered_files], ['Temp files', o.temp_files], ['Total folders', o.total_folders]]],
-        ['Traffic', [['Total downloads', o.total_downloads], ['Unique visitors', o.unique_visitors]]],
-        ['Disk', [['App storage', (st.app_used_gb || 0) + ' GB'], ['Stored files', (st.total_file_size_gb || 0) + ' GB'], ['Disk used', (st.disk_percent || 0) + '%'], ['Disk free', (st.disk_free_gb || 0) + ' GB']]]
+        ['Content', [['Active files', o.total_files], ['Registered files', o.registered_files], ['Temp files', o.temp_files], ['Active folders', o.total_folders]]],
+        ['Traffic', [['Completed file downloads', o.total_downloads], ['Temp upload sessions', o.unique_visitors]]],
+        ['Disk', [['App storage', (st.app_used_gb || 0) + ' GB'], ['Active file payload', (st.total_file_size_gb || 0) + ' GB'], ['Disk used', (st.disk_percent || 0) + '%'], ['Disk free', (st.disk_free_gb || 0) + ' GB']]]
       ]
       var types = det.file_types || []
       var max = types.reduce(function (m, t) { return Math.max(m, Number(t.count) || 0) }, 0) || 1
@@ -963,7 +969,7 @@
           '<div class="adm-meter is-dist"><div class="adm-meter-fill" style="width:' + Math.round((Number(t.count) || 0) / max * 100) + '%"></div></div><b>' + num(t.count) + '</b></div>'
       }).join('')
       var snap = d.history && d.history.latest_snapshot_at
-      paint(head('Statistics', snap ? 'Snapshot ' + esc(fmtDate(snap, true)) + ' UTC' : 'Live totals across the service.') +
+      paint(head('Statistics', snap ? 'Live totals · Last snapshot ' + esc(fmtDate(snap, true)) + ' UTC' : 'Live totals across the service.') +
         '<div class="adm-stack"><div class="adm-grid2 is-4">' +
         groups.map(function (g) { return card(g[0], kvs(g[1].map(function (p) { return [p[0], val(p[1])] }))) }).join('') +
         '</div><div class="adm-grid2">' +
@@ -1318,7 +1324,7 @@
         return
       }
       if (t.closest('#admPurgeLocal')) {
-        confirmThen('Purge local copies that are already mirrored to a remote node?', function () {
+        confirmThen('Purge local copies with at least two verified remote replicas?', function () {
           jsend('POST', '/admin/api/storage/purge-local', {})
             .then(function () { toast('Purge started', 'success'); pollPurge(false, epoch) })
             .catch(function (err) { failToast(err, 'Could not start purge') })
@@ -1439,8 +1445,11 @@
       auto_dismiss: $('admNotifAuto').checked
     }
     if (body.auto_dismiss) body.dismiss_seconds = parseInt($('admNotifSeconds').value, 10) || 10
-    var exp = $('admNotifExpires').value
-    if (exp) body.expires_at = new Date(exp).toISOString()
+    var exp = $('admNotifExpires')
+    if (!exp.validity.valid || (exp.value && !(Date.parse(exp.value) > Date.now()))) {
+      toast('CHOOSE A VALID FUTURE EXPIRY', 'error'); return
+    }
+    if (exp.value) body.expires_at = new Date(exp.value).toISOString()
     jsend('POST', '/admin/api/notifications', body)
       .then(function () { toast('Banner created', 'success'); refreshTab('notifications', epoch) })
       .catch(function (e) { failToast(e, 'Could not create banner') })

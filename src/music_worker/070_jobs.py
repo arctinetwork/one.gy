@@ -6,6 +6,17 @@ RETRY_DELAYS = (3600, 6 * 3600, 86400, 7 * 86400, 7 * 86400, 7 * 86400, 7 * 8640
 RETRY_LATER = 30 * 86400
 LEASE_SECONDS = 15 * 60
 OPEN_STATES = ('ready', 'leased')
+# A process incarnation, not hostname/PID (both can be reused). Each claim
+# adds a fresh suffix so even two threads here cannot finish each other's job.
+_LEASE_PREFIX = secrets.token_hex(16) + ':'
+
+
+def _lock_jobs(query, skip_locked=False):
+    """Start a read/modify/write transaction; SQLite ignores FOR UPDATE."""
+    if db.engine.dialect.name == 'sqlite':
+        db.session.execute(db.text('BEGIN IMMEDIATE'))
+        return query
+    return query.with_for_update(skip_locked=skip_locked)
 
 
 def retry_delay(attempts):
@@ -19,17 +30,18 @@ REVIVABLE = ('blocked', 'unwanted')
 
 def jobs_upsert(rows):
     """Queue wanted songs. rows: dicts with dedupe_key, norm_key, artist_dz,
-    src_dz (optional), payload, bucket, priority. A finished key keeps its state;
-    an open job takes the new score; a job skipped because it was blocked or no
+    src_dz (optional), payload, bucket, priority. A playable finished key keeps its state;
+    a ready job takes the new score; a job skipped because it was blocked or no
     longer wanted is queued again. A user request (bucket 0) keeps its bucket and
     score when discovery finds it again. Returns how many were new or revived."""
     if not rows:
         return 0
     with app.app_context():
         existing = {}
-        keys = [r['dedupe_key'] for r in rows]
+        keys = sorted({r['dedupe_key'] for r in rows})
+        locked = _lock_jobs(MusicJob.query)
         for start in range(0, len(keys), 500):
-            for job in MusicJob.query.filter(MusicJob.dedupe_key.in_(keys[start:start + 500])).all():
+            for job in locked.filter(MusicJob.dedupe_key.in_(keys[start:start + 500])).all():
                 existing[job.dedupe_key] = job
         created = 0
         t = now()
@@ -45,9 +57,13 @@ def jobs_upsert(rows):
                 created += 1
                 continue
             revive = job.state == 'skipped' and job.error_code in REVIVABLE
-            if not revive and job.state not in OPEN_STATES:
+            if job.state in ('done', 'duplicate') and not _lib_audio(job.song_id):
+                # Reuse the unique job only when the song is wanted again.
+                revive = True
+                job.song_id, job.attempts, job.error_detail = None, 0, None
+            if not revive and job.state != 'ready':
                 continue
-            if job.bucket == 0 and row['bucket'] != 0:
+            if job.bucket == 0 and (row['bucket'] != 0 or job.priority >= row['priority']):
                 if revive:
                     job.state, job.error_code, job.run_after, job.updated_at = 'ready', None, None, t
                     created += 1
@@ -88,17 +104,18 @@ def jobs_of_source(src_dz):
 
 
 def jobs_refresh(updates, cfg, weights):
-    """Re-score open jobs a scan found again (user requests, bucket 0, keep
+    """Re-score ready jobs a scan found again (user requests, bucket 0, keep
     theirs). updates: {job id: scoring fields (merge_score)}. weights: {deezer
     id: artist weight}."""
     if not updates:
         return
     today = now().strftime('%Y-%m-%d')
     with app.app_context():
-        ids = list(updates)
+        ids = sorted(updates)
+        locked = _lock_jobs(MusicJob.query)
         for start in range(0, len(ids), 500):
-            for job in MusicJob.query.filter(MusicJob.id.in_(ids[start:start + 500]), MusicJob.state.in_(OPEN_STATES),
-                                             MusicJob.bucket > 0):
+            for job in locked.filter(MusicJob.id.in_(ids[start:start + 500]), MusicJob.state == 'ready',
+                                     MusicJob.bucket > 0):
                 payload = merge_score(json.loads(job.payload), updates[job.id], cfg)
                 job.payload = json.dumps(payload)
                 job.bucket, job.priority = job_score(payload, weights.get(job.src_dz or job.artist_dz, 1.0), cfg, today)
@@ -124,93 +141,114 @@ def jobs_skip(job_ids, code, requests=False):
     return n
 
 
-def jobs_lease(limit=1, requests_only=False):
-    """Lease up to `limit` ready acquire jobs, highest score first; only user
-    requests (bucket 0) with requests_only."""
+def jobs_lease(limit=1, requests_only=False, dedupe_key=None):
+    """Lease ready acquire jobs in priority order. Explicit CLI acquisition
+    bypasses the retry delay only for the requested key, never a live lease."""
     with app.app_context():
-        t = now()
-        query = MusicJob.query.filter(
-            MusicJob.state == 'ready', MusicJob.kind == 'acquire',
-            db.or_(MusicJob.run_after.is_(None), MusicJob.run_after <= t),
-        )
+        query = MusicJob.query.filter_by(state='ready', kind='acquire')
+        if dedupe_key is None:
+            query = query.filter(db.or_(MusicJob.run_after.is_(None), MusicJob.run_after <= now()))
+        else:
+            query = query.filter_by(dedupe_key=dedupe_key)
         if requests_only:
             query = query.filter(MusicJob.bucket == 0)
         query = query.order_by(MusicJob.priority.desc(), MusicJob.id.desc()).limit(limit)  # id desc: ix_music_job_lease serves the order
-        if db.engine.dialect.name in ('mysql', 'mariadb'):
-            query = query.with_for_update(skip_locked=True)
+        jobs = _lock_jobs(query, skip_locked=True).all()
+        if STOP.is_set():
+            return []
         leased = []
-        for job in query.all():
+        t = now()
+        for job in jobs:
             job.state = 'leased'
-            job.lease_owner = WORKER_ID
+            job.lease_owner = _LEASE_PREFIX + secrets.token_hex(16)
             job.lease_expires = t + timedelta(seconds=LEASE_SECONDS)
             job.updated_at = t
-            leased.append({'id': job.id, 'bucket': job.bucket, 'attempts': job.attempts,
-                           'payload': json.loads(job.payload)})
+            leased.append({'id': job.id, 'lease_owner': job.lease_owner, 'bucket': job.bucket,
+                           'attempts': job.attempts, 'payload': json.loads(job.payload)})
         db.session.commit()
         return leased
 
 
-def _job_update(job_id, **fields):
-    """Write a leased job's result, only while this worker still holds the lease:
-    a result that comes back after the lease expired is logged and dropped."""
-    values = {getattr(MusicJob, key): value for key, value in fields.items()}
-    values.update({MusicJob.lease_owner: None, MusicJob.lease_expires: None, MusicJob.updated_at: now()})
+def _locked_lease(job):
+    """Fence the claim until transaction end. Check expiry *after* any lock wait."""
+    owner = job.get('lease_owner')
+    if not owner or not owner.startswith(_LEASE_PREFIX):
+        return None
+    row = _lock_jobs(MusicJob.query.filter_by(id=job['id'], state='leased', lease_owner=owner)).first()
+    if not row or not row.lease_expires or row.lease_expires.replace(tzinfo=timezone.utc) <= now():
+        log(f'job {job["id"]}: lease lost; dropped')
+        return None
+    return row
+
+
+def _job_update(job, **fields):
+    """Write a result only while the original claim is still live."""
     with app.app_context():
-        n = MusicJob.query.filter(MusicJob.id == job_id, MusicJob.state == 'leased',
-                                  MusicJob.lease_owner == WORKER_ID).update(values, synchronize_session=False)
+        row = _locked_lease(job)
+        if row is None:
+            return False
+        # Only the deny list belongs to this attempt. A user may have promoted
+        # the job, adding request metadata, while the worker held the lease.
+        payload = fields.pop('payload', None)
+        if payload is not None and 'deny' in payload:
+            current = json.loads(row.payload)
+            current['deny'] = payload['deny']
+            row.payload = json.dumps(current)
+        for key, value in fields.items():
+            setattr(row, key, value)
+        row.lease_owner, row.lease_expires, row.updated_at = None, None, now()
         db.session.commit()
-    if not n:
-        log(f'job {job_id}: lease lost; result dropped ({fields.get("state")} {fields.get("error_code") or ""})')
-    return n
+        return True
 
 
-def job_renew(job_id):
-    """Extend this worker's lease on a job; False when the lease was lost."""
+def job_renew(job):
+    """Extend the original claim; never revive an expired lease."""
     with app.app_context():
-        n = MusicJob.query.filter(MusicJob.id == job_id, MusicJob.state == 'leased',
-                                  MusicJob.lease_owner == WORKER_ID).update(
-            {MusicJob.lease_expires: now() + timedelta(seconds=LEASE_SECONDS)}, synchronize_session=False)
+        row = _locked_lease(job)
+        if row is None:
+            return False
+        row.lease_expires = now() + timedelta(seconds=LEASE_SECONDS)
         db.session.commit()
-    if not n:
-        log(f'job {job_id}: lease lost; dropped')
-    return bool(n)
+        return True
 
 
-def job_finish(job_id, state, song_id=None, code=None, detail=None):
+def job_finish(job, state, song_id=None, code=None, detail=None):
     """Close a job: done (published), duplicate (already held) or skipped."""
-    _job_update(job_id, state=state, song_id=song_id, error_code=code, error_detail=detail)
+    return _job_update(job, state=state, song_id=song_id, error_code=code, error_detail=detail)
 
 
-def job_retry(job_id, attempts, code, detail='', payload=None):
+def job_retry(job, code, detail='', payload=None):
     """Failed attempt: back to ready after the retry delay."""
-    fields = dict(state='ready', attempts=attempts + 1, error_code=code, error_detail=str(detail)[:500],
-                  run_after=now() + timedelta(seconds=retry_delay(attempts + 1)))
-    if payload is not None:
-        fields['payload'] = json.dumps(payload)
-    _job_update(job_id, **fields)
+    attempts = job['attempts'] + 1
+    return _job_update(job, state='ready', attempts=attempts, error_code=code, error_detail=str(detail)[:500],
+                       run_after=now() + timedelta(seconds=retry_delay(attempts)), payload=payload)
 
 
-def job_park(job_id, until_ts, code='rate_limited'):
+def job_park(job, until_ts, code='rate_limited'):
     """A source is backing off: back to ready after it, without counting an attempt."""
     # Long waits get jitter so parked jobs do not all wake at once.
     jitter = random.randint(0, 120) if until_ts - time.time() > 60 else 0
-    _job_update(job_id, state='ready', error_code=code,
-                run_after=datetime.fromtimestamp(until_ts, timezone.utc) + timedelta(seconds=jitter))
+    return _job_update(job, state='ready', error_code=code,
+                       run_after=datetime.fromtimestamp(until_ts, timezone.utc) + timedelta(seconds=jitter))
 
 
 def jobs_reap():
     """Return leases that outlived their holder."""
     with app.app_context():
-        n = MusicJob.query.filter(MusicJob.state == 'leased', MusicJob.lease_expires < now()).update(
+        n = MusicJob.query.filter(MusicJob.state == 'leased', db.or_(MusicJob.lease_expires.is_(None),
+                                                                      MusicJob.lease_expires <= now())).update(
             {MusicJob.state: 'ready', MusicJob.error_code: 'lease_expired',
              MusicJob.lease_owner: None, MusicJob.lease_expires: None}, synchronize_session=False)
         db.session.commit()
         return n
 
 
-def jobs_release_mine():
+def jobs_release_mine(job=None):
     with app.app_context():
-        MusicJob.query.filter(MusicJob.state == 'leased', MusicJob.lease_owner == WORKER_ID).update(
+        query = MusicJob.query.filter(MusicJob.state == 'leased', MusicJob.lease_owner.startswith(_LEASE_PREFIX))
+        if job is not None:
+            query = query.filter_by(id=job['id'], lease_owner=job['lease_owner'])
+        query.update(
             {MusicJob.state: 'ready', MusicJob.lease_owner: None, MusicJob.lease_expires: None},
             synchronize_session=False)
         db.session.commit()

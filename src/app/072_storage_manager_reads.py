@@ -104,6 +104,16 @@ class _StorageManagerReads:
             return False
         if isinstance(backend, _S3Backend):
             remote_checksum = remote_info['checksum']  # same HEAD as the size
+            # Only live safety checks need a download. Keep ordinary stat/scrub
+            # metadata-only and never compare a multipart digest to a file hash.
+            if (remote_info.get('composite') and remote_info['size'] is not None
+                    and context in ('LOCAL PURGE', 'NODE REMOVAL SAFETY CHECK')):
+                try:
+                    remote_checksum = backend.stream_payload_checksum(
+                        category, disk_id, remote_info['size'], remote_info.get('etag'))
+                except Exception as e:
+                    print(f'[STORAGE] Skipping {context} for {category}/{disk_id}: S3 verification GET failed: {e}')
+                    return False
         else:
             remote_checksum = self._remote_checksum_hex(backend, category, disk_id)
         if not remote_checksum:
@@ -918,37 +928,12 @@ class _StorageManagerReads:
         return None
 
     def _tracked_note_checksum_hex(self, note_id, exclude_node_id=None, allow_local=True):
-        # AUDIT FIX P0-1: DB content_checksum is authoritative; a verified
-        # sibling replica is the next-best source. The local on-disk note is the
-        # last resort so a corrupt local copy cannot define the expected value.
         note_obj = db.session.get(Note, note_id)
-        if note_obj and note_obj.content_checksum:
-            return note_obj.content_checksum
-        try:
-            sibling_query = NoteReplica.query.filter(
-                NoteReplica.note_id == note_id,
-                NoteReplica.status == 'synced',
-                NoteReplica.checksum.isnot(None),
-                # AUDIT FIX (verified vs. merely recorded): see _tracked_file_checksum_hex.
-                NoteReplica.checksum_verified.isnot(False),
-            )
-            if exclude_node_id is not None:
-                sibling_query = sibling_query.filter(NoteReplica.node_id != exclude_node_id)
-            sibling = sibling_query.order_by(NoteReplica.verified_at.desc(), NoteReplica.id.desc()).first()
-            if sibling and sibling.checksum:
-                return sibling.checksum
-        except Exception:
-            pass
-        if not allow_local:
+        if not note_obj:
             return None
-        try:
-            if self._local_backend and self._local_backend.exists('notes', note_id):
-                local_path = self._local_backend.get_path('notes', note_id)
-                if local_path and os.path.isfile(local_path):
-                    return self._sha256_file(local_path)
-        except Exception:
-            pass
-        return None
+        if note_obj.content_checksum:
+            return note_obj.content_checksum
+        return self._current_note_sibling_checksum(note_obj, exclude_node_id)
 
     def _thumbnail_checksum_hex(self, file_id, thumb_type):
         """Return SHA-256 of the local thumbnail file, or None if not present.

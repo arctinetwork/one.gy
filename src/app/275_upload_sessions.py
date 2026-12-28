@@ -129,8 +129,9 @@ def _upload_built_bytes(row):
 
 
 def _upload_disk_error(needed, guest=False, writing_id=None):
-    """507 when needed bytes (for a session: its parts plus the finished file built
-    next to them) do not fit besides what the open sessions still have to write.
+    """507 when needed bytes do not fit besides open sessions' remaining writes.
+    Creates keep the assembled payload while publishing a verified local copy;
+    replacements move it to the staging name instead.
     guest: for a guest. writing_id: a guest session admitted earlier wants to write
     needed bytes now; besides accounts only guest files being built go first.
     shortcut: guest parts in flight (64 MiB per request thread) are not counted;
@@ -139,8 +140,9 @@ def _upload_disk_error(needed, guest=False, writing_id=None):
     for model in (SyncUploadSession, UploadSession):
         for row in _open_upload_sessions(model):
             received = sum(size for _sha, size in (_sync_parts(row) or {}).values())
-            claim = (int(row.cipher_size) - received + _upload_stored_size(row.mode, row.cipher_size)
-                     - _upload_built_bytes(row))
+            stored = _upload_stored_size(row.mode, row.cipher_size)
+            copies = 1 if model is SyncUploadSession and row.replace_file_id else 2
+            claim = int(row.cipher_size) - received + copies * stored - _upload_built_bytes(row)
             if row.user_id is None:
                 if writing_id is not None:
                     if row.id == writing_id or not row.building or not _upload_key_held(_upload_session_scope(row)):
@@ -793,7 +795,7 @@ def _upload_admit(user, mode, plain_size, cipher_size, row=None):
         disk_lock = _acquire_upload_disk_lock()
         if disk_lock is None:
             return _sync_busy()
-        error = _upload_disk_error(cipher_size + stored, guest=user is None)
+        error = _upload_disk_error(cipher_size + 2 * stored, guest=user is None)
         if error:
             return error
         if row is not None:
@@ -1069,7 +1071,7 @@ def _upload_finalize(session_id, thumb_part, thumb_nonce):
             if disk_lock is None:
                 return _sync_busy()
             _upload_remove_built_payload(session_id)  # left by a killed worker
-            error = _upload_disk_error(stored, writing_id=session_id)
+            error = _upload_disk_error(2 * stored, writing_id=session_id)
             if error:
                 return error
             row = _upload_row(session_id)

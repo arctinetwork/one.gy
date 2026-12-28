@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>gy.one.photos</string>
+<key>CFBundleName</key><string>One Storage Photos</string>
+<key>CFBundleDisplayName</key><string>One Storage Photos</string>
+<key>CFBundleExecutable</key><string>OneStoragePhotos</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>LSUIElement</key><true/>
+<key>LSMultipleInstancesProhibited</key><true/>
+<key>NSPhotoLibraryUsageDescription</key><string>Read original photos and videos from the System Photo Library, including iCloud Photos, and encrypt them for your One Storage archive.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Connect to your private One Storage server over Tailscale.</string>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+</dict></plist>

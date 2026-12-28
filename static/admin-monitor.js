@@ -94,7 +94,11 @@
   function enabledNodes (st) { return st.nodes.filter(function (n) { return n.enabled }) }
   // Same lateness rules as _monitor_issues: scheduler past the heartbeat
   // threshold, other jobs past 3 intervals + 2 min.
-  function jobLimit (job, j, thresholds) { return job === 'scheduler' ? thresholds.heartbeat : 3 * j.interval + 120 }
+  function jobLimit (job, j, thresholds) {
+    if (job === 'scheduler') return thresholds.heartbeat
+    if (job === 'cleanup') return thresholds.cleanup
+    return 3 * j.interval + 120
+  }
 
   // ---- Building blocks ------------------------------------------------------------
   // Compact dashboard panel. o: { note (after the title), meta (html, right), tip (hover text), cls, flush }
@@ -367,8 +371,11 @@
   // "no data / not applicable". Problems come from the server's issues.
   var SUMMARY = {
     durability: function (st) {
-      if (!st.multi_node) return { value: 'One node', detail: 'Only one storage node is enabled, so every payload has one copy', tone: 'idle' }
       var zero = st.zero_copy.file + st.zero_copy.note, one = st.single_copy.file + st.single_copy.note
+      if (!st.multi_node) return {
+        value: zero ? H.num(zero) + ' with no copy' : enabledNodes(st).length ? 'One node' : 'No enabled nodes',
+        detail: H.num(one) + ' with one synced copy', tone: zero ? 'bad' : 'idle'
+      }
       return {
         value: zero || one ? H.num(zero + one) + ' at risk' : 'All replicated',
         detail: plural(st.payloads.file, 'file') + ' and ' + plural(st.payloads.note, 'note') + ' on 2+ nodes' + (zero || one ? ', except ' + H.num(zero + one) : '')
@@ -396,7 +403,7 @@
     },
     jobs: function (st, now, thresholds) {
       var j = st.jobs
-      var late = ['scheduler', 'health_check', 'integrity_scrub'].filter(function (k) {
+      var late = ['scheduler', 'health_check', 'integrity_scrub', 'cleanup'].filter(function (k) {
         return (k === 'scheduler' || j[k].interval > 0) && (!j[k].last || now - j[k].last > jobLimit(k, j[k], thresholds))
       })
       return {
@@ -620,11 +627,10 @@
       return '<div class="mon-block"><div class="mon-row"><span>' + H.esc(label) + '</span><b>' + H.num(total) + '</b></div>' +
         stackBar([{ label: '2+ copies', value: multi, color: TONE.good }, { label: '1 copy', value: single, color: TONE.warn }, { label: 'No copy', value: zero, color: TONE.bad }], total) + '</div>'
     }
-    var body = st.multi_node
-      ? row('Files', st.payloads.file, st.single_copy.file, st.zero_copy.file) + row('Notes', st.payloads.note, st.single_copy.note, st.zero_copy.note) +
-        '<p class="mon-sub">' + (st.single_copy.thumbnail ? plural(st.single_copy.thumbnail, 'thumbnail') + ' also have a single copy.' : 'Every thumbnail has 2+ copies.') +
-        ' Backups do not include payloads.</p>'
-      : '<p class="mon-sub">Only one storage node is enabled, so every payload has exactly one copy.</p>'
+    var body = row('Files', st.payloads.file, st.single_copy.file, st.zero_copy.file) +
+      row('Notes', st.payloads.note, st.single_copy.note, st.zero_copy.note) +
+      '<p class="mon-sub">' + (st.single_copy.thumbnail ? plural(st.single_copy.thumbnail, 'thumbnail') + ' also have a single copy. ' : '') +
+      'Backups do not include payloads.</p>'
     return panel('Durability', body, { tip: 'Synced copies per payload across enabled nodes. Replicas are the only copies of payloads.' })
   }
 
@@ -648,7 +654,9 @@
   function jobsCard (st, now, thresholds) {
     var j = st.jobs
     function job (key, label, what) {
-      var x = j[key], limit = jobLimit(key, x, thresholds), age = x.last ? now - x.last : null
+      var x = j[key]
+      if (!x.interval) return '<div class="mon-block"><div class="mon-row"><span>' + H.esc(label) + '</span><b>Disabled</b></div></div>'
+      var limit = jobLimit(key, x, thresholds), age = x.last ? now - x.last : null
       var tone = age == null || age > limit ? (key === 'scheduler' ? 'bad' : 'warn') : 'good'
       return '<div class="mon-block" title="' + H.esc(what + ' Counts as late after ' + dur(limit) + '.') + '"><div class="mon-row"><span>' + H.esc(label) +
         ' <small>every ' + dur(x.interval) + '</small></span><b class="is-' + tone + '">' + liveAgo(x.last, now) + '</b></div>' + meter(age == null ? 1 : age / limit, tone) + '</div>'
@@ -663,8 +671,9 @@
     return panel('Jobs and disk',
       job('scheduler', 'Scheduler heartbeat', 'Drives replication, scrub and deletes.') +
       job('health_check', 'Health check', 'Probes each storage node.') +
-      job('integrity_scrub', 'Integrity scrub', 'Re-checks stored copies.') + diskRow,
-      { tip: 'Time since each job last ran. A bar fills toward the point where the job counts as late.' })
+      job('integrity_scrub', 'Integrity scrub', 'Re-checks stored copies.') +
+      job('cleanup', 'Cleanup', 'Completes scheduled cleanup tasks.') + diskRow,
+      { tip: 'Time since each job last completed successfully. A bar fills toward the point where the job counts as late.' })
   }
 
   // ---- Trends --------------------------------------------------------------------

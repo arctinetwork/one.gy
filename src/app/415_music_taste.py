@@ -9,7 +9,8 @@
 #
 # Caches are per process and keyed by a per-user taste version that every
 # taste write bumps. With several gunicorn workers another worker's copy can
-# lag by its TTL (prefs and hides 60 s, the feed one spotlight ttl).
+# lag by its TTL (hides 60 s, the feed one spotlight ttl). Privacy and
+# autoplay preferences always come from the database.
 
 _MUSIC_LISTEN_BATCH_MAX = 20
 _MUSIC_LISTEN_ID_MAX = 36            # MusicListen.client_id / device_id
@@ -52,7 +53,7 @@ _MUSIC_HIDE_ARTIST_WEIGHT = -10.0
 _MUSIC_DISMISS_ARTIST_WEIGHT = -1.0
 _MUSIC_HIDE_KINDS = ('song', 'album', 'artist')
 _MUSIC_PRIVATE_MAX_MINUTES = 24 * 60
-_MUSIC_PREFS_CACHE_TTL = 60
+_MUSIC_HIDES_CACHE_TTL = 60
 _MUSIC_TASTE_CACHE_TTL = 900
 _MUSIC_SONG_META_MAX = 5000
 # Retention (cleanup_music_taste, from cleanup_job): at most once a day, ~20 s.
@@ -63,8 +64,6 @@ _MUSIC_AFFINITY_FLOOR = 0.01
 # Affinity rows written this recently are left alone (an in-flight play may be adding to them).
 _MUSIC_AFFINITY_PRUNE_IDLE = timedelta(days=14)
 
-# user id -> (monotonic time, autoplay, private_until)
-_MUSIC_PREFS_CACHE = {}
 # user id -> {'ts', 'sets': {'song'|'album'|'artist': set}, 'songs_key', 'songs'}
 _MUSIC_HIDES_CACHE = {}
 # user id -> taste version (bumped on every taste write); feeds and taste reads are cached under it
@@ -89,7 +88,7 @@ def _music_taste_bump(user_id):
 
 def _music_taste_forget(user_id):
     """Drop every cached view of a user's taste (history cleared, user deleted)."""
-    for cache in (_MUSIC_PREFS_CACHE, _MUSIC_HIDES_CACHE, _MUSIC_TASTE_CACHE, _MUSIC_FORYOU_CACHE):
+    for cache in (_MUSIC_HIDES_CACHE, _MUSIC_TASTE_CACHE, _MUSIC_FORYOU_CACHE):
         cache.pop(user_id, None)
     _music_taste_bump(user_id)
 
@@ -98,7 +97,7 @@ def _delete_music_taste_of(user_id):
     """Delete a user's listening history, taste, hides, spotlight, prefs, catalog
     requests and followed artists (account deletion; the caller commits)."""
     for model in (MusicListen, MusicAffinity, MusicHide, MusicSpotlightSeen, MusicUserPref, MusicRequest,
-                  MusicArtistFollow):
+                  MusicArtistFollow, MusicPrivacyInterval):
         model.query.filter(model.user_id == user_id).delete(synchronize_session=False)
     _music_taste_forget(user_id)
 
@@ -128,14 +127,34 @@ def _music_decay(value, updated_at, now, half_life_days):
 
 def _music_user_prefs(user_id):
     """(autoplay, private_until) of a user; no row means autoplay on and no private session."""
-    entry = _MUSIC_PREFS_CACHE.get(user_id)
-    if entry is not None and time.monotonic() - entry[0] < _MUSIC_PREFS_CACHE_TTL:
-        return entry[1], entry[2]
     row = db.session.query(MusicUserPref.autoplay, MusicUserPref.private_until).filter(
         MusicUserPref.user_id == user_id).first()
-    autoplay, private_until = (bool(row[0]), _utc_aware(row[1])) if row else (True, None)
-    _MUSIC_PREFS_CACHE[user_id] = (time.monotonic(), autoplay, private_until)
-    return autoplay, private_until
+    return (bool(row[0]), _utc_aware(row[1])) if row else (True, None)
+
+
+def _music_private_intervals(user_id, private_until, now):
+    """Read under the preference lock, including windows that ended before delivery."""
+    cutoff = now - _MUSIC_LISTEN_PAST
+    windows = MusicPrivacyInterval.query.filter(
+        MusicPrivacyInterval.user_id == user_id, MusicPrivacyInterval.ended_at >= cutoff,
+    ).order_by(MusicPrivacyInterval.id.desc()).populate_existing().with_for_update().all()
+    if not windows and private_until and private_until >= cutoff:
+        # Before interval tracking, only the deadline survived (other settings
+        # can change updated_at). Protect the full possible private period.
+        windows.append(MusicPrivacyInterval(user_id=user_id, ended_at=private_until,
+                                            started_at=private_until - timedelta(minutes=_MUSIC_PRIVATE_MAX_MINUTES)))
+    return windows
+
+
+def _music_public_listens(user_id, items, now):
+    until = db.session.query(MusicUserPref.private_until).filter(
+        MusicUserPref.user_id == user_id).with_for_update().scalar()
+    windows = _music_private_intervals(user_id, _utc_aware(until), now)
+    # Reject the whole play on any overlap, even if it was paused across
+    # a private session. Older clients give no reliable end before receipt.
+    return [item for item in items if not any(
+        item['started_at'] < _utc_aware(window.ended_at) and
+        (item['ended_at'] or now) >= _utc_aware(window.started_at) for window in windows)]
 
 
 def _music_prefs_payload(autoplay, private_until, now):
@@ -145,7 +164,7 @@ def _music_prefs_payload(autoplay, private_until, now):
 
 def _music_hides_entry(user_id):
     entry = _MUSIC_HIDES_CACHE.get(user_id)
-    if entry is not None and time.monotonic() - entry['ts'] < _MUSIC_PREFS_CACHE_TTL:
+    if entry is not None and time.monotonic() - entry['ts'] < _MUSIC_HIDES_CACHE_TTL:
         return entry
     sets = {kind: set() for kind in _MUSIC_HIDE_KINDS}
     for kind, key in db.session.query(MusicHide.kind, MusicHide.key).filter(MusicHide.user_id == user_id).all():
@@ -371,11 +390,17 @@ def _music_parse_listen(raw, now):
     ms_played = _music_number(raw.get('ms_played'))
     if started_ms is None or ms_played is None:
         return None
+    ended_ms = _music_number(raw.get('ended_at'))
+    if 'ended_at' in raw and (ended_ms is None or ended_ms < started_ms):
+        return None
     try:
         started_at = datetime.fromtimestamp(started_ms / 1000.0, tz=timezone.utc)
+        ended_at = datetime.fromtimestamp(ended_ms / 1000.0, tz=timezone.utc) if ended_ms is not None else None
     except (OverflowError, OSError, ValueError):
         return None
     if not now - _MUSIC_LISTEN_PAST <= started_at <= now + _MUSIC_LISTEN_FUTURE:
+        return None
+    if ended_at and ended_at > now + _MUSIC_LISTEN_FUTURE:
         return None
     device_id = raw.get('device_id')
 
@@ -385,7 +410,7 @@ def _music_parse_listen(raw, now):
     return {
         'client_id': client_id, 'song_id': song_id,
         'device_id': device_id if isinstance(device_id, str) and 0 < len(device_id) <= _MUSIC_LISTEN_ID_MAX else None,
-        'started_at': started_at, 'ms_played': max(0, ms_played),
+        'started_at': started_at, 'ended_at': ended_at, 'ms_played': max(0, ms_played),
         'duration_ms': clamp('duration_ms', _MUSIC_DAY_MS),
         'seek_fwd': clamp('seek_fwd', _MUSIC_SEEKS_MAX), 'seek_back': clamp('seek_back', _MUSIC_SEEKS_MAX),
         'muted_ms': clamp('muted_ms', 8 * _MUSIC_DAY_MS), 'idle_ms': clamp('idle_ms', 8 * _MUSIC_DAY_MS),
@@ -399,11 +424,13 @@ def _music_finalize_listen(item, meta, now):
     """Use the library's length and cap what was heard by the length and by the
     time since the play started. False when too little is left to count."""
     duration = meta[1] or item['duration_ms']
-    wall = max(0, int((now - item['started_at']).total_seconds() * 1000)) + _MUSIC_LISTEN_SLACK_MS
+    wall = max(0, int(((item['ended_at'] or now) - item['started_at']).total_seconds() * 1000)) + _MUSIC_LISTEN_SLACK_MS
     cap = min(wall, int(duration * 1.2) + _MUSIC_LISTEN_SLACK_MS) if duration > 0 else wall
     item['duration_ms'] = duration
     item['ms_played'] = min(item['ms_played'], cap)
     item['muted_ms'] = min(item['muted_ms'], wall)
+    if item['ended_at'] is None:  # best estimate for old clients, not the batch receipt time
+        item['ended_at'] = min(item['started_at'] + timedelta(milliseconds=item['ms_played']), now + _MUSIC_LISTEN_FUTURE)
     return item['ms_played'] >= _MUSIC_LISTEN_MIN_MS
 
 
@@ -462,7 +489,7 @@ def _music_listen_history_stats(history, item):
             plays += 1
         if previous is None or h_started > previous[0]:
             previous = (h_started, h_ended, h_song)
-    replay = previous is not None and previous[2] == song_id and started - previous[1] <= _MUSIC_REPLAY_WINDOW
+    replay = previous is not None and previous[2] == song_id and timedelta(0) <= started - previous[1] <= _MUSIC_REPLAY_WINDOW
     return picks, plays, replay
 
 
@@ -521,7 +548,7 @@ def _music_store_listens(user_id, items, meta, excluded, now):
             row = MusicListen(user_id=user_id, client_id=client_id, song_id=item['song_id'])
             db.session.add(row)
             by_client[client_id] = row
-        ended_at = max(item['started_at'], now)
+        ended_at = item['ended_at']
         row.album_id = meta[item['song_id']][0]
         row.device_id = item['device_id']
         row.started_at = item['started_at']
@@ -559,17 +586,18 @@ def music_api_listen():
     now = datetime.now(timezone.utc)
     if not get_setting('music_taste_enabled'):
         return '', 204
-    private_until = _music_user_prefs(user_id)[1]
-    if private_until is not None and private_until > now:
+    parsed = [item for item in (_music_parse_listen(raw, now) for raw in listens[:_MUSIC_LISTEN_BATCH_MAX]) if item]
+    if not parsed:
         return '', 204
-    items = [item for item in (_music_parse_listen(raw, now) for raw in listens[:_MUSIC_LISTEN_BATCH_MAX]) if item]
-    meta = _music_song_meta([item['song_id'] for item in items]) if items else {}
-    items = [item for item in items if meta.get(item['song_id']) and _music_finalize_listen(item, meta[item['song_id']], now)]
-    if not items:
-        return '', 204
-    excluded = _music_excluded_contexts(user_id, items)
     for attempt in range(2):
         try:
+            items = _music_public_listens(user_id, parsed, now)
+            meta = _music_song_meta([item['song_id'] for item in items]) if items else {}
+            items = [item.copy() for item in items if meta.get(item['song_id'])]
+            items = [item for item in items if _music_finalize_listen(item, meta[item['song_id']], now)]
+            if not items:
+                return '', 204
+            excluded = _music_excluded_contexts(user_id, items)
             stored = _music_store_listens(user_id, items, meta, excluded, now)
             db.session.commit()
             break
@@ -660,14 +688,24 @@ def music_api_taste_prefs_update():
         return jsonify(_music_prefs_payload(*_music_user_prefs(user_id), now))
     for attempt in range(2):
         try:
-            pref = MusicUserPref.query.filter_by(user_id=user_id).with_for_update().first()
+            pref = MusicUserPref.query.filter_by(user_id=user_id).populate_existing().with_for_update().first()
             if pref is None:
                 pref = MusicUserPref(user_id=user_id, autoplay=True)
                 db.session.add(pref)
             if autoplay is not None:
                 pref.autoplay = autoplay
             if minutes is not None:
-                pref.private_until = now + timedelta(minutes=minutes) if minutes else None
+                now = datetime.now(timezone.utc)
+                now = now.replace(microsecond=now.microsecond // 1000 * 1000)
+                windows = _music_private_intervals(user_id, _utc_aware(pref.private_until), now)
+                deadline = now + timedelta(minutes=minutes)
+                if windows:
+                    db.session.add(windows[0])  # persist a pre-upgrade interval, if any
+                if windows and _utc_aware(windows[0].ended_at) > now:
+                    windows[0].ended_at = deadline
+                elif minutes:
+                    db.session.add(MusicPrivacyInterval(user_id=user_id, started_at=now, ended_at=deadline))
+                pref.private_until = deadline if minutes else None
             pref.updated_at = now
             values = (bool(pref.autoplay), _utc_aware(pref.private_until))
             db.session.commit()
@@ -676,7 +714,6 @@ def music_api_taste_prefs_update():
             db.session.rollback()  # a concurrent first save created the row: update it instead
             if attempt:
                 raise
-    _MUSIC_PREFS_CACHE[user_id] = (time.monotonic(),) + values
     payload = _music_prefs_payload(values[0], values[1], now)
     print(f'[MUSIC] User {user_id} set music prefs: autoplay={payload["autoplay"]}, '
           f'private until {payload["private_until"] or "off"}')
@@ -825,6 +862,8 @@ def _prune_music_taste(now, deadline):
                 MusicAffinity.updated_at < idle_before,
             ).delete(synchronize_session=False) or 0
             db.session.commit()
+    MusicPrivacyInterval.query.filter(
+        MusicPrivacyInterval.ended_at < now - _MUSIC_LISTEN_PAST).delete(synchronize_session=False)
     seen = MusicSpotlightSeen.query.filter(
         MusicSpotlightSeen.first_seen < now - timedelta(days=_MUSIC_TASTE_CATALOG_DAYS),
     ).delete(synchronize_session=False) or 0

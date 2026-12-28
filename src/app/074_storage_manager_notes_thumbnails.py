@@ -4,22 +4,17 @@ class _StorageManagerNotesThumbnails:
         note_obj = db.session.get(Note, note_id)
         if not note_obj:
             return None, None, None
-        content_version = int(note_obj.content_version or 1)
-        checksum = note_obj.content_checksum
-        if not checksum:
-            path = None
-            try:
-                path = self.get_note_path(note_id)
-            except Exception:
-                path = None
-            if path and os.path.isfile(path):
-                try:
-                    checksum = self._sha256_file(path)
-                except Exception:
-                    checksum = None
-            if checksum:
-                note_obj.content_checksum = checksum
-        return note_obj, content_version, checksum
+        # Reading a legacy note is permitted without evidence. Adopting its
+        # bytes for replication is not: this lookup must never backfill a hash.
+        return note_obj, max(1, int(note_obj.content_version or 1)), note_obj.content_checksum
+
+    @staticmethod
+    def _lock_note_generation(note_obj):
+        """Do not backfill or queue stale state if a writer won during I/O."""
+        return db.session.query(Note.id).filter_by(
+            id=note_obj.id, content_version=note_obj.content_version,
+            size=note_obj.size, content_checksum=note_obj.content_checksum,
+        ).with_for_update().first() is not None
 
     def _note_replica_is_current(self, replica, note_obj):
         if not replica or not note_obj:
@@ -45,41 +40,39 @@ class _StorageManagerNotesThumbnails:
         """
         self._ensure_local_backend_ready()
         backends, local_backend, local_node_id, _version = self._backend_state_snapshot()
+        note_obj, content_version, checksum = self._current_note_state(note_id)
+        if not note_obj:
+            return None
+        expected_size = int(note_obj.size) if note_obj.size is not None else None
         source_path = None
         source_node_id = None
         local_path = local_backend.get_path('notes', note_id) if local_backend else None
-        # AUDIT FIX P2-1: verify the local copy is current (matches DB
-        # content_checksum) before treating it as authoritative. A stale
-        # local copy (e.g. from a failed partial write or replication race)
-        # must not overwrite newer remote replicas.
-        _local_is_current = False
+        # A stale local copy must not overwrite newer remote replicas. A
+        # matching length alone cannot establish a missing content checksum.
+        confirmed_checksum = None
         if local_path and os.path.isfile(local_path):
-            _note_obj_pre = db.session.get(Note, note_id)
-            _db_checksum = _note_obj_pre.content_checksum if _note_obj_pre else None
-            if _db_checksum:
-                try:
-                    _local_hash = self._sha256_file(local_path)
-                    _local_is_current = (_local_hash == _db_checksum)
-                except Exception:
-                    _local_is_current = False
-            else:
-                # No DB checksum to compare against — accept local as authoritative
-                _local_is_current = True
-        if local_path and os.path.isfile(local_path) and _local_is_current:
-            source_path = local_path
-            source_node_id = local_node_id
-        else:
-            if local_path and os.path.isfile(local_path) and not _local_is_current:
-                print(f'[STORAGE] Local note {note_id} is stale (checksum mismatch); '
-                      f'falling back to remote source for reconciliation')
-            note_obj, _note_version, note_checksum, replicas = self._current_note_read_replicas(note_id)
-            if not note_obj or not note_checksum:
+            try:
+                local_size = os.path.getsize(local_path)
+                if expected_size is None or local_size == expected_size:
+                    local_hash = self._sha256_file(local_path)
+                    trusted = (local_hash == checksum if checksum else
+                               self._local_note_corroborated(note_id, local_hash, local_size))
+                    if trusted:
+                        confirmed_checksum = local_hash
+                        source_path = local_path
+                        source_node_id = local_node_id
+            except Exception as e:
+                print(f'[STORAGE] Failed to verify local note {note_id}: {e}')
+        if not source_path:
+            if not checksum:
                 return None
-            expected_size = int(note_obj.size) if note_obj.size is not None else None
+            _, read_version, note_checksum, replicas = self._current_note_read_replicas(note_id)
+            if read_version != content_version or note_checksum != checksum:
+                return None
             cache_path = os.path.join(NOTES_DIR, f'.cache_{note_id}')
             for replica in replicas:
                 backend = backends.get(replica.node_id)
-                if not backend:
+                if not backend or replica.node_id == local_node_id:
                     continue
                 try:
                     if expected_size is not None:
@@ -107,6 +100,7 @@ class _StorageManagerNotesThumbnails:
                         candidate_path = cache_path
                     if self._cache_payload_valid(candidate_path, expected_size, note_checksum, f'notes/{note_id}'):
                         source_path = candidate_path
+                        confirmed_checksum = note_checksum
                         source_node_id = replica.node_id
                         break
                     self._discard_cache_payload(cache_path)
@@ -119,24 +113,18 @@ class _StorageManagerNotesThumbnails:
         if not source_path or not os.path.isfile(source_path):
             return None
 
-        note_obj, content_version, checksum = self._current_note_state(note_id)
-        if not note_obj:
-            return None
-
-        if not checksum:
-            try:
-                checksum = self._sha256_file(source_path)
-            except Exception:
-                checksum = None
-
         local_size = os.path.getsize(source_path)
-        size_changed = note_obj.size is None or int(note_obj.size) != int(local_size)
+        if expected_size is not None and local_size != expected_size:
+            return None
+        if not confirmed_checksum or not self._lock_note_generation(note_obj):
+            return None
+        size_changed = expected_size is None
         if size_changed:
-            note_obj.size = int(local_size)
+            note_obj.size = local_size
         if not note_obj.content_version or int(note_obj.content_version) < 1:
             note_obj.content_version = 1
-            content_version = 1
-        if checksum and note_obj.content_checksum != checksum:
+        if not checksum:
+            checksum = confirmed_checksum
             note_obj.content_checksum = checksum
 
         enabled_nodes = StorageNode.query.filter_by(is_enabled=True).all()
@@ -154,13 +142,15 @@ class _StorageManagerNotesThumbnails:
                 replica.synced_version = content_version
                 replica.target_version = content_version
                 replica.checksum = checksum
+                replica.checksum_verified = bool(confirmed_checksum and confirmed_checksum == checksum)
                 replica.verified_at = verified_at or datetime.now(timezone.utc)
                 replica.error_count = 0
                 replica.last_error = None
                 if node.id == local_node_id:
                     local_marked = True
                 continue
-            if replica and self._note_replica_is_current(replica, note_obj):
+            # A non-source local copy was absent or failed verification above.
+            if node.id != local_node_id and replica and self._note_replica_is_current(replica, note_obj):
                 replica.target_version = content_version
                 remote_current += 1
                 continue
@@ -176,6 +166,7 @@ class _StorageManagerNotesThumbnails:
                 replica.verified_at = None
                 replica.error_count = 0
             replica.status = 'pending'
+            replica.checksum_verified = None
             replica.target_version = content_version
             replica.last_error = None
             remote_reset += 1
@@ -219,6 +210,10 @@ class _StorageManagerNotesThumbnails:
             print(f'[STORAGE] Refusing to backfill metadata for note {note_obj.id}: '
                   f'local size {local_size} != known size {note_obj.size}')
             return False
+        if not note_obj.content_checksum and not self._local_note_corroborated(note_obj.id, local_checksum, local_size):
+            return False
+        if not self._lock_note_generation(note_obj):
+            return False
         changed = False
         if note_obj.size is None:
             note_obj.size = int(local_size)
@@ -236,26 +231,36 @@ class _StorageManagerNotesThumbnails:
                 return False
         return changed
 
+    @staticmethod
+    def _current_note_sibling_checksum(note_obj, exclude_node_id):
+        """A verified independent copy, with no conflicting current evidence."""
+        version = max(1, int(note_obj.content_version or 1))
+        hashes = db.session.query(NoteReplica.checksum).filter(
+            NoteReplica.note_id == note_obj.id,
+            NoteReplica.node_id != exclude_node_id,
+            NoteReplica.status == 'synced',
+            NoteReplica.synced_version == version,
+            db.or_(NoteReplica.target_version.is_(None), NoteReplica.target_version.in_((0, version))),
+            NoteReplica.checksum.isnot(None),
+            NoteReplica.checksum_verified.is_(True),
+        ).distinct().limit(2).all()
+        return hashes[0][0] if len(hashes) == 1 else None
+
     def _local_note_corroborated(self, note_id, local_checksum, local_size):
         if not local_checksum:
             return False
         try:
-            query = NoteReplica.query.filter(
-                NoteReplica.note_id == note_id,
-                NoteReplica.status == 'synced',
-                NoteReplica.checksum == local_checksum,
-                NoteReplica.checksum_verified.isnot(False),
-            )
-            if self._local_node_id:
-                query = query.filter(NoteReplica.node_id != self._local_node_id)
-            return query.first() is not None
+            note_obj = db.session.get(Note, note_id)
+            if not note_obj or (note_obj.size is not None and int(note_obj.size) != local_size):
+                return False
+            return self._current_note_sibling_checksum(note_obj, self._local_node_id) == local_checksum
         except Exception as e:
             print(f'[STORAGE] Could not look for a corroborating note replica for {note_id}: {e}')
         return False
 
     def _verify_local_note_integrity(self, note_obj, local_path, context, payload=None):
         """Verify the local note matches the DB checksum. Returns True if OK.
-        If checksum is missing, computes and stores it. If checksum mismatch,
+        Only backfill a missing checksum with corroboration. If checksum mismatch,
         logs and returns False so caller can fall back to remote. payload: the
         file's bytes when the caller already read them (hashed in memory)."""
         if not note_obj or not local_path or (payload is None and not os.path.isfile(local_path)):
@@ -275,7 +280,8 @@ class _StorageManagerNotesThumbnails:
             print(f'[STORAGE] Failed to checksum local note {note_obj.id}: {e}')
             return False
         if not note_obj.content_checksum:
-            if self._local_note_corroborated(note_obj.id, local_checksum, local_size):
+            if (self._local_note_corroborated(note_obj.id, local_checksum, local_size)
+                    and self._lock_note_generation(note_obj)):
                 note_obj.content_checksum = local_checksum
                 try:
                     db.session.commit()
@@ -462,6 +468,7 @@ class _StorageManagerNotesThumbnails:
             with open(marker_path, 'wb') as f:
                 f.flush()
                 os.fsync(f.fileno())
+            _fsync_path(os.path.dirname(marker_path), kind='dir')
         except OSError as e:
             print(f'[STORAGE] Warning: failed to write .committed marker for note {note_id}: {e}')
 
@@ -478,6 +485,7 @@ class _StorageManagerNotesThumbnails:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, meta_path)
+            _fsync_path(os.path.dirname(meta_path), kind='dir')
             return True
         except OSError as e:
             try:
@@ -495,14 +503,8 @@ class _StorageManagerNotesThumbnails:
         staged_path = self._local_backend.get_path('notes', self._note_stage_id(note_id, staging_id, 'new'))
         final_path = self._local_backend.get_path('notes', note_id)
         os.replace(staged_path, final_path)
-        # AUDIT FIX (upload/download integrity): fsync the parent directory so the
-        # rename survives power loss (see finalize_staged_file for the full
-        # rationale). Logged, not raised -- the swap already happened.
-        try:
-            _fsync_path(os.path.dirname(final_path), kind='dir')
-        except OSError as e:
-            print(f'[ERROR] Could not flush directory entry after finalizing staged note {note_id}: {e}')
         self._invalidate_note_cache(note_id)
+        _fsync_path(os.path.dirname(final_path), kind='dir')
         # Clean up the .committed marker (no longer needed after successful finalize)
         marker_path = self._local_backend.get_path('notes', self._note_stage_id(note_id, staging_id, 'committed'))
         try:
@@ -629,6 +631,15 @@ class _StorageManagerNotesThumbnails:
             backends, local_backend, local_node_id, _version = self._backend_state_snapshot()
             # Always write to local disk first (fast path)
             local_backend.put_data_atomic('thumbnails', thumb_id, stored)
+            _thumb_sum = hashlib.sha256(stored).hexdigest()
+            if local_backend.checksum('thumbnails', thumb_id) != _thumb_sum:
+                if local_node_id:
+                    stale = ThumbnailReplica.query.filter_by(
+                        file_id=file_id, thumb_type=thumb_type, node_id=local_node_id).first()
+                    if stale:
+                        stale.checksum_verified = False
+                        stale.verified_at = None
+                raise OSError(f'Thumbnail read-back failed for {thumb_id}')
             # AUDIT FIX H4: the thumbnail generation is alive again -- drop any
             # stale deferred-delete tombstone so the next cycle cannot delete
             # the freshly written payload (belt and braces; Phase B also checks).
@@ -659,7 +670,6 @@ class _StorageManagerNotesThumbnails:
             # (replicas before File) and lets the caller's final commit handle a
             # file removed during rendering as a normal stale-thumbnail race.
             try:
-                _thumb_sum = hashlib.sha256(stored).hexdigest()
                 _file_obj = db.session.get(File, file_id)
                 if _file_obj is not None:
                     if is_e2e:
@@ -673,6 +683,7 @@ class _StorageManagerNotesThumbnails:
                         file_id=file_id, thumb_type=thumb_type, node_id=local_node_id).first()
                     if _local_thumb is not None:
                         _local_thumb.checksum = _thumb_sum
+                        _local_thumb.checksum_verified = True
             except Exception as _csum_err:
                 print(f'[STORAGE] Could not record thumbnail checksum for {file_id}: {_csum_err}')
             return True
@@ -767,10 +778,8 @@ class _StorageManagerNotesThumbnails:
                 if self._cache_payload_valid(cache_path, expected_size, expected_checksum, f'thumbnails/{thumb_id}'):
                     with open(cache_path, 'rb') as f:
                         return f.read()
-                # AUDIT FIX (unknown must not mean valid): with no authoritative
-                # size/checksum the cache is no longer *certified* here, but it is
-                # also not proven bad -- keep it for the explicit no-authority
-                # fallback in step 4 instead of deleting it.
+                # Without a size or checksum we cannot prove corruption either.
+                # Keep the cache for later verification, but never serve it unchecked.
                 if self._cache_expectations_known(expected_size, expected_checksum):
                     self._discard_cache_payload(cache_path)
 
@@ -807,12 +816,6 @@ class _StorageManagerNotesThumbnails:
                 except Exception as e:
                     print(f'[STORAGE] Failed to fetch thumbnail {thumb_id} from node {nid}: {e}')
 
-            # 4. Final fallback: only return an untracked cache file if we have
-            # no authoritative checksum/size at all. If metadata exists and
-            # the cache failed validation, serving it would return stale data.
-            if not expected_checksum and expected_size is None and os.path.isfile(cache_path):
-                with open(cache_path, 'rb') as f:
-                    return f.read()
         except Exception as e:
             print(f'[STORAGE] Failed to load thumbnail for {file_id}: {e}')
         return None

@@ -54,10 +54,10 @@ func TestSyncTypes(t *testing.T) {
 	eq(t, "backup remote edit issue", issueKinds(p), "conflict a.txt")
 	w.cfg.Versioning = true
 	eq(t, "backup remote edit, versions", summary(w.plan(t)), "upload a.txt @u1")
-	// Mirror: a new local folder is reverted as a whole (children implied).
+	// Mirror: explicitly remove approved children before their folder.
 	w = newWorld().ld("n", "D1").lf("n/x", "L2", "x").lf("n/y", "L3", "y")
 	w.cfg.Type = "mirror"
-	eq(t, "mirror new folder", summary(w.plan(t)), "delete_local n")
+	eq(t, "mirror new folder", summary(w.plan(t)), "delete_local n/x", "delete_local n/y", "delete_local n")
 	// Propagate deletes off: nothing happens, the base row stays.
 	w = newWorld().bf("a.txt", "u1", "L1", "h1", 1).rf("u1", "root", "a.txt", "h1", 1, 1)
 	w.cfg.PropagateDeletes = false

@@ -9,7 +9,7 @@
 A self-hosted, end-to-end encrypted cloud drive with share links, notes,<br>
 a music player, desktop sync and a CLI. Your server only ever stores ciphertext.
 
-[![Desktop release](https://img.shields.io/github/v/release/tifuck/one.gy?filter=desktop-v*&label=release&color=38BDF8)](https://github.com/tifuck/one.gy/releases/latest)
+[![Desktop release](https://img.shields.io/github/v/release/arctinetwork/one.gy?filter=desktop-v*&label=release&color=38BDF8)](https://github.com/arctinetwork/one.gy/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-1E293B)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![Flask](https://img.shields.io/badge/Flask-000000?logo=flask&logoColor=white)
@@ -182,7 +182,7 @@ computer in sync, encrypted with the same keys as the website.
 - Works with one.gy or any self-hosted server.
 - Windows, `.deb`, `.rpm` and AppImage builds that update themselves.
 
-[**Download the desktop app**](https://github.com/tifuck/one.gy/releases/latest)
+[**Download the desktop app**](https://github.com/arctinetwork/one.gy/releases/latest)
 
 The **`onegy` CLI** for Linux and macOS is served by your own instance. It
 encrypts before it uploads, decrypts any share link it downloads, and installs
@@ -221,23 +221,23 @@ only. See `/docs` on your server.
 
 ### Requirements
 
-- Linux with systemd (optional), Python 3.12 with `venv`, OpenSSL
+- Linux with flock (util-linux), systemd (optional), Python 3.12 with `venv`, OpenSSL
 - MariaDB or MySQL
-- Go 1.22+ (optional; builds the CLI that the site serves for download)
+- Go 1.27+ (optional; builds the CLI that the site serves for download)
 
 On Debian/Ubuntu: `sudo apt install python3 python3-venv mariadb-server openssl`, plus Go from https://go.dev/dl/.
 
 ### Setup
 
 ```bash
-git clone https://github.com/tifuck/one.gy.git && cd one.gy
+git clone https://github.com/arctinetwork/one.gy.git && cd one.gy
 bash setup.sh
 ```
 
-`setup.sh` walks you through everything and is safe to re-run (it keeps an existing `venv/`, `.env` and certificate):
+`setup.sh` requires a stopped service and is safe to re-run (it keeps an existing `venv/`, `.env` and certificate):
 
 1. installs the Python dependencies into `venv/`
-2. creates a database and user (or takes your own `DATABASE_URL`)
+2. creates a new database and user, refusing existing names (or accepts your own `DATABASE_URL`)
 3. writes `.env` with freshly generated `SECRET_KEY` and `FERNET_KEY`, your domain, port and bind address (behind a reverse proxy it binds to `127.0.0.1` by default and asks for `TRUSTED_PROXY_IPS`)
 4. creates a self-signed certificate or links an existing one (gunicorn serves HTTPS from `cert.pem` / `key.pem`)
 5. creates the database schema and builds the CLI
@@ -245,7 +245,7 @@ bash setup.sh
 
 ### First admin
 
-Open `https://<your-domain>/register` and register immediately after setup. **The first account registered becomes the administrator.** For a private instance, turn registration off afterwards in the admin settings.
+New installations bind to `127.0.0.1` by default. Register locally at `https://127.0.0.1:<port>/register` before exposing the listener or enabling public proxy access. **The first account registered becomes the administrator.** For a private instance, turn registration off afterwards in the admin settings.
 
 > [!CAUTION]
 > Registration is open to anyone who can reach the server. Until you have registered, whoever gets there first claims admin, so register before you open the firewall or share the address.
@@ -257,6 +257,10 @@ Open `https://<your-domain>/register` and register immediately after setup. **Th
 ### Running and updating
 
 - Run `bash start.sh` or use the systemd service. Either one upgrades the schema, runs startup maintenance, then starts gunicorn on `BIND_HOST:WEB_PORT`.
+- Before serving this update, back up the database and complete the normal schema upgrade. It creates `music_privacy_interval` for delayed listening reports and `zip_download_reservation` for one-use ZIP refunds, and widens `sync_upload_session.parts_received` to `LONGTEXT` on MariaDB/MySQL. Check the upgrade log for failed column changes before resuming large uploads.
+- The upgrade adds nullable `removal_verified_at` columns to `file_replica`, `note_replica`, and `thumbnail_replica`. Do not backfill them from `verified_at`: size checks cannot prove a replica is safe to rely on during node removal. The first removal attempt after upgrade may need additional verification passes.
+- Upgrade the server before the sync clients. New clients require server support for checked folder deletion. Reload older browser tabs before converting files: both conversion endpoints require the source preview's `X-File-Revision`.
+- Startup refuses overlapping runs or a fresh scheduler lease. After an unclean stop, verify that the service is down and allow 60 seconds for the lease to expire. Restore both TLS files if either is missing; startup will not overwrite the other half.
 - Logs: `journalctl -u onegy -f`.
 - To update: `git pull`, `venv/bin/pip install -r requirements.txt`, rebuild the CLI with `(cd client && bash build.sh)`, then `sudo systemctl restart onegy`.
 
@@ -264,11 +268,13 @@ Open `https://<your-domain>/register` and register immediately after setup. **Th
 
 - `.env` holds secrets and per-deployment settings. Every variable is documented in `.env.example`.
 - Feature flags and tunables can be changed at runtime in the admin UI. These DB settings override the `.env` defaults.
-- Behind a reverse proxy, set `TRUSTED_PROXY_HOPS` to the number of proxies and `TRUSTED_PROXY_IPS` to their addresses or CIDRs (comma-separated). `X-Forwarded-*` headers are then honoured only from those peers. Bind to `127.0.0.1` when the proxy runs on the same machine; otherwise firewall `WEB_PORT` so clients cannot bypass the proxy and forge `X-Forwarded-For`.
+- Behind a reverse proxy, set `TRUSTED_PROXY_HOPS` to the number of proxies and `TRUSTED_PROXY_IPS` to their addresses or CIDRs (comma-separated). `X-Forwarded-*` headers are honoured only from those peers. Without valid trusted addresses, forwarded headers are ignored. Bind to `127.0.0.1` when the proxy runs on the same machine; otherwise firewall `WEB_PORT` so clients cannot bypass the proxy and forge `X-Forwarded-For`.
+- External monitoring: `monitor_check.py` requires HTTPS for non-loopback metrics endpoints. Use the final URL, not a redirect. Failed collection keeps prior issues open. Per-node metrics now include `node_id`; alert subjects use stable node IDs instead of names.
 - Upload limits: the admin settings cap one file for accounts and for guests separately, up to 100 GiB of original size each. Files that large are sent in parts. `MAX_SIZE_GB` (default 10) limits only a single request, such as a `curl` upload or the API; guests never get more than 10 GiB in one request. Storage allowances per account, a total for guest files and a free-disk reserve apply on top.
 - Files kept on the server only (guest files, and account files over the remote copy limit) are not on any storage node. Plan disk space and your own backup for them.
 - Music library: set `MUSIC_LIBRARY_PATH` (default `<home>/music`). Keep it outside the app folder.
 - User data lives in `uploads/`, `thumbnails/` and `notes/` in the app folder. Storage nodes are added in the admin UI.
+- Local purge is for relay/cache mode only. An enabled local replica must keep its files. Manual purge requires two distinct live-verified remote copies; verifying multipart S3 objects can incur a full-object read. Large node removals may require retries while verification progresses.
 
 <details>
 <summary><b>How it's built</b></summary>

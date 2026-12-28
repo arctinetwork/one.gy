@@ -3,6 +3,9 @@
 # identity (song_isrcs, song_aliases) and inventory (files) tables. v8 re-keys
 # songs.norm_key with the tags that name another track (song_norm_key).
 
+import stat
+from pathlib import Path
+
 LIB_SCHEMA_VERSION = '8'
 LIB_LOCK = threading.Lock()
 
@@ -73,29 +76,82 @@ class Duplicate(Exception):
         self.song_id = song_id
 
 
-def lib_connect():
-    conn = sqlite3.connect(LIB_DB, timeout=60)
+def lib_connect(create=False):
+    # Only initialization can create a database. A lost mount must not turn
+    # a normal lookup or publish into a fresh library.
+    mode = 'rwc' if create else 'rw'
+    conn = sqlite3.connect(f'{Path(LIB_DB).absolute().as_uri()}?mode={mode}', uri=True, timeout=60)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA synchronous=NORMAL')
     return conn
 
 
+def _lib_audio(song_id):
+    """Relative path and size of a streamable file; never follow a song symlink."""
+    if not song_id or song_id in ('.', '..') or os.path.basename(song_id) != song_id:
+        return None
+    folder = os.path.join(SONGS_DIR, song_id)
+    if os.path.islink(folder):
+        return None
+    for name in ('audio.opus', 'audio.m4a'):
+        try:
+            st = os.lstat(os.path.join(folder, name))
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size:
+            return f'songs/{song_id}/{name}', st.st_size
+    return None
+
+
+def _lib_reconcile(conn, song_id=None):
+    """Inventory legacy songs and interrupted upgrades. Never infer ownership
+    from a folder alone or discard metadata when a file is missing."""
+    rows = conn.execute('''SELECT s.id, s.duration_ms, s.created_at, f.path
+                           FROM songs s LEFT JOIN files f ON f.song_id = s.id
+                           WHERE ? IS NULL OR s.id = ?''', [song_id, song_id]).fetchall()
+    for row in rows:
+        audio = _lib_audio(row['id'])
+        if not audio or audio[0] == row['path']:
+            continue
+        path, size = audio
+        if row['path'] is None:
+            conn.execute('''INSERT INTO files (song_id, path, size, duration_ms, source, created_at)
+                            VALUES (?, ?, ?, ?, 'legacy', ?)''',
+                         [row['id'], path, size, row['duration_ms'], row['created_at']])
+        else:
+            conn.execute('UPDATE files SET path = ?, size = ? WHERE song_id = ?', [path, size, row['id']])
+
+
 def lib_init():
     """Create or upgrade library.db and the folders beside it."""
-    for path in (LIB_DIR, SONGS_DIR, COVERS_DIR, ARTISTS_DIR, TMP_DIR):
-        os.makedirs(path, exist_ok=True)
     with LIB_LOCK:
-        conn = lib_connect()
+        os.makedirs(LIB_DIR, exist_ok=True)
+        folders = (SONGS_DIR, COVERS_DIR, ARTISTS_DIR, TMP_DIR)
+        create = not os.path.isfile(LIB_DB)
+        if create or not os.path.getsize(LIB_DB):
+            with os.scandir(LIB_DIR) as entries:
+                for entry in entries:
+                    if entry.path == LIB_DB and not create:
+                        continue
+                    if entry.path in folders and entry.is_dir(follow_symlinks=False) and not os.listdir(entry.path):
+                        continue
+                    raise RuntimeError('Missing or empty library.db over existing storage; restore the database before starting')
+        for path in folders:
+            os.makedirs(path, exist_ok=True)
+        conn = lib_connect(create=create)
         try:
-            conn.executescript(_LIB_TABLES)
+            # No reader may observe the new files table before backfill commits.
+            conn.executescript('BEGIN IMMEDIATE;\n' + _LIB_TABLES)
             for table, columns in _LIB_NEW_COLUMNS.items():
                 have = {row['name'] for row in conn.execute(f'PRAGMA table_info({table})')}
                 for column, kind in columns.items():
                     if column not in have:
                         conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {kind}')
-            conn.executescript(_LIB_INDEXES)
-            conn.executescript(_LIB_CATALOG_TRIGGERS)
+            # One statement per line: executescript would commit the migration.
+            for statement in (_LIB_INDEXES + _LIB_CATALOG_TRIGGERS).splitlines():
+                conn.execute(statement)
+            _lib_reconcile(conn)
             old = conn.execute("SELECT value FROM _meta WHERE key = 'schema_version'").fetchone()
             if old and old['value'] == '7':
                 _lib_rekey(conn)
@@ -135,22 +191,27 @@ def meta_set(key, value):
             conn.close()
 
 
+def _lib_held(conn, song_id):
+    return bool(conn.execute('SELECT 1 FROM songs s JOIN files f ON f.song_id = s.id WHERE s.id = ?',
+                             [song_id]).fetchone() and _lib_audio(song_id))
+
+
 def lib_find(isrc=None, deezer_id=None, video_id=None):
     """Song id already held for any of the strong identity keys (plan 6.2, keys 2-4)."""
     conn = lib_connect()
     try:
         if isrc:
             row = conn.execute('SELECT song_id FROM song_isrcs WHERE isrc = ?', [isrc.upper()]).fetchone()
-            if row:
+            if row and _lib_held(conn, row['song_id']):
                 return row['song_id']
         if deezer_id:
             row = conn.execute("SELECT song_id FROM song_aliases WHERE kind = 'dz' AND value = ?",
                                [str(int(deezer_id))]).fetchone()
-            if row:
+            if row and _lib_held(conn, row['song_id']):
                 return row['song_id']
         if video_id:
             row = conn.execute('SELECT song_id FROM files WHERE source_ref = ?', [video_id]).fetchone()
-            if row:
+            if row and _lib_held(conn, row['song_id']):
                 return row['song_id']
         return None
     finally:
@@ -161,9 +222,10 @@ def lib_songs_by_norm(norm_key):
     """[(song_id, duration_ms, audio path)] sharing an identity candidate key."""
     conn = lib_connect()
     try:
-        rows = conn.execute('''SELECT s.id, s.duration_ms, f.path FROM songs s JOIN files f ON f.song_id = s.id
+        rows = conn.execute('''SELECT s.id, s.duration_ms FROM songs s JOIN files f ON f.song_id = s.id
                                WHERE s.norm_key = ?''', [norm_key]).fetchall()
-        return [(r['id'], r['duration_ms'], os.path.join(LIB_DIR, r['path'])) for r in rows]
+        return [(r['id'], r['duration_ms'], os.path.join(LIB_DIR, audio[0]))
+                for r in rows if (audio := _lib_audio(r['id']))]
     finally:
         conn.close()
 
@@ -176,8 +238,10 @@ def lib_norm_keys(artist_dz):
     try:
         prefix = f'{int(artist_dz)}:'
         held = {}
-        for r in conn.execute("SELECT norm_key, duration_ms FROM songs WHERE norm_key >= ? AND norm_key < ?",
-                              [prefix, prefix + '\uffff']):
+        for r in conn.execute('''SELECT s.id, s.norm_key, s.duration_ms FROM songs s JOIN files f ON f.song_id = s.id
+                                 WHERE s.norm_key >= ? AND s.norm_key < ?''', [prefix, prefix + '\uffff']):
+            if not _lib_audio(r['id']):
+                continue
             held.setdefault(r['norm_key'], []).append((r['duration_ms'] or 0) / 1000)
         return held
     finally:
@@ -205,9 +269,9 @@ SWEEP_MIN_AGE_S = 3600
 
 
 def lib_sweep():
-    """Startup cleanup after a crash or SIGKILL: old work folders and previews in
-    tmp/, and song folders that no committed song owns (a publish that never
-    committed). The worker is the library's only writer."""
+    """Clean old temporary work only. Unindexed songs may be recoverable."""
+    if os.path.islink(TMP_DIR) or os.path.samefile(TMP_DIR, SONGS_DIR):
+        raise RuntimeError('Unsafe music temporary directory')
     cutoff = time.time() - SWEEP_MIN_AGE_S
     removed = 0
 
@@ -225,18 +289,8 @@ def lib_sweep():
             else:
                 os.unlink(path)
             removed += 1
-    conn = lib_connect()
-    try:
-        owned = {r[0] for r in conn.execute('SELECT id FROM songs')} | {r[0] for r in conn.execute('SELECT song_id FROM files')}
-    finally:
-        conn.close()
-    for name in os.listdir(SONGS_DIR):
-        path = os.path.join(SONGS_DIR, name)
-        if name not in owned and os.path.isdir(path) and not os.path.islink(path) and old(path):
-            shutil.rmtree(path, ignore_errors=True)
-            removed += 1
     if removed:
-        log(f'library: swept {removed} leftovers from tmp/ and songs/')
+        log(f'library: swept {removed} leftovers from tmp/')
 
 
 def lib_stats():
@@ -316,6 +370,81 @@ def lib_has_artist_image(dz_artist_id):
         conn.close()
 
 
+def _lib_record_audio(conn, song_id, audio_rel, audio):
+    conn.execute('''INSERT INTO files (song_id, path, codec, bitrate, duration_ms, size, sha256, source,
+                                       source_ref, fp_ber, worker, created_at, preview_offset_ms)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'youtube', ?, ?, ?, ?, ?)''',
+                 [song_id, audio_rel, audio['codec'], audio['bitrate'], audio['duration_ms'], audio['size'],
+                  audio['sha256'], audio['video_id'], audio['fp_ber'], WORKER_NAME, now().isoformat(),
+                  audio.get('preview_offset_ms')])
+
+
+def _lib_repair_audio(conn, song_id, audio):
+    """Install without clobbering another file, restoring an owned empty inode on rollback."""
+    if audio['ext'] not in ('opus', 'm4a'):
+        raise ValueError('Invalid repair extension')
+    audio_rel = f'songs/{song_id}/audio.{audio["ext"]}'
+    target = os.path.join(LIB_DIR, audio_rel)
+    try:
+        old = os.lstat(target)
+    except FileNotFoundError:
+        old = None
+    if old:
+        owned = conn.execute('SELECT 1 FROM files WHERE song_id = ? AND path = ?', [song_id, audio_rel]).fetchone()
+        if not owned or not stat.S_ISREG(old.st_mode) or old.st_size or old.st_nlink != 1:
+            raise FileExistsError(target)
+    source = os.lstat(audio['path'])
+    if not stat.S_ISREG(source.st_mode) or not source.st_size:
+        raise ValueError('Invalid repair source')
+    conn.execute('DELETE FROM files WHERE song_id = ?', [song_id])
+    _lib_record_audio(conn, song_id, audio_rel, audio)
+
+    # Keep the original under a private name until commit. Both installation
+    # and rollback use no-clobber links, even if another file appears meanwhile.
+    backup_dir = tempfile.mkdtemp(dir=os.path.dirname(target), prefix='.repair-') if old else None
+    backup = None
+    linked = False
+    cleanup = []
+    try:
+        incoming = audio['path']
+        if old:
+            # Stage first: the share might not support hard links at all.
+            incoming = os.path.join(backup_dir, 'incoming')
+            os.link(audio['path'], incoming)
+            cleanup.append(incoming)
+            saved = os.path.join(backup_dir, 'original')
+            os.rename(target, saved)
+            backup = saved
+            moved = os.lstat(saved)
+            if not os.path.samestat(old, moved) or moved.st_size or moved.st_nlink != 1:
+                raise FileExistsError(target)
+        os.link(incoming, target)
+        linked = True
+        conn.commit()
+    except BaseException:
+        if linked:
+            try:
+                if os.path.samestat(source, os.lstat(target)):
+                    os.unlink(target)
+            except FileNotFoundError:
+                pass
+        if backup:
+            os.link(backup, target, follow_symlinks=False)
+            cleanup.append(backup)
+        raise
+    else:
+        if backup:
+            cleanup.append(backup)
+    finally:
+        if backup_dir:
+            try:
+                for path in cleanup:
+                    os.unlink(path)
+                os.rmdir(backup_dir)
+            except OSError as e:
+                log(f'library: retained repair directory: {e}')
+
+
 def lib_publish(card, album, audio, extras):
     """Add one verified song in a single transaction; returns its song id.
 
@@ -339,7 +468,23 @@ def lib_publish(card, album, audio, extras):
                                 [str(card['id'])]).fetchone() \
                 or conn.execute('SELECT song_id FROM files WHERE sha256 = ?', [audio['sha256']]).fetchone()
             if existing:
-                raise Duplicate(existing['song_id'])
+                song_id = existing['song_id']
+                # Preserve playlist ids, aliases and sidecars. Never overwrite
+                # an unknown file or remove the pre-existing directory on rollback.
+                if not song_id or song_id in ('.', '..') or os.path.basename(song_id) != song_id \
+                        or not conn.execute('SELECT 1 FROM songs WHERE id = ?', [song_id]).fetchone():
+                    raise RuntimeError('Cannot repair an unowned song')
+                if _lib_audio(song_id):
+                    # The audio may have been restored since the last scan.
+                    _lib_reconcile(conn, song_id)
+                    conn.commit()
+                    raise Duplicate(song_id)
+                folder = os.path.join(SONGS_DIR, song_id)
+                os.makedirs(folder, exist_ok=True)
+                if os.path.islink(folder):
+                    raise RuntimeError('Cannot repair a linked song directory')
+                _lib_repair_audio(conn, song_id, audio)
+                return song_id
             artist_ids = []
             for dz_id, name, role in card['artists']:
                 artist_ids.append((_ensure_artist(conn, dz_id, name, extras['artist_images'].get(dz_id), written), role))
@@ -350,8 +495,9 @@ def lib_publish(card, album, audio, extras):
                 conn.execute('INSERT OR IGNORE INTO album_artists (album_id, artist_id) VALUES (?, ?)',
                              [album_id, album_artist['id']])
             song_id = _new_id(conn, 'songs')
-            song_dir = os.path.join(SONGS_DIR, song_id)
-            os.makedirs(song_dir)
+            folder = os.path.join(SONGS_DIR, song_id)
+            os.mkdir(folder)
+            song_dir = folder
             audio_rel = f'songs/{song_id}/audio.{audio["ext"]}'
             shutil.move(audio['path'], os.path.join(LIB_DIR, audio_rel))
             lyrics_kind = None
@@ -378,12 +524,7 @@ def lib_publish(card, album, audio, extras):
                 conn.execute('INSERT OR IGNORE INTO song_genres (song_id, genre) VALUES (?, ?)', [song_id, genre])
             conn.execute('INSERT INTO song_isrcs (isrc, song_id) VALUES (?, ?)', [card['isrc'], song_id])
             conn.execute("INSERT INTO song_aliases (kind, value, song_id) VALUES ('dz', ?, ?)", [str(card['id']), song_id])
-            conn.execute('''INSERT INTO files (song_id, path, codec, bitrate, duration_ms, size, sha256, source,
-                                               source_ref, fp_ber, worker, created_at, preview_offset_ms)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, 'youtube', ?, ?, ?, ?, ?)''',
-                         [song_id, audio_rel, audio['codec'], audio['bitrate'], audio['duration_ms'], audio['size'],
-                          audio['sha256'], audio['video_id'], audio['fp_ber'], WORKER_NAME, now().isoformat(),
-                          audio.get('preview_offset_ms')])
+            _lib_record_audio(conn, song_id, audio_rel, audio)
             conn.commit()
             return song_id
         except BaseException:

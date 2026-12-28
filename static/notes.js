@@ -13,7 +13,7 @@
     noteKey: null, meta: null, ver: null, titles: {}, dirty: false, saveTimer: null, saveBytes: 0,
     currentType: null, canvas: null, isSaving: false, saveAgain: false,
     editRevision: 0, openSeq: 0, pendingOpenId: null, saveFailures: 0, query: '',
-    trashCount: 0, editorReady: false, saveBlocked: false
+    trashCount: 0, trashedNotebooks: [], editorReady: false, saveBlocked: false
   }
   var $ = function (id) { return document.getElementById(id) }
   var listEl, editorEl
@@ -204,7 +204,12 @@
       var err = new Error(body.error || ('HTTP ' + r.status)); err.status = r.status; err.body = body
       throw err
     }
-    return r.json().catch(function () { return {} })
+    var result = await r.json()
+    var creating = m === 'POST' && (u === '/notes/api/notes' || u === '/notes/api/notebooks')
+    if (!result || (creating ? !result.id : result.success !== true)) throw new Error('UNCONFIRMED WRITE')
+    if (b && b.expected_content_version != null &&
+        (result.content_version !== b.expected_content_version + 1 || (b.force_version && result.version_saved !== true))) throw new Error('UNCONFIRMED NOTE VERSION')
+    return result
   }
 
   async function masterKey () { try { return await OneGyCrypto.getMasterKeyFromSession() } catch (e) { return null } }
@@ -282,6 +287,7 @@
   // The query string of a view's note list (the search text endpoint takes the same one). notes.html builds the same
   // URL for its prefetch.
   function viewQuery (view) { return view === 'trash' ? '?trash=true' : view === 'unfiled' ? '?notebook_id=unfiled' : view !== 'all' ? '?notebook_id=' + view : '' }
+  function listUrl (view) { return view === 'trash' ? '/notes/api/trash' : '/notes/api/notes' + viewQuery(view) }
   async function loadAll () {
     if (!haveKeys()) { showLock(true); return }
     showLock(false)
@@ -291,14 +297,13 @@
     if (open && !S.noteId && (!editorEl.firstElementChild || editorEl.querySelector('.nt-empty-editor'))) editorEl.innerHTML = editorSkeleton()
     var mk = await masterKey(); if (!mk) { clearEditorSkeleton(); showLock(true); return }
     // The notes of the view to show are asked for alongside the notebooks; a saved view that is gone loads again as All notes.
-    var want = linked ? 'all' : first ? lsGet(LS_VIEW) || S.view : S.view, list = { url: '/notes/api/notes' + viewQuery(want) }
+    var want = linked ? 'all' : first ? lsGet(LS_VIEW) || S.view : S.view, list = { url: listUrl(want) }
     list.p = apiGet(list.url); list.p.catch(function () {})
     try {
       var nbData = await apiGet('/notes/api/notebooks')
       S.notebooks = nbData.notebooks || []
       await Promise.all(S.notebooks.map(async function (nb) { nb._name = await decNotebookName(nb, mk) }))
-      // trash_count also counts trashed notebooks, which the Trash view never lists; trash_notes_count is the notes alone.
-      S.trashCount = nbData.trash_notes_count != null ? nbData.trash_notes_count : (nbData.trash_count || 0)
+      S.trashCount = nbData.trash_count || 0
       if (first && (['all', 'unfiled', 'trash'].indexOf(want) >= 0 || S.notebooks.some(function (nb) { return String(nb.id) === want }))) S.view = want
       if (linked) history.replaceState(history.state, '', location.pathname)
       await loadNotes(list, first ? function (notes) { restoreOpen(notes, open, linked) } : null)
@@ -324,23 +329,33 @@
   async function loadNotes (pre, onList) {
     var seq = ++loadNotesSeq  // a later view switch supersedes this response
     var mk = await masterKey(); if (!mk || seq !== loadNotesSeq) return
-    var url = '/notes/api/notes' + viewQuery(S.view)
+    var url = listUrl(S.view)
     var fresh = loadedView !== S.view
     // The head (e.g. "Empty trash") is built from S.notes: do not let it
     // describe the previous view's notes while this one loads.
-    if (fresh) { S.notes = []; indexGen++ }
+    if (fresh) { S.notes = []; S.trashedNotebooks = []; indexGen++ }
     if (fresh) listItemsEl().innerHTML = '<div class="nt-skel-list" aria-hidden="true">' + new Array(7).join('<div class="rd-skel nt-skel-item"></div>') + '</div>'
     try {
       var d = await (pre && pre.url === url ? pre.p : apiGet(url))
       if (seq !== loadNotesSeq) return
-      var notes = d.notes || []
+      var notes = d.notes || [], notebooks = []
+      if (S.view === 'trash') {
+        notes = d.items.filter(function (item) { return item.type === 'note' })
+        notebooks = d.items.filter(function (item) { return item.type === 'notebook' })
+        await Promise.all(notebooks.map(async function (nb) { nb._name = await decNotebookName(nb, mk) }))
+        if (seq !== loadNotesSeq) return
+      }
       if (onList) onList(notes)
       await Promise.all(notes.map(async function (n) { var t = await decTitle(n, mk); if (n.encrypted_title) { S.titles[n.id] = t || 'Untitled'; n._title = S.titles[n.id] } else n._title = n.title || 'Untitled' }))
       if (seq !== loadNotesSeq) return
       S.notes = notes
+      S.trashedNotebooks = notebooks
+      if (S.view === 'trash') S.trashCount = notes.length + notebooks.length
+      indexGen++
       loadedView = S.view
       lsSet(LS_VIEW, String(S.view))
       renderList(null, fresh)
+      if (S.query.trim().length > 1) indexBodies()
       if (!S.noteId && (!editorEl.firstElementChild || editorEl.querySelector('.nt-empty-editor, .nt-ed-skel'))) editorEl.innerHTML = emptyEditor()
     } catch (e) { if (seq === loadNotesSeq) { clearEditorSkeleton(); listItemsEl().innerHTML = errState('Could not load notes.') } }
   }
@@ -382,12 +397,11 @@
     var bytes = new TextEncoder().encode(text)
     return bytes.length <= SEARCH_TEXT_MAX_BYTES ? text : new TextDecoder().decode(bytes.subarray(0, SEARCH_TEXT_MAX_BYTES)).replace(/\uFFFD$/, '')
   }
-  function setBodyText (id, text) { text = searchText(text); bodyText[id] = { text: text, low: text.toLowerCase() } }
-  // A save hands over the text it stored, so a search shows the note as it is now.
-  function noteSaved (id, text) { setBodyText(id, text) }
+  function setBodyText (id, text, version) { text = searchText(text); bodyText[id] = { text: text, low: text.toLowerCase(), version: version } }
+  function indexedBody (n) { var hit = bodyText[n.id]; return hit && hit.version === n.content_version ? hit : null }
   async function indexBodies () {
-    var mk = await masterKey(), gen = indexGen, view = S.view, todo = S.notes.filter(function (n) { return !bodyText[n.id] })
-    if (!mk || !todo.length || indexing) return
+    var mk = await masterKey(), gen = indexGen, view = S.view, todo = S.notes.filter(function (n) { return !indexedBody(n) })
+    if (!mk || !todo.length || indexing || S.query.trim().length < 2) return
     var live = function () { return gen === indexGen && S.query.trim().length > 1 }
     indexing = todo.length; renderList()
     var rest = todo
@@ -398,32 +412,39 @@
         rest = []
         await Promise.all(todo.map(async function (n) {
           var x = stored[n.id]
-          try { if (x) { setBodyText(n.id, await OneGyCrypto.decryptFileName(x.encrypted_search_text, x.search_text_nonce, await noteKeyOf(n, mk))); return } } catch (e) {}
+          if (x && x.content_version === n.content_version) {
+            try {
+              var text = await OneGyCrypto.decryptFileName(x.encrypted_search_text, x.search_text_nonce, await noteKeyOf(n, mk))
+              if (live() && x.content_version === n.content_version) setBodyText(n.id, text, x.content_version)
+              return
+            } catch (e) {}
+          }
           rest.push(n)
         }))
       }
     } catch (e) {}
     var worker = async function () {
       for (var n = rest.shift(); n && live(); n = rest.shift()) {
-        if (bodyText[n.id]) continue
+        if (indexedBody(n)) continue
         var hit = noteCache.get(n.id)
-        if (hit && hit.d.content_version === n.content_version) { setBodyText(n.id, plainText(hit.d.note_type, hit.content)); continue }
-        if ((n.size || 0) > SEARCH_FETCH_MAX_BYTES) { bodyText[n.id] = { text: '', low: '' }; continue }
+        if (hit && hit.d.content_version === n.content_version) { setBodyText(n.id, plainText(hit.d.note_type, hit.content), n.content_version); continue }
+        if ((n.size || 0) > SEARCH_FETCH_MAX_BYTES) continue
         try {
           var d = await apiGet('/notes/api/notes/' + encodeURIComponent(n.id)), nk = await noteKeyOf(d, mk)
-          setBodyText(n.id, plainText(d.note_type, d.encrypted_content ? await decContent(d.encrypted_content, nk) : ''))
-        } catch (e) { bodyText[n.id] = { text: '', low: '' } }
+          var content = d.encrypted_content ? await decContent(d.encrypted_content, nk) : ''
+          if (live() && d.content_version === n.content_version) setBodyText(n.id, plainText(d.note_type, content), d.content_version)
+        } catch (e) {} // Leave failures unindexed for the next search, not a tight retry loop.
         // Each note is decoded and parsed on the main thread: let typing and painting in between.
         await new Promise(function (resolve) { setTimeout(resolve, 0) })
       }
     }
     if (live()) await Promise.all([worker(), worker(), worker(), worker()])
     indexing = 0
-    if (S.query.trim().length > 1) { renderList(); indexBodies() } // the view may have changed meanwhile
+    if (S.query.trim().length > 1) { renderList(); if (gen !== indexGen) indexBodies() }
   }
   // Where the search matched in the text (not for title matches, which the row already shows).
   function snippet (n, q) {
-    var body = q && bodyText[n.id], at = q && body && (n._title || '').toLowerCase().indexOf(q) < 0 ? body.low.indexOf(q) : -1
+    var body = q && indexedBody(n), at = q && body && (n._title || '').toLowerCase().indexOf(q) < 0 ? body.low.indexOf(q) : -1
     return at < 0 ? '' : (at > 24 ? '…' : '') + body.text.slice(Math.max(0, at - 24), at + q.length + 48)
   }
 
@@ -461,7 +482,7 @@
       (col ? '<span class="nt-switch-dot" style="--nb-color:' + col + '"></span>' : '') + '<span class="nt-switch-name">' + esc(viewTitle()) + '</span>' +
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button></h2>' +
       (S.view !== 'trash' ? '<button type="button" class="nt-newnote" id="ntNewNote" title="New note, canvas or notebook" aria-label="New" aria-haspopup="menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5.5v13M5.5 12h13"/></svg><span>New</span><svg class="nt-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 10 5 5 5-5"/></svg></button>'
-        : S.notes.length ? '<button type="button" class="nt-newnote nt-empty-trash" id="ntEmptyTrash">Empty trash</button>' : '') + '</div>'
+        : S.notes.length || S.trashedNotebooks.length ? '<button type="button" class="nt-newnote nt-empty-trash" id="ntEmptyTrash">Empty trash</button>' : '') + '</div>'
   }
   function renderList (query, animate) {
     // Entrance only on fresh data loads — note clicks / search re-renders
@@ -470,7 +491,7 @@
     if (query != null) S.query = query
     var notes = S.notes.slice()
     var q = S.query.toLowerCase()
-    if (q) notes = notes.filter(function (n) { var body = bodyText[n.id]; return (n._title || '').toLowerCase().indexOf(q) >= 0 || (body ? body.low : '').indexOf(q) >= 0 || (n._tags || []).join(' ').toLowerCase().indexOf(q) >= 0 })
+    if (q) notes = notes.filter(function (n) { var body = indexedBody(n); return (n._title || '').toLowerCase().indexOf(q) >= 0 || (body ? body.low : '').indexOf(q) >= 0 || (n._tags || []).join(' ').toLowerCase().indexOf(q) >= 0 })
     notes.sort(function (a, b) { return (b.is_pinned ? 1 : 0) - (a.is_pinned ? 1 : 0) || ((b.updated_at || '') < (a.updated_at || '') ? -1 : 1) })
     var pinned = S.view === 'trash' ? 0 : notes.filter(function (n) { return n.is_pinned }).length
     var nbById = new Map(S.notebooks.map(function (nb) { return [String(nb.id), nb] }))
@@ -478,8 +499,19 @@
       var label = pinned && (i === 0 || i === pinned) ? sectionLabel(i ? 'Notes' : 'Pinned', i ? notes.length - pinned : pinned) : ''
       return label + rowHtml(n, q, pinned, nbById)
     }).join('')
+    if (S.view === 'trash') {
+      var notebooks = S.trashedNotebooks.filter(function (nb) { return nb._name.toLowerCase().indexOf(q) >= 0 })
+      if (notebooks.length) items = sectionLabel('Notebooks', notebooks.length) + notebooks.map(trashedNotebookRow).join('') + (items ? sectionLabel('Notes', notes.length) + items : '')
+    }
     listItemsEl().innerHTML = items || listEmpty(S.query.trim())
     if (animate) { var its = listEl.querySelectorAll('.nt-item'); for (var ii = 0; ii < its.length; ii++) its[ii].style.setProperty('--i', ii) }
+  }
+  function trashedNotebookRow (nb) {
+    return '<div class="nt-item" data-trash-notebook="' + esc(nb.id) + '">' +
+      '<span class="nt-item-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">' + NI.notebook + '</svg></span>' +
+      '<div class="nt-item-main"><span class="nt-item-title"><span class="nt-item-name">' + esc(nb._name) + '</span></span>' +
+      '<div><button type="button" class="nt-newnote" data-restore-notebook>Restore</button> ' +
+      '<button type="button" class="nt-newnote nt-empty-trash" data-delete-notebook>Delete forever</button></div></div></div>'
   }
   // pinned: the list has a Pinned section, so a row needs no pin of its own.
   function rowHtml (n, q, pinned, nbById) {
@@ -526,7 +558,7 @@
   function sectionLabel (label, count) { return '<div class="nt-section">' + label + '<span>' + count + '</span></div>' }
   function listEmpty (q) {
     var copy = q ? (indexing ? ['Searching…', 'Looking through the text of your notes.'] : ['No matches', 'No notes contain “' + esc(q) + '”.'])
-      : S.view === 'trash' ? ['Trash is empty', 'Notes you move to the trash show up here.']
+      : S.view === 'trash' ? ['Trash is empty', 'Notes and notebooks you move to the trash show up here.']
       : S.view === 'all' ? ['No notes yet', 'Notes and canvases you create show up here.']
       : S.view === 'unfiled' ? ['No unfiled notes', 'Notes that are not in a notebook show up here.']
       : ['This notebook is empty', 'Create a note here, or move one in from its menu.']
@@ -571,7 +603,7 @@
   // After this tab's own PUT the copy follows it (the fields written, the server's new tag); content: a content save's body.
   function cacheNoteWrite (id, fields, resp, content) {
     var hit = noteCache.get(id); if (!hit) return
-    // The list may have refreshed past this body. Check before applyMetadataVersion mutates the shared metadata.
+    // The cached metadata may alias S.meta. Check its base before advancing either version.
     if (!resp || !resp.etag || hit.d.content_version !== fields.expected_content_version) { dropCachedNote(id); return }
     Object.keys(fields).forEach(function (key) { if (!/^(encrypted_content|encrypted_search_text|search_text_nonce|expected_content_version|force_version)$/.test(key)) hit.d[key] = fields[key] })
     hit.d.content_version = resp.content_version
@@ -599,7 +631,7 @@
     S.pendingOpenId = id
     S.openedBlank = false
     if (S.canvas && S.canvas.flush) S.canvas.flush()
-    if (S.dirty) await saveNote()
+    if (S.dirty && !S.isSaving) await saveNote()
     if (seq !== S.openSeq) return
     if (S.dirty) {
       // A save is still in flight or a retry is queued — saveNote's finally
@@ -660,6 +692,10 @@
       if (d.note_type === 'canvas') await (engine || loadCanvasEngine().catch(function () {})) // renderCanvasNote reports a failed load
       if (seq !== S.openSeq || S.pendingOpenId !== id) return
       S.noteKey = noteKey; S.meta = d; S.ver = d.content_version || 1; S.saveBytes = (d.encrypted_content || '').length || d.size || 0
+      if (S.ver > n.content_version) {
+        n.content_version = S.ver
+        if (S.query.trim().length > 1) { setBodyText(id, plainText(d.note_type, content), S.ver); renderList() }
+      }
       if (d.note_type === 'canvas') {
         var canvasData
         try { canvasData = validateCanvasData(JSON.parse(content || '{"blocks":[]}')) } catch (e) { canvasData = null }
@@ -1459,9 +1495,14 @@
     return run
   }
 
-  async function saveNote () {
+  var activeSave = null
+  function saveNote () {
+    if (S.isSaving) { S.saveAgain = true; return activeSave }
     if (!S.dirty) return
-    if (S.isSaving) { S.saveAgain = true; return }
+    activeSave = saveEditor()
+    return activeSave
+  }
+  async function saveEditor () {
     // Fail closed: one snapshot, taken together, and every element must be
     // present. A missing key/version/type means the editor is mid-swap, and
     // writing then is what encrypted note A's body under A's key into note B.
@@ -1527,7 +1568,8 @@
         var r = await apiSend('PUT', '/notes/api/notes/' + encodeURIComponent(snap.id), fields)
         // Inside the queue, so the next queued write already sends this version.
         cacheNoteWrite(snap.id, fields, r, body)
-        applyMetadataVersion(snap.id, { content_version: r.content_version || (snap.ver + 1) })
+        applyMetadataVersion(snap.id, r, snap.ver)
+        setBodyText(snap.id, text, r.content_version)
         return r
       })
       if (!resp) { S.saveAgain = true; setSaveState('Unsaved'); return }
@@ -1536,7 +1578,6 @@
       S.saveFailures = 0
       S.saveBlocked = false
       S.titles[snap.id] = title
-      noteSaved(snap.id, text)
       if (n) { n._title = title; n.updated_at = resp.updated_at || new Date().toISOString() }
       if (S.editRevision === saveRevision) { S.dirty = false; setSaveState('Saved'); setTimeout(function () { if (!S.dirty) setSaveState('') }, 1400) }
       else { S.dirty = true; S.saveAgain = true; setSaveState('Unsaved') }
@@ -1687,20 +1728,26 @@
       payload.expected_content_version = noteVersion(id)
       var resp = await apiSend('PUT', '/notes/api/notes/' + encodeURIComponent(id), payload)
       cacheNoteWrite(id, payload, resp)
-      // A note opened during this PUT may have a different body from the list version we pinned.
-      if (S.noteId !== id || S.ver === payload.expected_content_version) applyMetadataVersion(id, resp)
+      var body = bodyText[id]
+      if (body && body.version === payload.expected_content_version) body.version = resp.content_version
+      applyMetadataVersion(id, resp, payload.expected_content_version)
+      if (S.query.trim().length > 1) indexBodies()
       return resp
     })
   }
 
-  function applyMetadataVersion (id, response) {
+  function applyMetadataVersion (id, response, expected) {
     if (!response || !response.content_version) return
-    var n = noteById(id)
+    var n = S.notes.find(function (row) { return row.id === id })
     // The server stamps updated_at on pin/colour/rename/move too: follow it, or the list reorders on the next reload.
-    if (n && response.updated_at) n.updated_at = response.updated_at
-    if (n) n.content_version = response.content_version
-    if (S.noteId === id) S.ver = response.content_version
-    if (S.meta && S.meta.id === id) S.meta.content_version = response.content_version
+    if (n && n.content_version < response.content_version) {
+      if (response.updated_at) n.updated_at = response.updated_at
+      n.content_version = response.content_version
+    }
+    if (expected != null && S.noteId === id && S.ver === expected) {
+      S.ver = response.content_version
+      if (S.meta && S.meta.id === id) S.meta.content_version = response.content_version
+    }
   }
 
   // The empty state has no back button, so a phone must return to the list
@@ -1716,10 +1763,14 @@
 
   // Trashing the open note while it has unsaved edits would silently lose them.
   async function flushIfOpen (id) {
-    if (S.noteId !== id || !S.dirty) return true
+    if (S.noteId !== id) return true
     if (S.canvas && S.canvas.flush) S.canvas.flush()
-    await saveNote()
-    return !S.dirty
+    if (S.isSaving) {
+      await activeSave
+      if (S.noteId !== id || S.saveBlocked || S.saveFailures) return false
+    }
+    if (S.dirty) await saveNote()
+    return S.noteId === id && !S.dirty
   }
 
   // Sets a field on the note's list row and on the open note's fetched copy (they are separate objects).
@@ -1785,7 +1836,7 @@
   }
 
   // ---- Version history -------------------------------------------------------
-  // A restore reuses the selected ciphertext and requires the server to keep what it replaces.
+  // A restore writes the selected ciphertext with a mandatory snapshot. Keep the current editor intact until both commit.
   async function versionMenu () {
     var id = S.noteId, x = S.menuX, y = S.menuY
     try {
@@ -1798,43 +1849,46 @@
     } catch (e) { toast('Could not load versions', 'error') }
   }
   async function restoreVersion (id, versionId, label) {
-    var revision = S.editRevision, url = '/notes/api/notes/' + encodeURIComponent(id)
+    var seq = S.openSeq, revision = S.editRevision
     if (!(await confirmDanger('Restore this version?', 'The note goes back to how it was on ' + label + '. What it holds now is kept as a version.', 'Restore'))) return
+    if (seq !== S.openSeq || revision !== S.editRevision || S.noteId !== id || !S.noteKey || !S.editorReady) return
     try {
-      if (S.noteId !== id || !S.noteKey || !S.editorReady || S.editRevision !== revision) return
       if (!(await flushIfOpen(id))) { toast('Save the note before restoring a version', 'error'); return }
-      if (S.editRevision !== revision) return
-      var snap = saveSnapshot()
-      var d = await apiGet(url + '/versions/' + versionId)
-      var content = await decContent(d.encrypted_content, snap.key)
+      if (seq !== S.openSeq || revision !== S.editRevision || S.noteId !== id || !S.editorReady) return
+      var snap = saveSnapshot(), url = '/notes/api/notes/' + encodeURIComponent(id)
+      var d = await apiGet(url + '/versions/' + encodeURIComponent(versionId))
+      if (!d.encrypted_content || String(d.id) !== String(versionId)) throw new Error('BAD VERSION')
+      var content = await decContent(d.encrypted_content, snap.key), data
       if (snap.type === 'canvas') {
-        var data = validateCanvasData(JSON.parse(content || '{"blocks":[]}'), NOTES_INLINE_BUDGET_BYTES); if (!data) throw new Error('BAD CANVAS')
+        data = validateCanvasData(JSON.parse(content), NOTES_INLINE_BUDGET_BYTES)
+        if (!data) throw new Error('BAD CANVAS')
       }
       var text = searchText(plainText(snap.type, content)), textEnc = await OneGyCrypto.encryptFileName(text, snap.key)
       await queueWrite(async function () {
-        if (!snapshotIsCurrent(snap) || S.editRevision !== revision) return
-        // Keep the editor intact until the server has committed both the snapshot and the replacement.
+        if (seq !== S.openSeq || !snapshotIsCurrent(snap) || revision !== S.editRevision || S.dirty || !S.editorReady) throw new Error('EDITOR CHANGED')
         var fields = {
           encrypted_content: d.encrypted_content, content_nonce: contentNonceOf(d.encrypted_content),
           encrypted_search_text: textEnc.encryptedName, search_text_nonce: textEnc.nameNonce,
           expected_content_version: snap.ver, force_version: true
         }
-        var target = $(snap.type === 'canvas' ? 'ntCanvas' : 'ntBody'), resp
+        var target = $(snap.type === 'canvas' ? 'ntCanvas' : 'ntBody'), result
         target.inert = true
-        try { resp = await apiSend('PUT', url, fields) } finally { target.inert = false }
-        if (!resp.success || !resp.content_version) throw new Error('RESTORE NOT CONFIRMED')
-        if (!snapshotIsCurrent(snap) || S.editRevision !== revision) { dropCachedNote(id); return }
-        cacheNoteWrite(id, fields, resp, content)
-        applyMetadataVersion(id, resp)
-        S.editRevision++; S.saveBytes = resp.size
-        if (snap.type === 'canvas') {
+        try { result = await apiSend('PUT', url, fields) } finally { target.inert = false }
+        // A different mount of this note may still hold the old body. Never authorize it to write over the restore.
+        if (seq !== S.openSeq) dropCachedNote(id)
+        else cacheNoteWrite(id, fields, result, content)
+        applyMetadataVersion(id, result, seq === S.openSeq ? snap.ver : null)
+        setBodyText(id, text, result.content_version)
+        renderList()
+        if (seq !== S.openSeq || S.noteId !== id || !S.editorReady) return
+        if (revision !== S.editRevision || S.dirty) { toast('Version saved. Your newer edits are still in the editor'); return }
+        S.editRevision++; S.saveBytes = d.encrypted_content.length
+        if (data) {
           var title = titleValue($('ntTitle')); destroyCanvas(); renderCanvasNote(title, data, false)
         } else { target.replaceChildren(sanitizeToFragment(content)); inkHighlights(target) }
-        noteSaved(id, text)
-        var n = noteById(id); if (n) patchSavedRow(n)
         toast('Version restored', 'success')
       })
-    } catch (e) { toast((e.body && e.body.error) || 'Could not restore that version', 'error') }
+    } catch (e) { toast((e.body && e.body.error) || 'Could not confirm version restore', 'error') }
   }
 
   // ---- Export, print, find, outline (the open note) ----------------------------
@@ -2026,19 +2080,33 @@
     } catch (e) { undo(); toast('Could not restore', 'error') }
   }
 
+  async function changeTrashedNotebook (id, permanent) {
+    var nb = S.trashedNotebooks.find(function (x) { return String(x.id) === String(id) })
+    if (!nb || S.view !== 'trash') return
+    if (permanent && !(await confirmDanger('Delete “' + nb._name + '” forever?', 'The notebook and all its trashed notes will be permanently deleted. This cannot be undone.', 'Delete forever'))) return
+    try {
+      var url = '/notes/api/notebooks/' + encodeURIComponent(nb.id)
+      if (permanent) await apiSend('DELETE', url + '?permanent=true', null)
+      else await apiSend('POST', url + '/restore', {})
+      if (S.meta && S.meta.is_trashed && String(S.meta.notebook_id) === String(nb.id)) closeEditor()
+      toast(permanent ? 'NOTEBOOK DELETED' : 'NOTEBOOK RESTORED', 'success')
+      await loadAll() // The server restores only notes trashed with the notebook.
+    } catch (e) { toast(permanent ? 'COULD NOT DELETE NOTEBOOK' : 'COULD NOT RESTORE NOTEBOOK', 'error') }
+  }
+
   async function emptyTrash () {
     if (!(await confirmDanger('Empty the trash?', 'Everything in the trash will be deleted permanently. This cannot be undone.', 'Empty trash'))) return
     // Only close the editor if it shows one of the deleted notes: a live note
     // left open while browsing the trash may hold unsaved edits.
-    var trashed = S.view === 'trash' ? S.notes.map(function (n) { return n.id }) : [], undo = listSnapshot()
-    if (S.view === 'trash') S.notes = []
+    var trashed = S.view === 'trash' ? S.notes.map(function (n) { return n.id }) : [], undo = listSnapshot(), notebooks = S.trashedNotebooks
+    if (S.view === 'trash') { S.notes = []; S.trashedNotebooks = [] }
     S.trashCount = 0
     renderList()
     try {
       await apiSend('DELETE', '/notes/api/trash', null)
       toast('Trash emptied', 'success')
       trashed.forEach(clearEditorIfOpen); trashed.forEach(dropCachedNote)
-    } catch (e) { undo(); toast('Could not empty trash', 'error') }
+    } catch (e) { if (S.view === 'trash') S.trashedNotebooks = notebooks; undo(); toast('Could not empty trash', 'error') }
   }
 
   // ---- Context menus -------------------------------------------------------
@@ -2107,7 +2175,7 @@
     if (S.view === 'trash') {
       return [
         { header: 'Trash' },
-        { label: 'Empty trash', icon: NI.trash, danger: true, disabled: !S.notes.length, action: function () { emptyTrash() } }
+        { label: 'Empty trash', icon: NI.trash, danger: true, disabled: !S.notes.length && !S.trashedNotebooks.length, action: function () { emptyTrash() } }
       ]
     }
     return [
@@ -2189,7 +2257,7 @@
       await apiSend('DELETE', '/notes/api/notebooks/' + nb.id, null)
       toast('Notebook deleted', 'success')
       // Its notes are in the trash now. Not optimistic: All notes can only be shown once the server has moved them.
-      S.notebooks = S.notebooks.filter(function (x) { return x !== nb }); S.trashCount += count
+      S.notebooks = S.notebooks.filter(function (x) { return x !== nb }); S.trashCount += count + 1
       if (String(S.view) === String(nb.id)) { S.view = 'all'; loadNotes() } else { S.notes = S.notes.filter(function (n) { return String(n.notebook_id) !== String(nb.id) }); renderList() }
     } catch (e) { toast('Could not delete notebook', 'error') }
   }
@@ -2276,13 +2344,15 @@
       // A second click on the button closes its menu (RdMenu already did, on mousedown).
       var newBtn = e.target.closest('#ntNewNote, #ntSwitch'); if (newBtn) { if (e.detail === 0 || !newMenuWasOpen) openNewMenu(newBtn, e.detail === 0); return } // detail 0 = keyboard: no mousedown ever resets the flag
       if (e.target.closest('#ntEmptyTrash')) { emptyTrash(); return }
+      var nb = e.target.closest('[data-trash-notebook]')
+      if (nb && e.target.closest('[data-restore-notebook], [data-delete-notebook]')) { changeTrashedNotebook(nb.getAttribute('data-trash-notebook'), !!e.target.closest('[data-delete-notebook]')); return }
       // Clicking the note that is already open just shows it: reloading it threw away the caret and scroll position.
       var it = e.target.closest('[data-note]'); if (it) { if (it.getAttribute('data-note') !== S.noteId || !S.editorReady) openNote(it.getAttribute('data-note')); showEditorMobile(); return }
     })
     // Right-click: note card menu, or the create menu on empty list space.
     listEl.addEventListener('contextmenu', function (e) {
       if (!hasMenu()) return
-      if (e.target.closest('#ntSearch') || e.target.closest('.nt-list-head')) return
+      if (e.target.closest('#ntSearch, .nt-list-head, [data-trash-notebook]')) return
       var it = e.target.closest('[data-note]')
       e.preventDefault()
       if (it) openNoteMenu(e.clientX, e.clientY, it.getAttribute('data-note'))
@@ -2347,6 +2417,7 @@
   // (and starts the body index) once instead of on every key.
   var searchTimer = null, searchPending = false
   function searchInput (value) {
+    if (value.trim().length < 2) indexGen++
     S.query = value
     if (searchTimer) { searchPending = true; clearTimeout(searchTimer) } else runSearch()
     searchTimer = setTimeout(function () { searchTimer = null; if (searchPending) { searchPending = false; runSearch() } }, 150)

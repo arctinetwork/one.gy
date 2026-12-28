@@ -31,28 +31,47 @@ export function treePicker({ mode = 'folder', onChange = () => {}, e2ee = true }
   const pathOf = () => `/${trail.slice(1).map((t) => t.name).join('/')}`;
 
   function selection() {
+    if (!listing) return null;
     return mode === 'folder'
       ? { id: current().id, path: pathOf() }
       : { ids: [...ticked.keys()], items: [...ticked.values()] };
   }
 
+  function invalidate() {
+    listing = null;
+    newFolder.disabled = true;
+    clear(list);
+    renderCrumbs();
+    onChange(null);
+  }
+
   async function load(id) {
     const mine = ++loadSeq;
     status.textContent = 'Loading…';
-    clear(list);
-    let next;
-    let failed = '';
+    invalidate();
+    const next = { folders: [], files: [] };
     try {
-      next = await rpc('remote.list', { folder_id: id });
+      let offset = 0;
+      for (;;) {
+        const page = await rpc('remote.list', { folder_id: id, folders_only: mode === 'folder', limit: 10000, offset });
+        if (mine !== loadSeq) return;
+        next.folders.push(...page.folders);
+        next.files.push(...page.files);
+        if (page.next_offset == null) break;
+        if (page.next_offset <= offset || page.next_offset !== next.folders.length + next.files.length) {
+          throw new Error('Invalid folder listing offset.');
+        }
+        offset = page.next_offset;
+      }
     } catch (err) {
-      next = { folders: [], files: [] };
-      failed = err.message;
+      if (mine === loadSeq) status.textContent = err.message || 'Cannot load this folder.';
+      return;
     }
     // Another folder was opened meanwhile: its listing is the one to show.
     if (mine !== loadSeq) return;
     listing = next;
-    status.textContent = failed;
-    renderCrumbs();
+    status.textContent = '';
+    newFolder.disabled = false;
     renderList();
     onChange(selection());
   }
@@ -119,12 +138,21 @@ export function treePicker({ mode = 'folder', onChange = () => {}, e2ee = true }
 
   async function createFolder() {
     const name = await promptDialog({ title: 'New folder', label: 'Folder name', confirmLabel: 'Create' });
-    if (!name) return;
+    if (!name || !listing) return;
+    const mine = ++loadSeq;
+    const parent = listing;
+    status.textContent = 'Creating…';
+    invalidate();
     try {
       const folder = await rpc('remote.createFolder', { parent_id: current().id, name, e2ee });
-      enter(folder);
+      if (mine === loadSeq) enter(folder);
     } catch (err) {
+      if (mine !== loadSeq) return;
       status.textContent = err.message;
+      listing = parent;
+      newFolder.disabled = false;
+      renderList();
+      onChange(selection());
     }
   }
 
@@ -136,9 +164,9 @@ export function treePicker({ mode = 'folder', onChange = () => {}, e2ee = true }
 export function pickRemote({ title, mode = 'folder', confirmLabel = 'Choose' }) {
   return new Promise((resolve) => {
     let result = null;
-    let sel = null;
-    const picker = treePicker({ mode, onChange: (s) => { sel = s; } });
-    openDialog({
+    let dialog;
+    const picker = treePicker({ mode, onChange: () => dialog?.setBusy(false) });
+    dialog = openDialog({
       title,
       wide: true,
       body: picker.el,
@@ -148,8 +176,14 @@ export function pickRemote({ title, mode = 'folder', confirmLabel = 'Choose' }) 
         {
           label: confirmLabel,
           kind: 'primary',
+          disabled: () => {
+            const sel = picker.selection();
+            return !sel || (mode === 'items' && !sel.ids.length);
+          },
           run: () => {
-            if (mode === 'items' && (!sel || !sel.ids.length)) throw new Error('Tick at least one item.');
+            const sel = picker.selection();
+            if (!sel) throw new Error('Wait for the folder to load.');
+            if (mode === 'items' && !sel.ids.length) throw new Error('Tick at least one item.');
             result = sel;
           },
         },

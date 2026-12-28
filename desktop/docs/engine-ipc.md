@@ -10,7 +10,9 @@ The contract between `client/internal/ipc` (server; the engine is the
   0600). Without `XDG_RUNTIME_DIR`: `<state dir>/run/engine.sock`.
 - Windows: named pipe `\\.\pipe\onegy-engine-<USERNAME>`, DACL = current user only
   (the pipe keeps its name from before the engine became `onegy daemon`).
-- Framing: one JSON object per line (`\n`-terminated, UTF-8). JSON-RPC 2.0. A
+- Framing: one JSON object per line (`\n`-terminated, UTF-8), at most 16 MiB
+  including the newline. Oversized replies become `response_too_large` errors;
+  oversized events are dropped without closing the connection. JSON-RPC 2.0. A
   connection runs at most 64 calls at once; the engine reads further frames as
   calls finish.
 - The engine also accepts `--socket <path>` (tests, multiple instances) and
@@ -48,7 +50,7 @@ lock is on: unlock with the PIN or password first), `invalid_credentials`,
 `totp_required`, `invalid_totp`, `captcha_required`, `device_revoked`,
 `invalid_pin`, `pin_locked`, `pin_expired`, `pin_not_set`, `pin_required`,
 `password_required`, `rate_limited`, `forbidden`,
-`validation_failed` (`data.errors`), `not_found`, `offline`, `server_error`,
+`validation_failed` (`data.errors`), `not_found`, `offline`, `server_error`, `response_too_large`,
 `internal`.
 Numeric `code`: `-32700` parse error, `-32600` invalid request, `-32601` unknown
 method (`not_found`), `-32602` invalid params (`validation_failed`), `-32000` every
@@ -170,6 +172,7 @@ merge); unknown keys are rejected.
 | Method | Params | Result |
 |---|---|---|
 | `engine.info` | — | `{"version", "protocol": 1, "state_dir", "platform"}` |
+| `engine.status` | — | Current `status` event payload. Check `active_work` before restarting, even when `state` shows issues or a pause. |
 | `engine.shutdown` | — | `{}`; engine reaches a safe point, then exits |
 | `engine.nudge` | — | `{}`; poll the server now |
 | `engine.environment` | `{"on_battery": bool, "metered": bool}` | `{}`; the app reports power/network changes; syncs whose (inherited) `battery`/`metered` policy is `pause` pause while it holds |
@@ -187,17 +190,18 @@ merge); unknown keys are rejected.
 | `account.signOut` | `{"revoke": true}` | `{}`; pauses syncs, wipes keys, keeps files |
 | `account.webSession` | — | `{"ticket", "url"}` (main process only): load `url` with header `X-Onegy-Desktop-Ticket: <ticket>` to sign the site view in; `app_locked` while locked |
 | `account.webUnlockKey` | — | `{"master_key_b64"}` or error `locked`; only when `web_unlock` and the app is unlocked (`app_locked` otherwise) |
-| `remote.list` | `{"folder_id": null}` | `{"folder": node|null, "folders": [...], "files": [...]}`, names decrypted, + `size_plain` |
+| `remote.list` | `{"folder_id": null, "limit"?: 10000, "offset"?: 0, "folders_only"?: false}` | `{"folder": node|null, "folders": [...], "files": [...], "next_offset"?: number}`, names decrypted, + `size_plain` |
 | `remote.createFolder` | `{"parent_id", "name", "e2ee": true}` | folder node |
 | `syncs.list` | — | `[Sync]` |
 | `syncs.validate` | `{"local_path", "remote_folder_id"?, "type", "initial"?}`; `remote_folder_id` omitted (not `null`, which is the drive root) = local checks only, no `remote` in the result | `{"ok", "errors": [{"code","message"}], "warnings": [...], "fs": {"kind","case_sensitive","free_bytes"}, "local": {"files","bytes"}, "remote": {"files","bytes"}}` |
 | `syncs.preview` | `{"config": Sync-without-id, "initial": "merge"|"local_source"|"remote_source"}`; `config.ignore_rules` (optional string) = `.onegyignore` text that applies from the first scan; `syncs.create` writes it to the root | `{"uploads": {"count","bytes"}, "downloads": {"count","bytes"}, "conflicts", "deletions", "items": [{"action","path","size"}] (≤200)}` |
-| `syncs.create` | `{"config", "initial"}`; `config.ignore_rules` as for preview (else the defaults, unless the folder already has a `.onegyignore`) | `Sync` |
+| `syncs.create` | `{"config", "initial", "expected_ignore_rules"?}`; `config.ignore_rules` as for preview (else the defaults, unless the folder already has a `.onegyignore`) | `Sync` |
 | `syncs.update` | `{"id", "patch"}` | `Sync` |
 | `syncs.remove` | `{"id", "release_backup"?: false}` | `{}`; never deletes local files; `release_backup` turns a backup sync's one.gy folder into a normal folder first |
 | `syncs.backupTarget` | `{"local_path", "create"?: false}` | `{"folder_id": int|null, "path": "/Backups/<device>/<folder>", "exists"}`; `create` makes the missing E2EE folders (idempotent) |
 | `syncs.clearDebris` | `{"id"}` | `{}`; deletes the sync's `.onegy/debris` now |
-| `syncs.pause` / `syncs.resume` | `{"id"?}` (none = all) | `{}` |
+| `syncs.pause` / `syncs.resume` | `{"id"?}` (none = all) | `{}`; manual pause supersedes a timed pause |
+| `syncs.timedPause` | `{"server", "device_id", "previous", "until"}` (Unix milliseconds) | `{"changed": n}`; `previous` is the old timer deadline or 0. `until` 0 resumes only rows still owned by that timer and device. |
 | `syncs.syncNow` | `{"id"}` | `{}` |
 | `syncs.verify` | `{"id"}` | `{"matches","differs","missing"}` (async; progress via events) |
 | `syncs.ignoreRules` | `{"id"}` | `{"text"}` (contents of `.onegyignore`) |
@@ -229,6 +233,12 @@ Notes:
   material (no wrapped keys, ciphertext names or meta); `name` is decrypted,
   `name_error: true` when it cannot be, files add `size_plain`. `folder_id: 0`
   means the drive root.
+- `remote.list`: pass `limit` (1–10000) to page through folders, then files,
+  each group sorted by case-insensitive name. Use `folders_only: true` to skip
+  files. Start at `offset: 0`; repeat with the returned `next_offset` until it
+  is absent. A page can be shorter than `limit` to fit the frame. Each call
+  reads the current cache, not a pinned snapshot. Without `limit`, the engine
+  returns the complete listing or `response_too_large`, never a partial result.
 - `syncs.validate` always runs the local checks. Error codes: `invalid_type`,
   `local_invalid`, `local_missing`, `local_not_dir`, `local_not_writable`,
   `system_path`, `state_dir_overlap`, `local_overlap`, `remote_missing`,
@@ -242,6 +252,7 @@ Notes:
   `low_space`, `quota`, `local_count_partial`. `syncs.create` / `syncs.update`
   fail with `validation_failed` carrying the same codes (plus `invalid` per
   field and `fixed_field`).
+- `syncs.create` accepts the wizard's original `.onegyignore` as `expected_ignore_rules`: `null` means the file must still be absent; a string must match exactly, including BOM and line endings. Omitting it keeps the CLI's existing behavior. A mismatch after validation returns `validation_failed` with `ignore_rules_changed` before the root is claimed. Review the current file before retrying.
 - `syncs.create` resolves symlinks in `local_path` and writes `.onegy/sync.json`.
   `syncs.remove` deletes the engine's files in `.onegy` but keeps `debris/`.
   To also delete the local folder, the app checks that `.onegy/sync.json`
@@ -323,7 +334,7 @@ Notifications from the engine: `{"jsonrpc": "2.0", "method": "event", "params": 
 
 | type | data |
 |---|---|
-| `status` | `{"state": "up_to_date|syncing|paused|offline|issues|locked|signed_out", "pending": n, "bps_up", "bps_down", "paused_up", "paused_down"}` (overall, ≤1/s; `paused_*`: that direction is paused by `transfers.pause`, so its queued transfers wait with a `note`) |
+| `status` | `{"state": "up_to_date|syncing|paused|offline|issues|locked|signed_out", "active_work": bool, "pending": n, "bps_up", "bps_down", "paused_up", "paused_down"}` (overall, ≤1/s; `paused_*`: that direction is paused by `transfers.pause`, so its queued transfers wait with a `note`) |
 | `sync` | `Sync` (on any change; progress and `detail` ≤1/s) |
 | `transfer` | `Transfer` (throttled ≤4/s per transfer; phase, note and state changes at once) |
 | `issue` | `Issue` (new or resolved; resolved has `"resolved": true`) |

@@ -5,6 +5,7 @@ import (
 	"path"
 	"sort"
 
+	"github.com/tifuck/one.gy/client/internal/api"
 	"github.com/tifuck/one.gy/client/internal/localfs"
 )
 
@@ -125,6 +126,32 @@ func (r *run) fileCount(id string) int {
 		}
 	}
 	return n
+}
+
+// guardRemoteTrash binds surviving folder deletes to the planned snapshot,
+// never to a later cache read at execution or recovery. An emptied duplicate
+// has no descendants, so its only possible guard is "empty".
+func (r *run) guardRemoteTrash() {
+	for i := range r.ops {
+		o := &r.ops[i]
+		if o.Kind != TrashRemote || o.EntryKind != localfs.KindDir {
+			continue
+		}
+		var subtree api.Subtree
+		var walk func(string)
+		walk = func(parent string) {
+			for _, c := range r.kids[parent] {
+				if c.Kind == localfs.KindDir {
+					subtree.Add("folder", c.ID, parent, c.Seq)
+					walk(c.ID)
+				} else {
+					subtree.Add("file", c.ID, parent, c.Seq)
+				}
+			}
+		}
+		walk(o.RemoteID)
+		o.RemoteSubtree = subtree.Guard()
+	}
 }
 
 // clash handles siblings that map to the same local name (plan 7.7 issues:

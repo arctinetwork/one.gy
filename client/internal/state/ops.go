@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -62,8 +63,16 @@ func (s *DB) InsertOp(ctx context.Context, o *OpRow) error {
 
 // SetOpState records a new state (and the updated record) before the next side effect.
 func (s *DB) SetOpState(ctx context.Context, id int64, state, pre string) error {
-	_, err := s.ExecContext(ctx, `UPDATE op SET state = ?, pre_json = ? WHERE id = ?`, state, pre, id)
-	return err
+	res, err := s.ExecContext(ctx, `UPDATE op SET state = ?, pre_json = ? WHERE id = ?`, state, pre, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return sql.ErrNoRows // never perform a side effect without a journal row
+	}
+	return nil
 }
 
 // FinishOp ends an op (committed, failed or superseded). Committing goes
@@ -272,23 +281,43 @@ func (s *DB) TakeDebris(ctx context.Context, syncID string, cutoff time.Time) ([
 	return out, err
 }
 
-// OldDebris returns the debris paths of a sync moved there before cutoff
-// (the records stay until DropDebris).
+// OldDebris returns paths safe to remove; records stay until DropDebris.
+// Legacy day buckets could hold newer files inside older deleted folders.
+// Cleanup also prunes empty directories throughout the bucket, so retain it
+// until every entry expires. New buckets hold just one operation.
 func (s *DB) OldDebris(ctx context.Context, syncID string, cutoff time.Time) ([]string, error) {
-	rows, err := s.QueryContext(ctx, `SELECT debris_path FROM debris WHERE sync_id = ? AND at < ?`, syncID, cutoff.UTC().Format(time.RFC3339Nano))
+	rows, err := s.QueryContext(ctx, `SELECT debris_path, at FROM debris WHERE sync_id = ?`, syncID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []string
+	bucket := func(p string) string {
+		b, _, _ := strings.Cut(strings.TrimPrefix(p, ".onegy/debris/"), "/")
+		return b
+	}
+	keep := make(map[string]bool)
+	var old []string
 	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
+		var p, at string
+		if err := rows.Scan(&p, &at); err != nil {
 			return nil, err
 		}
-		out = append(out, p)
+		if t, err := time.Parse(time.RFC3339Nano, at); err != nil || !t.Before(cutoff) {
+			keep[bucket(p)] = true
+		} else {
+			old = append(old, p)
+		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := old[:0]
+	for _, p := range old {
+		if !keep[bucket(p)] {
+			out = append(out, p)
+		}
+	}
+	return out, nil
 }
 
 // DropDebris forgets a debris path (deleted, or not one to delete).

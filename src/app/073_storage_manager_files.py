@@ -18,6 +18,74 @@ class _StorageManagerFiles:
             raise RuntimeError('LOCAL STORAGE BACKEND NOT READY')
         return local_backend
 
+    def claimed_upload_source(self, filename, size, checksum):
+        """Recover the original standard-mode bytes; a retry generates different ones."""
+        self._require_local_backend()
+        self._check_backends_freshness()
+        backends, local, _, _ = self._backend_state_snapshot()
+        for backend in [local, *(b for b in backends.values() if isinstance(b, _DiskBackend))]:
+            path = backend.verified_claim_path(filename, size, checksum)
+            if path:
+                return path
+        return None
+
+    def store_new_upload(self, record, source_path, published, *, claimed_checksum=None):
+        """Keep the upload source intact until all filesystem writers have joined."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._require_local_backend()
+        self._check_backends_freshness()
+        backends, local, local_id, _ = self._backend_state_snapshot()
+        filename = record.filename
+        args = (filename, source_path, record.disk_size, record.payload_checksum, published, claimed_checksum)
+        verified = set()
+
+        def write_disk(node_id, backend):
+            # The drain fence rolls back its session for a fresh read. Never run
+            # it on the request session holding the uncommitted File row.
+            with self._app.app_context():
+                if not self._try_acquire_inflight_write('files', filename, node_id):
+                    return False
+                try:
+                    backend.put_verified_file(*args)
+                    return True
+                finally:
+                    self._release_inflight_write('files', filename, node_id)
+
+        # Mounted disks are remote replicas too. Use the same policy snapshot
+        # for dispatch and tracking so no disk copy is left untracked.
+        disks = {nid: b for nid, b in backends.items() if isinstance(b, _DiskBackend)}
+        max_bytes = _remote_backup_max_bytes(fresh=True) if disks else None
+        if disks and _remote_backup_exclusion(record, max_bytes):
+            disks.clear()
+        with ThreadPoolExecutor(max_workers=max(1, len(disks))) as pool:
+            jobs = {nid: pool.submit(write_disk, nid, b) for nid, b in disks.items()}
+            local.put_verified_file(*args)
+            if local_id in backends:
+                verified.add(local_id)
+            for nid, job in jobs.items():
+                try:
+                    if job.result():
+                        verified.add(nid)
+                except FileExistsError:
+                    raise  # never queue an overwrite of an unrelated payload
+                except Exception as exc:
+                    print(f'[UPLOAD] Disk {nid} pending for {filename}: {exc}')
+        self.track_new_upload(record, verified, max_bytes=max_bytes)
+        return verified
+
+    def track_new_upload(self, record, verified, *, max_bytes=None):
+        """Record verified copies in the upload transaction; leave others retryable."""
+        self._mark_pending_replicas('file', record.filename, None, max_bytes=max_bytes)
+        db.session.flush()
+        for replica in FileReplica.query.filter_by(file_id=record.id):
+            if replica.node_id in verified:
+                replica.status = 'synced'
+                replica.size_bytes = record.disk_size
+                replica.checksum = record.payload_checksum
+                replica.checksum_verified = True
+                replica.verified_at = datetime.now(timezone.utc)
+
     def store_file(self, filename, source_path):
         """Store a file from source_path (move semantics for local).
         Always writes to local disk first, then replicates asynchronously.
@@ -81,6 +149,7 @@ class _StorageManagerFiles:
             with open(marker_path, 'wb') as f:
                 f.flush()
                 os.fsync(f.fileno())
+            _fsync_path(os.path.dirname(marker_path), kind='dir')
         except OSError as e:
             # Not raised: the DB commit already landed, so finalize must still run.
             # Without the marker a crash before finalize can only be recovered
@@ -99,6 +168,7 @@ class _StorageManagerFiles:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, meta_path)
+            _fsync_path(os.path.dirname(meta_path), kind='dir')
             return True
         except OSError as e:
             try:
@@ -119,22 +189,8 @@ class _StorageManagerFiles:
         staged_path = self._local_backend.get_path('files', filename + '.new')
         final_path = self._local_backend.get_path('files', filename)
         os.replace(staged_path, final_path)
-        # AUDIT FIX (upload/download integrity): fsync the parent directory so the
-        # rename itself survives power loss -- every other durability-sensitive
-        # path (_LocalBackend.put / put_move / put_data / put_data_atomic) already
-        # does this, and the staged-rewrite finalize did not. make_file_public /
-        # make_file_private commit the NEW payload_checksum + disk_size BEFORE
-        # calling finalize, so a power loss in that window left the DB describing
-        # the new payload while the inode still held the old one -- and
-        # queue_file_replication had already reset the remote replicas to pending
-        # with checksum=NULL, leaving no eligible failover source.
-        # The rename has already been applied and cannot be rolled back, so a
-        # failure here is logged loudly rather than raised: the caller has no
-        # corrective action, but log monitoring must see a failing disk.
-        try:
-            _fsync_path(os.path.dirname(final_path), kind='dir')
-        except OSError as e:
-            print(f'[ERROR] Could not flush directory entry after finalizing staged file {filename}: {e}')
+        # Keep both recovery sidecars on a real durability failure.
+        _fsync_path(os.path.dirname(final_path), kind='dir')
         # Clean up the .committed marker (no longer needed after successful finalize)
         marker_path = self._local_backend.get_path('files', filename + '.committed')
         try:
@@ -230,10 +286,13 @@ class _StorageManagerFiles:
         _queue_remote_delete and its callers roll back the whole delete
         transaction and retry instead of confirming a delete that never ran.
         """
-        return [
-            n.id for n in StorageNode.query.all()
-            if n.id != self._local_node_id and n.node_type != 'local'
-        ]
+        # Take shared locks in remove_node's id order before staging tombstones
+        # or deleting replicas. This current read includes draining nodes, even
+        # under REPEATABLE READ. Removal must wait for the caller's commit (and
+        # recheck its tombstones), or win first and disappear from this result.
+        nodes = (db.session.query(StorageNode.id, StorageNode.node_type)
+                 .order_by(StorageNode.id).with_for_update(read=True).all())
+        return [n.id for n in nodes if n.id != self._local_node_id and n.node_type != 'local']
 
     def reactivate_pending_remote_deletes_for_node(self, node_id, parked_min_idle=None):
         """Clear deferred-delete backoff for a node that was re-enabled.

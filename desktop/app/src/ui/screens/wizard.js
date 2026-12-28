@@ -54,8 +54,7 @@ export function mount(container, params = {}) {
   const platform = (store.version && store.version.platform) || 'linux';
   const w = {
     cfg: newSyncConfig((store.settings && store.settings.defaults) || {}, platform),
-    ignoreText: newRules(),
-    initial: 'merge',
+    rules: null,
     validation: null,
     preview: null,
     standardConfirm: '',
@@ -120,6 +119,7 @@ export function mount(container, params = {}) {
     const steps = visible();
     index = Math.max(0, Math.min(steps.length - 1, i));
     stepSeq += 1;
+    validateSeq += 1;
     const step = steps[index];
     clear(content);
     error.textContent = '';
@@ -132,6 +132,7 @@ export function mount(container, params = {}) {
   }
 
   async function next() {
+    if (nextBtn.disabled) return;
     error.textContent = '';
     setReady(false);
     const here = stepSeq;
@@ -337,6 +338,7 @@ export function mount(container, params = {}) {
           onclick: async () => {
             const p = await bridge('pickFolder', { title: 'Choose a folder to sync', defaultPath: w.cfg.local_path || undefined });
             if (!p || here !== stepSeq) return;
+            if (p !== w.cfg.local_path) w.rules = null;
             w.cfg.local_path = p;
             if (!w.nameTouched) w.cfg.name = basename(p);
             renderPath();
@@ -385,23 +387,34 @@ export function mount(container, params = {}) {
     const useDefault = w.cfg.type === 'backup'
       ? h('button', { type: 'button', class: 'rd-btn rd-btn-ghost rd-btn-sm', onclick: () => { w.backupCustom = false; go(index); } }, 'Use the default backup folder')
       : null;
+    const selected = h('p', { class: 'dk-selected' });
+    setReady(false);
     const picker = treePicker({
       mode: 'folder',
       e2ee: w.cfg.encryption === 'e2ee',
       onChange: (sel) => {
+        if (here !== stepSeq) return;
+        if (!sel) {
+          clearTimeout(timer);
+          validateSeq += 1;
+          setReady(false);
+          selected.textContent = '';
+          clear(result);
+          return;
+        }
         w.cfg.remote_folder_id = sel.id;
         w.cfg.remote_path = sel.path;
         selected.textContent = `Selected: one.gy${sel.path === '/' ? ' (top level)' : sel.path}`;
         check();
       },
     });
-    const selected = h('p', { class: 'dk-selected' });
     append(content, h('p', { class: 'dk-lead' }, hint), picker.el, selected, useDefault, result);
   }
 
   // Backups go to Backups/<device>/<folder> unless the user picks another
   // folder. The engine creates the folders (idempotently) on Continue.
   function stepBackupTarget() {
+    const here = stepSeq;
     title.textContent = 'Where the backup goes';
     const where = h('strong', { class: 'dk-path' }, '…');
     const result = h('div', { 'aria-live': 'polite' });
@@ -417,6 +430,7 @@ export function mount(container, params = {}) {
     onNext = async () => {
       fill(result, h('p', { class: 'rd-field-hint' }, 'Preparing the backup folder…'));
       const t = await rpc('syncs.backupTarget', { local_path: w.cfg.local_path, create: true });
+      if (here !== stepSeq) return false;
       w.cfg.remote_folder_id = t.folder_id;
       w.cfg.remote_path = t.path;
       const v = await validate(true);
@@ -428,27 +442,53 @@ export function mount(container, params = {}) {
   }
 
   // ---- 6. What to sync -----------------------------------------------------------------
-  function stepFilter() {
+  async function stepFilter() {
     title.textContent = 'What to sync';
+    const here = stepSeq;
+    setReady(false);
+    append(content, h('p', { class: 'rd-field-hint' }, 'Checking .onegyignore…'));
+    let original;
+    try {
+      original = await bridge('readIgnoreRules', w.cfg.local_path);
+    } catch (err) {
+      if (here === stepSeq) fill(content, callout('bad', 'alert', `Cannot read .onegyignore: ${err.message}`));
+      return;
+    }
+    if (here !== stepSeq) return;
+    const changed = w.rules && w.rules.original !== original;
+    if (!w.rules || changed) {
+      const baseline = original ?? newRules();
+      w.rules = { original, baseline, text: baseline };
+    }
+    const rules = w.rules;
     const t = w.cfg.type;
     const f = syncFilter({
-      text: w.ignoreText,
+      text: rules.text,
       type: t,
       localPath: t === 'mirror' ? '' : w.cfg.local_path,
       remoteFolderId: ['backup', 'archive'].includes(t) ? undefined : w.cfg.remote_folder_id,
       includeHidden: w.cfg.include_hidden_system,
-      onChange: (text) => { w.ignoreText = text; },
+      onChange: (text) => { if (here === stepSeq) rules.text = text; },
     });
-    append(content, f.el);
+    fill(content,
+      changed ? callout('warn', 'info', '.onegyignore changed on disk. Review the reloaded rules before continuing.') : null,
+      original !== null ? callout('accent', 'info', 'Using this folder’s existing .onegyignore. It will not be replaced unless you approve changes.') : null,
+      f.el);
+    setReady(true);
   }
 
   // ---- 7. Review: name, encryption, options, what will happen, start --------------------
-  const engineConfig = () => ({ ...w.cfg, name: w.cfg.name.trim(), ignore_rules: w.ignoreText });
-
   function stepReview() {
     title.textContent = 'Review and start';
     const cfg = w.cfg;
     const folderName = basename(cfg.local_path);
+    const rules = w.rules;
+    const edited = rules.text !== rules.baseline;
+    // Omit unchanged rules: the engine preserves the file or supplies its defaults.
+    const engineConfig = () => ({ ...cfg, name: cfg.name.trim(), ...(edited ? { ignore_rules: rules.text } : {}) });
+    const replace = edited && rules.original !== null ? h('input', { type: 'checkbox' }) : null;
+    // A destructive choice only belongs to this review of these two roots.
+    let initial = 'merge';
     const v = w.validation || {};
     const bothHaveFiles = (v.local && v.local.files > 0) && (v.remote && v.remote.files > 0) && ['two_way', 'full'].includes(cfg.type);
     const summary = h('div', { 'aria-live': 'polite' });
@@ -459,12 +499,12 @@ export function mount(container, params = {}) {
       clearTimeout(timer);
       if (here !== stepSeq) return;
       setReady(false, 'Start sync');
+      const mine = ++ticket;
       timer = setTimeout(async () => {
         if (here !== stepSeq) return;
-        const mine = ++ticket;
         fill(summary, h('p', { class: 'rd-field-hint' }, 'Working out what will change…'));
         try {
-          const p = await rpc('syncs.preview', { config: engineConfig(), initial: w.initial });
+          const p = await rpc('syncs.preview', { config: engineConfig(), initial });
           if (mine !== ticket || here !== stepSeq) return;
           w.preview = p;
           fill(summary, previewView(p));
@@ -476,7 +516,7 @@ export function mount(container, params = {}) {
     };
     const strategy = bothHaveFiles ? h('div', { class: 'dk-radio-list', role: 'radiogroup', 'aria-label': 'Both sides have files' },
       INITIAL.map(([value, label, text]) => h('label', { class: 'dk-radio' },
-        h('input', { type: 'radio', name: 'initial', value, checked: w.initial === value, onchange: () => { w.initial = value; load(0); } }),
+        h('input', { type: 'radio', name: 'initial', value, checked: initial === value, onchange: () => { initial = value; load(0); } }),
         h('span', null, h('strong', null, label), h('span', { class: 'rd-field-hint' }, text))))) : null;
 
     const name = h('input', {
@@ -515,7 +555,8 @@ export function mount(container, params = {}) {
         h('dt', null, 'Type'), h('dd', null, t.label),
         h('dt', null, 'This computer'), h('dd', { class: 'dk-path' }, cfg.local_path),
         h('dt', null, 'one.gy'), h('dd', { class: 'dk-path' }, `one.gy${cfg.remote_path === '/' ? '' : cfg.remote_path}`),
-        h('dt', null, 'What to sync'), h('dd', null, describeRules(parseRules(w.ignoreText)))),
+        h('dt', null, 'What to sync'), h('dd', null, describeRules(parseRules(rules.text)))),
+      replace ? callout('warn', 'alert', h('label', null, replace, ' Replace the existing .onegyignore in this folder with my edited rules.')) : null,
       strategy ? h('div', { class: 'rd-field' }, h('span', { class: 'rd-field-label' }, 'Both sides already have files'), strategy) : null,
       summary,
       field('Name', name),
@@ -532,8 +573,14 @@ export function mount(container, params = {}) {
       if (cfg.encryption === 'standard' && w.standardConfirm.trim() !== folderName) {
         throw new Error(`Type "${folderName}" to confirm standard encryption, or choose end-to-end encrypted.`);
       }
+      const reviewed = ticket;
+      const current = await bridge('readIgnoreRules', cfg.local_path);
+      if (here !== stepSeq || reviewed !== ticket) return false;
+      if (replace && !replace.checked) throw new Error('Approve replacing .onegyignore or go back and undo your changes.');
+      if (current !== rules.original) throw new Error('.onegyignore changed on disk. Go back to review the latest rules.');
       if (cfg.encryption === 'standard') cfg.hide_extensions = false;
-      const sync = await rpc('syncs.create', { config: engineConfig(), initial: w.initial });
+      // Validation in the engine may take time. Guard its final write too, even for defaults.
+      const sync = await rpc('syncs.create', { config: engineConfig(), initial, expected_ignore_rules: rules.original });
       store.syncs.set(sync.id, sync);
       await loadSyncs().catch(() => {});
       toast(`${sync.name} is ${backup ? 'backing up' : 'syncing'}`, 'success');
@@ -560,5 +607,5 @@ export function mount(container, params = {}) {
   }
 
   go(index);
-  return () => {};
+  return () => { stepSeq += 1; };
 }

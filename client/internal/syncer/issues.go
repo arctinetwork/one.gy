@@ -2,14 +2,15 @@ package syncer
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -76,12 +77,16 @@ func scanIssue(is scan.Issue) reconcile.Issue {
 }
 
 // issueKey identifies an open issue: kind and path, plus the side for the
-// two mass-delete questions (both have no path).
+// two mass-delete questions (both have no path). A different snapshot needs
+// a new issue ID: a client may still be displaying the old question.
 func issueKey(kind, p string, detail map[string]any) string {
 	k := kind + "|" + p
 	if kind == "mass_delete" {
 		side, _ := detail["side"].(string)
 		k += "|" + side
+	}
+	if snapshot, _ := detail["snapshot"].(string); snapshot != "" {
+		k += "|" + snapshot
 	}
 	return k
 }
@@ -195,6 +200,15 @@ func (r *Runner) Resolve(ctx context.Context, row *state.IssueRow, act, name str
 	if !hasAction(v, alias) && !hasAction(v, act) {
 		return ErrBadAction
 	}
+	if v.Detail["snapshot"] != nil {
+		open, err := r.env.Exec.DB.GetIssue(ctx, row.ID)
+		if err != nil {
+			return err
+		}
+		if open == nil || open.SyncID != r.ID || open.Detail != row.Detail {
+			return ErrBadAction
+		}
+	}
 	sync, err := r.env.Exec.DB.GetSync(ctx, r.ID)
 	if err != nil || sync == nil {
 		return orGone(err)
@@ -204,11 +218,19 @@ func (r *Runner) Resolve(ctx context.Context, row *state.IssueRow, act, name str
 		return nil // the app shows the items
 	case v.Kind == "mass_delete":
 		side, _ := v.Detail["side"].(string)
+		snapshot, _ := v.Detail["snapshot"].(string)
+		if snapshot == "" || (side != "local" && side != "remote") {
+			return ErrBadAction
+		}
 		ans := "restore"
 		if (side == "local") == (alias == "keep_local") {
 			ans = "apply" // that side's state wins: propagate its deletes
 		}
 		r.mu.Lock()
+		if r.massSets == nil {
+			r.massSets = map[string]string{}
+		}
+		r.massSets[side] = snapshot
 		if side == "local" {
 			r.massLocal = ans
 		} else {
@@ -257,8 +279,10 @@ func (r *Runner) Resolve(ctx context.Context, row *state.IssueRow, act, name str
 			return err
 		}
 	case act == "keep_both" || act == "keep_remote" || act == "keep_local":
+		id, _ := v.Detail["remote_id"].(string)
+		snapshot, _ := v.Detail["snapshot"].(string)
 		r.mu.Lock()
-		r.actions = append(r.actions, action{kind: v.Kind, path: v.Path, verb: act,
+		r.actions = append(r.actions, action{kind: v.Kind, path: v.Path, verb: act, remoteID: id, snapshot: snapshot,
 			downgrade: act == "keep_remote" && v.Kind == "integrity" && v.Message == reconcile.DowngradeMessage})
 		r.mu.Unlock()
 		r.dropSticky(v.Path)
@@ -307,22 +331,121 @@ func AddIgnoreRule(root, rel string) error {
 
 // WriteIgnoreRules validates and atomically writes the root .onegyignore.
 func WriteIgnoreRules(root, text string) error {
+	return writeIgnoreRules(root, text, localfs.Replace)
+}
+
+var ErrIgnoreRulesChanged = errors.New(".onegyignore changed on disk. Go back to review the latest rules.")
+
+// CreateIgnoreRules applies a reviewed snapshot. A nil expected means the file
+// must be absent; a nil text keeps existing rules or supplies the defaults.
+func CreateIgnoreRules(root string, text, expected *string) error {
+	if text == nil {
+		if expected != nil {
+			return checkIgnoreRules(filepath.Join(root, ignore.FileName), *expected)
+		}
+		defaults := ignore.DefaultRules()
+		text = &defaults
+	}
+	return writeIgnoreRules(root, *text, func(tmp, dst string) error {
+		if expected == nil {
+			return installIgnoreRules(tmp, dst)
+		}
+		if err := checkIgnoreRules(dst, *expected); err != nil {
+			return err
+		}
+		// A plain Replace after checking could erase a racing editor's save.
+		// Claim the old file, check what we actually moved, and never overwrite
+		// a new arrival, including when putting the original back on failure.
+		saved := filepath.Join(root, ".onegy", filepath.Base(tmp)+".previous")
+		err := localfs.RenameNoReplace(dst, saved)
+		var renameErr *os.LinkError
+		if errors.As(err, &renameErr) {
+			if errors.Is(err, os.ErrNotExist) {
+				return ErrIgnoreRulesChanged
+			}
+			return err
+		}
+		if err == nil {
+			err = checkIgnoreRules(saved, *expected)
+		}
+		if err == nil {
+			err = installIgnoreRules(tmp, dst)
+		}
+		if err != nil {
+			if restore := localfs.RenameNoReplace(saved, dst); restore != nil {
+				return fmt.Errorf("%w (could not restore the previous rules from %s: %v)", err, saved, restore)
+			}
+			return err
+		}
+		// An editor with an open handle can still write the moved file.
+		if err := checkIgnoreRules(saved, *expected); err != nil {
+			return fmt.Errorf("%w (previous rules retained at %s)", err, saved)
+		}
+		return os.Remove(saved)
+	})
+}
+
+func installIgnoreRules(tmp, dst string) error {
+	err := localfs.RenameNoReplace(tmp, dst)
+	if errors.Is(err, os.ErrExist) {
+		return ErrIgnoreRulesChanged
+	}
+	return err
+}
+
+func checkIgnoreRules(p, expected string) error {
+	st, err := localfs.Lstat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrIgnoreRulesChanged
+	}
+	if err != nil {
+		return err
+	}
+	if st.Kind != localfs.KindFile || st.Size != int64(len(expected)) {
+		return ErrIgnoreRulesChanged
+	}
+	f, err := localfs.Open(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrIgnoreRulesChanged
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if opened, err := localfs.Fstat(f); err != nil || opened != st {
+		return ErrIgnoreRulesChanged
+	}
+	b, err := io.ReadAll(io.LimitReader(f, st.Size+1))
+	if err != nil {
+		return err
+	}
+	if now, err := localfs.Lstat(p); err != nil || now != st || string(b) != expected {
+		return ErrIgnoreRulesChanged
+	}
+	return nil
+}
+
+func writeIgnoreRules(root, text string, publish func(string, string) error) error {
 	if _, errs := ignore.Parse(text); errs != nil {
 		return fmt.Errorf("%s: %v", ignore.FileName, errs[0])
 	}
-	p := filepath.Join(root, ignore.FileName)
-	tmp := filepath.Join(root, ".onegy", "tmp", "onegyignore-"+strconv.FormatInt(time.Now().UnixNano(), 10))
+	tmp := filepath.Join(root, ".onegy", "tmp", "onegyignore-"+rand.Text())
 	if err := os.MkdirAll(filepath.Dir(tmp), 0o700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(tmp, []byte(text), 0o644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
 		return err
 	}
-	if err := localfs.SyncFile(tmp); err != nil {
-		os.Remove(tmp)
+	defer os.Remove(tmp)
+	_, err = f.WriteString(text)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	return localfs.Replace(tmp, p)
+	return publish(tmp, filepath.Join(root, ignore.FileName))
 }
 
 // renameLocal renames root/rel to name in the same folder (never replacing).
@@ -360,6 +483,21 @@ func (r *Runner) ResolveAll(ctx context.Context) (int, error) {
 	return n, nil
 }
 
+func verifiedDetail(in *reconcile.Input, p string) map[string]any {
+	for _, b := range in.Base {
+		if b.RelPath != p {
+			continue
+		}
+		for i := range in.Remote.Nodes {
+			n := &in.Remote.Nodes[i]
+			if n.ID == b.RemoteID && n.NameOK && in.Local.Entries[p] != nil {
+				return reconcile.DecisionDetail(in.Local.Entries[p], n, b)
+			}
+		}
+	}
+	return nil
+}
+
 // applyActions runs the queued keep_* decisions against the current state.
 func (r *Runner) applyActions(ctx context.Context, x *exec.Executor, in *reconcile.Input, row *state.SyncRow, cfg Config) error {
 	r.mu.Lock()
@@ -369,40 +507,11 @@ func (r *Runner) applyActions(ctx context.Context, x *exec.Executor, in *reconci
 	if len(acts) == 0 {
 		return nil
 	}
-	base := map[string]*state.SyncedRow{}
-	for _, b := range in.Base {
-		base[b.RelPath] = b
+	ops := decisionOps(in, acts)
+	if len(ops) == 0 {
+		return nil
 	}
-	remote := RemotePaths(in)
-	taken := map[string]bool{}
-	for p := range in.Local.Entries {
-		taken[localfs.Key(p, in.Config.CaseSensitive)] = true
-	}
-	for _, a := range acts {
-		e := in.Local.Entries[a.path]
-		n := remote[a.path]
-		var op reconcile.Op
-		switch {
-		case a.verb == "keep_both" && e != nil:
-			op = reconcile.Op{Kind: reconcile.Conflict, From: a.path, Path: reconcile.ConflictName(in, a.path, taken), EntryKind: e.Kind, Size: e.Size,
-				Local: expectOf(e), Target: &reconcile.Expect{Absent: true}, Base: base[a.path], Reason: "keep both (user decision)"}
-		case a.verb == "keep_remote" && n != nil && n.Kind == localfs.KindFile:
-			op = reconcile.Op{Kind: reconcile.Download, Path: a.path, EntryKind: localfs.KindFile, RemoteID: n.ID, RemoteName: n.Name, Size: n.Size,
-				SHA256: n.SHA256, ContentVersion: n.ContentVersion, PayloadChecksum: n.PayloadChecksum, Local: &reconcile.Expect{Absent: true},
-				Downgrade: a.downgrade, Base: base[a.path], Reason: "keep the one.gy version (user decision)"}
-			if e != nil {
-				op.Local = expectOf(e)
-			}
-		case a.verb == "keep_local" && e != nil && e.Kind == localfs.KindFile:
-			op = reconcile.Op{Kind: reconcile.Upload, Path: a.path, EntryKind: localfs.KindFile, ParentPath: parentPath(a.path),
-				RemoteName: path.Base(a.path), Size: e.Size, SHA256: e.SHA256, Mode: e.Mode, Local: expectOf(e), Base: base[a.path],
-				Reason: "keep this computer's version (user decision)"}
-			if n != nil && n.Kind == localfs.KindFile {
-				op.RemoteID, op.RemoteName, op.ContentVersion = n.ID, n.Name, n.ContentVersion
-			}
-		default:
-			continue // the item changed meanwhile; the plan decides again
-		}
+	for _, op := range ops {
 		if err := r.one(ctx, x, op); err != nil {
 			return err
 		}
@@ -414,6 +523,68 @@ func (r *Runner) applyActions(ctx context.Context, x *exec.Executor, in *reconci
 	}
 	*in = *nin
 	return nil
+}
+
+func decisionOps(in *reconcile.Input, acts []action) []reconcile.Op {
+	var ops []reconcile.Op
+	base := map[string]*state.SyncedRow{}
+	for _, b := range in.Base {
+		base[b.RelPath] = b
+	}
+	remote := map[string]*reconcile.RemoteNode{}
+	for i := range in.Remote.Nodes {
+		n := &in.Remote.Nodes[i]
+		remote[n.ID] = n
+	}
+	// Recompute the planner's mappings, including duplicate suffixes. If
+	// the issue no longer applies, a stale answer must not mutate anything.
+	current := map[string]bool{}
+	for _, is := range reconcile.Reconcile(in).Issues {
+		current[issueKey(is.Kind, is.Path, is.Detail)] = true
+	}
+	taken := map[string]bool{}
+	for p := range in.Local.Entries {
+		taken[localfs.Key(p, in.Config.CaseSensitive)] = true
+	}
+	for _, a := range acts {
+		e := in.Local.Entries[a.path]
+		n := remote[a.remoteID]
+		if a.snapshot == "" || n == nil || !n.NameOK || n.Kind != localfs.KindFile || in.Local.IsStalled(a.path) {
+			continue
+		}
+		detail := reconcile.DecisionDetail(e, n, base[a.path])
+		if detail["snapshot"] != a.snapshot {
+			continue
+		}
+		if a.kind == "integrity" && !a.downgrade {
+			if b := base[a.path]; b == nil || b.RemoteID != n.ID || e == nil {
+				continue
+			}
+		} else if !current[issueKey(a.kind, a.path, detail)] {
+			continue
+		}
+		var op reconcile.Op
+		switch {
+		case a.verb == "keep_both" && e != nil:
+			op = reconcile.Op{Kind: reconcile.Conflict, From: a.path, Path: reconcile.ConflictName(in, a.path, taken), EntryKind: e.Kind, Size: e.Size,
+				Local: expectOf(e), Target: &reconcile.Expect{Absent: true}, Base: base[a.path], Reason: "keep both (user decision)"}
+		case a.verb == "keep_remote":
+			op = reconcile.Op{Kind: reconcile.Download, Path: a.path, EntryKind: localfs.KindFile, RemoteID: n.ID, RemoteName: n.Name, Size: n.Size,
+				SHA256: n.SHA256, ContentVersion: n.ContentVersion, PayloadChecksum: n.PayloadChecksum, Local: &reconcile.Expect{Absent: true},
+				Downgrade: a.downgrade, Base: base[a.path], Reason: "keep the one.gy version (user decision)"}
+			if e != nil {
+				op.Local = expectOf(e)
+			}
+		case a.verb == "keep_local" && e != nil && e.Kind == localfs.KindFile:
+			op = reconcile.Op{Kind: reconcile.Upload, Path: a.path, EntryKind: localfs.KindFile, ParentPath: parentPath(a.path),
+				RemoteID: n.ID, RemoteName: n.Name, ContentVersion: n.ContentVersion, Size: e.Size, SHA256: e.SHA256,
+				Mode: e.Mode, Local: expectOf(e), Base: base[a.path], Reason: "keep this computer's version (user decision)"}
+		default:
+			continue // the item changed meanwhile; the plan decides again
+		}
+		ops = append(ops, op)
+	}
+	return ops
 }
 
 func expectOf(e *scan.Entry) *reconcile.Expect {
@@ -432,7 +603,7 @@ func parentPath(p string) string {
 }
 
 // RemotePaths maps the remote subtree onto local paths by name (no clash
-// handling: used for user decisions on one path and for verify).
+// handling: not suitable for resolving user decisions).
 func RemotePaths(in *reconcile.Input) map[string]*reconcile.RemoteNode {
 	names := localfs.NamesFor(in.Config.FSKind)
 	byID := map[string]*reconcile.RemoteNode{}

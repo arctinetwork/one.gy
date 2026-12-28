@@ -16,6 +16,7 @@ const { isMainFrameOf, SETTINGS_SCREENS } = require('./window');
 const { normalizeServerUrl, applyPatch } = require('./settings-store');
 const { isUiUrl } = require('./protocol');
 const { removeSync } = require('./remove-sync');
+const { readIgnoreRules } = require('./read-ignore-rules');
 const { cleanInset, isSitePath } = require('./site-nav');
 const {
   UI_METHODS, POPOVER_METHODS, SLOW_METHODS, SLOW_TIMEOUT_MS, HWND_METHODS, pickedFiles, mayUsePaths,
@@ -103,6 +104,7 @@ function registerIpc({
     return settings.set(patch).settings;
   });
   handle('app:probeServer', (url) => probeServer(url));
+  handle('app:readIgnoreRules', readIgnoreRules);
 
   handle('app:pickFolder', async (opts) => {
     const o = isPlainObject(opts) ? opts : {};

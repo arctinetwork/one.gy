@@ -127,6 +127,34 @@ func start(t *testing.T) (*rpcClient, *fakeserver.Server, string) {
 	return dial(t, sock), srv, stateDir
 }
 
+func TestRemoteListPages(t *testing.T) {
+	rc, srv, _ := start(t)
+	id := srv.AddFolder(nil, "Work")
+	srv.AddFolder(&id, "Z")
+	srv.AddFolder(&id, "a")
+	srv.AddFile(&id, "one", []byte("1"))
+	srv.AddFile(&id, "two", []byte("2"))
+	rc.ok("account.authorize", map[string]any{"server": srv.URL, "username": "carol", "password": "pw", "device_name": "PC"})
+	first := rc.ok("remote.list", map[string]any{"folder_id": id, "limit": 3})
+	folders := first["folders"].([]any)
+	if first["next_offset"] != 3.0 || len(folders) != 2 || folders[0].(map[string]any)["name"] != "a" || len(first["files"].([]any)) != 1 || first["files"].([]any)[0].(map[string]any)["name"] != "one" {
+		t.Fatalf("first page: %v", first)
+	}
+	last := rc.ok("remote.list", map[string]any{"folder_id": id, "limit": 3, "offset": first["next_offset"]})
+	if last["next_offset"] != nil || len(last["folders"].([]any)) != 0 || len(last["files"].([]any)) != 1 || last["files"].([]any)[0].(map[string]any)["name"] != "two" {
+		t.Fatalf("last page: %v", last)
+	}
+	only := rc.ok("remote.list", map[string]any{"folder_id": id, "limit": 2, "folders_only": true})
+	if only["next_offset"] != nil || len(only["folders"].([]any)) != 2 || len(only["files"].([]any)) != 0 {
+		t.Fatalf("folders only: %v", only)
+	}
+	for _, params := range []map[string]any{{"limit": 0}, {"limit": 10001}, {"limit": 1, "offset": -1}, {"offset": 1}} {
+		if _, err := rc.call("remote.list", params); errCode(err) != "validation_failed" {
+			t.Fatalf("accepted %v: %v", params, err)
+		}
+	}
+}
+
 func TestEngineFlow(t *testing.T) {
 	rc, srv, stateDir := start(t)
 	rc.ok("engine.subscribe", nil)

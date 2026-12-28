@@ -81,6 +81,35 @@ func (s *DB) PutSync(ctx context.Context, r *SyncRow) error {
 	return err
 }
 
+// SetSyncState records only runner-owned progress. A late result cannot
+// overwrite a pause or recreate a removed sync.
+func (s *DB) SetSyncState(ctx context.Context, id, st, syncedAt string) (bool, error) {
+	res, err := s.ExecContext(ctx, `UPDATE sync SET state = ?, last_synced_at = COALESCE(NULLIF(?, ''), last_synced_at)
+		WHERE id = ? AND paused = 0`, st, syncedAt, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n != 0, err
+}
+
+// UpdateSyncConfig changes only editable settings and returns the current
+// row, including any progress or pause committed during validation.
+func (s *DB) UpdateSyncConfig(ctx context.Context, r *SyncRow) (*SyncRow, error) {
+	return scanSync(s.QueryRowContext(ctx, `UPDATE sync SET name = ?, type = ?, config_json = ?
+		WHERE id = ? RETURNING `+syncCols, r.Name, r.Type, r.Config, r.ID))
+}
+
+// SetSyncPaused returns the changed sync, or nil if unchanged or removed.
+func (s *DB) SetSyncPaused(ctx context.Context, id string, pause bool) (*SyncRow, error) {
+	r, err := scanSync(s.QueryRowContext(ctx, `UPDATE sync SET paused = ?, state = CASE WHEN ? THEN 'paused' ELSE 'scanning' END
+		WHERE id = ? AND (paused <> ? OR (? AND state GLOB 'paused_until:*')) RETURNING `+syncCols, pause, pause, id, pause, pause))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return r, err
+}
+
 // DeleteSync removes a sync and (by cascade) its journal, issues and base state.
 func (s *DB) DeleteSync(ctx context.Context, id string) error {
 	_, err := s.ExecContext(ctx, `DELETE FROM sync WHERE id = ?`, id)

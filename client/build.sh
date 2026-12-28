@@ -19,7 +19,7 @@
 #  project tree. Losing it means clients built with it stop self-updating
 #  (reinstall with /cli.sh).
 #
-#  Requires: Go 1.22+ in PATH
+#  Requires: Go 1.27+ in PATH (see go.mod)
 ###############################################################################
 
 set -euo pipefail
@@ -272,18 +272,22 @@ PY
 # manifest last. An interrupted generation therefore leaves the old manifest
 # pointing at mismatched binaries and clients fail closed instead of installing
 # a mixed build. This works on both Linux and Darwin build hosts.
+# Only public downloads are published here. mktemp creates private files
+# even when the service reading them runs under a different account.
+umask 022
 mkdir -p "$OUTDIR"
 for target in "${TARGETS[@]}"; do
     PLATFORM="${target%/*}-${target#*/}"
     mkdir -p "$OUTDIR/$PLATFORM"
     PUBLISH_TMP="$(mktemp "$OUTDIR/$PLATFORM/.onegy.XXXXXX")"
     cp "$STAGING/$PLATFORM/onegy" "$PUBLISH_TMP"
-    chmod +x "$PUBLISH_TMP"
+    chmod 755 "$PUBLISH_TMP"
     mv "$PUBLISH_TMP" "$OUTDIR/$PLATFORM/onegy"
     PUBLISH_TMP=""
 done
 PUBLISH_TMP="$(mktemp "$OUTDIR/.manifest.XXXXXX")"
 cp "$STAGING/manifest.json" "$PUBLISH_TMP"
+chmod 644 "$PUBLISH_TMP"
 mv "$PUBLISH_TMP" "$OUTDIR/manifest.json"
 PUBLISH_TMP=""
 

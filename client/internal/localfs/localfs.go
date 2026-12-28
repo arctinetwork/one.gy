@@ -6,15 +6,13 @@
 package localfs
 
 import (
-	"errors"
+	"crypto/rand"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -139,40 +137,29 @@ func InsertSuffix(name, suffix string) string {
 	return name[:i] + suffix + name[i:]
 }
 
-// MoveToDebris moves root/rel into root/.onegy/debris/<day>/rel (same volume,
-// atomic, never overwriting: a taken name gets " (2)", " (3)", ...; when a
-// file already sits where rel needs a folder, the next bucket <day>-2, <day>-3,
-// ... is used). It returns the debris path relative to root, '/'-separated.
-func MoveToDebris(root, rel string, day time.Time) (string, error) {
-	src := filepath.Join(root, filepath.FromSlash(rel))
-	for b := 1; b <= 1000; b++ {
-		bucket := day.Format("2006-01-02")
-		if b > 1 {
-			bucket += "-" + strconv.Itoa(b)
-		}
-		dstRel := path.Join(".onegy", "debris", bucket, rel)
-		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(path.Dir(dstRel))), 0o700); err != nil {
-			if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, fs.ErrExist) {
-				continue
-			}
-			return "", err
-		}
-		dir, name := path.Split(dstRel)
-		for n := 1; n <= 10000; n++ {
-			cand := dstRel
-			if n > 1 {
-				cand = dir + InsertSuffix(name, " ("+strconv.Itoa(n)+")")
-			}
-			err := RenameNoReplace(src, filepath.Join(root, filepath.FromSlash(cand)))
-			if err == nil {
-				return cand, nil
-			}
-			if !errors.Is(err, fs.ErrExist) {
-				return "", err
-			}
-		}
+// DebrisPath gives each move a private bucket, even after a DB rebuild. A
+// later move of dir/file must never put it inside a previously deleted dir.
+func DebrisPath(rel string, day time.Time) string {
+	return path.Join(".onegy", "debris", day.Format("2006-01-02")+"-op-"+rand.Text(), rel)
+}
+
+// MoveToDebrisAt uses the exact root-relative destination saved in the journal.
+func MoveToDebrisAt(root, rel, dstRel string) error {
+	if rel == "." || !fs.ValidPath(rel) || !filepath.IsLocal(filepath.FromSlash(rel)) ||
+		!fs.ValidPath(dstRel) || !strings.HasPrefix(dstRel, ".onegy/debris/") || path.Dir(dstRel) == ".onegy/debris" {
+		return fs.ErrInvalid
 	}
-	return "", errors.New("debris: no free name")
+	dst := filepath.Join(root, filepath.FromSlash(dstRel))
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	return RenameNoReplace(filepath.Join(root, filepath.FromSlash(rel)), dst)
+}
+
+// MoveToDebris returns the chosen debris path relative to root, '/'-separated.
+func MoveToDebris(root, rel string, day time.Time) (string, error) {
+	dst := DebrisPath(rel, day)
+	return dst, MoveToDebrisAt(root, rel, dst)
 }
 
 // QuietPeriod is how long a changed file must stay unchanged before it is

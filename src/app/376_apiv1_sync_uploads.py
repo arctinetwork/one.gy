@@ -60,7 +60,10 @@ def _sync_busy(message='Server busy, try again later'):
 
 def _sync_uploaded_node(file):
     """The node an upload answers with: plus where its remote copy stands."""
-    return {**_sync_file_node(file), 'backup_status': _file_backup_status(file)}
+    node = _sync_file_node(file)
+    if g.device.platform in _PHOTO_BACKUP_ENDPOINTS:
+        return node
+    return {**node, 'backup_status': _file_backup_status(file)}
 
 
 def _sync_existing_response(file):
@@ -111,7 +114,13 @@ def _sync_parse_spec(data):
     _wrap, error = _sync_folder_link_wrap(data)
     if error:
         return None, error
+    require_version = data.get('require_version', False)
+    if require_version is not False and require_version is not True and require_version not in ('true', 'false'):
+        return None, _sync_error(400, 'bad_request', 'require_version must be boolean', field='require_version')
     spec = {key: data.get(key) or None for key in _SYNC_META_KEYS}
+    spec['require_version'] = require_version is True or require_version == 'true'
+    if spec['require_version'] and not data.get('replace_file_id'):
+        return None, _sync_error(400, 'bad_request', 'require_version requires a replace', field='require_version')
     spec.update(upload_id=upload_id, mode=mode, folder_id=folder_id or None,
                 replace_file_id=data.get('replace_file_id') or None,
                 base_content_version=base_version, file_id=data.get('file_id') or None)
@@ -210,8 +219,8 @@ def _sync_file_id_taken(file_id, session_id=None, disk_size=None):
     """_sync_file_id_ever_used(), except for what a crashed or failed publish of this
     very session left under the id it had claimed. The claim (file_id_claimed_at) was
     committed under the file's rewrite lock when nothing had used the id, and keeps
-    every other upload off it, so a payload of the right size, or a tombstone newer
-    than the claim and queued with no live row, can only be its own. Rows, retired
+    every other upload off it. Size is only a precheck: the publisher verifies
+    every existing copy against the session's recorded digest. Rows, retired
     ids, replicas and anything older stay proof of another file."""
     import stat as stat_mod
     claims = SyncUploadSession.query.filter(
@@ -331,6 +340,37 @@ def _sync_commit_payload(spec, payload_path, sums, thumbnail_part=None, thumbnai
     return _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
 
 
+def _sync_claim_upload(spec, payload_path, disk_size, content_hash, payload_checksum):
+    """Under the upload-key and rewrite locks, pin the bytes before any publisher runs."""
+    session = SyncUploadSession.query.filter_by(
+        id=spec['session_id'], user_id=g.api_user.id, upload_id=spec['upload_id'],
+        file_id=spec['file_id'], mode=spec['mode'], state='open', replace_file_id=None).first()
+    if session is None:
+        raise FileExistsError('Upload claim no longer belongs to this session')
+    meta = json.loads(session.meta_json or '{}')
+    prior = None
+    if session.file_id_claimed_at is not None:
+        # Older claims without both digests cannot attest to leftover bytes.
+        prior = meta.get('publish_checksum')
+        if (not isinstance(prior, str) or not _SYNC_SHA256_RE.fullmatch(prior)
+                or meta.get('publish_content_hash') != content_hash):
+            raise FileExistsError('Cannot verify the previous upload claim')
+        if prior != payload_checksum:
+            if session.mode != 'standard':
+                raise FileExistsError('Upload payload changed')
+            # Rebuilding a standard upload yields different ciphertext. If even
+            # one copy survived, use that exact generation for every target.
+            source = storage.claimed_upload_source(f'{session.file_id}.enc', disk_size, prior)
+            if source:
+                payload_path, payload_checksum = source, prior
+    else:
+        session.file_id_claimed_at = datetime.now(timezone.utc)
+    meta.update(publish_content_hash=content_hash, publish_checksum=payload_checksum)
+    session.meta_json = json.dumps(meta)
+    db.session.commit()
+    return payload_path, payload_checksum, prior
+
+
 def _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce):
     size, disk_size, content_hash, payload_checksum = sums
     uid = g.api_user.id
@@ -353,11 +393,15 @@ def _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
             return _sync_busy(), None
         if not db.session.get(User, uid).has_storage_available(disk_size):
             return _sync_error(413, 'quota_exceeded', 'Storage limit exceeded'), None
+        claimed_checksum = None
         if session_id:
-            # From here a crash can leave traces under file_id; see _sync_file_id_taken().
-            SyncUploadSession.query.filter_by(id=session_id, state='open', file_id_claimed_at=None).update(
-                {'file_id_claimed_at': datetime.now(timezone.utc)}, synchronize_session=False)
-            db.session.commit()
+            try:
+                payload_path, payload_checksum, claimed_checksum = _sync_claim_upload(
+                    spec, payload_path, disk_size, content_hash, payload_checksum)
+            except FileExistsError:
+                return _sync_error(409, 'conflict', 'Cannot verify upload claim', field='file_id'), None
+            except OSError:
+                return _sync_busy('Cannot verify previous upload copies, try again later'), None
         file_record = File(
             id=file_id,
             orig_name=f'encrypted_{file_id[:8]}{spec["stored_extension"] or ""}' if is_e2e else spec['name'],
@@ -389,10 +433,12 @@ def _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
         try:
             outcome, row = _commit_new_upload(file_record, payload_path, uid, {'registered_user_id': uid},
                                               thumbnail_part=thumbnail_part, thumbnail_nonce=thumbnail_nonce,
-                                              log_prefix='SYNC-UPLOAD')
+                                              log_prefix='SYNC-UPLOAD', claimed_checksum=claimed_checksum)
+        except FileExistsError:
+            return _sync_error(409, 'conflict', 'file_id is already taken', field='file_id'), None
         except _IdempotencyIntegrityError as e:
             # A concurrent upload took the proposed file_id after the check above.
-            if 'primary' not in str(getattr(e, 'orig', e)).lower():
+            if not _matches_duplicate_key(e, {'primary': 'file.id'}):
                 raise
             return _sync_error(409, 'conflict', 'file_id is already taken', field='file_id'), None
     finally:
@@ -434,10 +480,15 @@ def _sync_replace_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce
         error = _sync_replace_error(file, spec)
         if error:
             return error, None
+        if _staged_rewrite_pending(file):
+            return _sync_busy(_REWRITE_PENDING_ERROR), None
         delta = disk_size - _quota_bytes_for_file(file)
         if delta > 0 and not db.session.get(User, uid).has_storage_available(delta):
             return _sync_error(413, 'quota_exceeded', 'Storage limit exceeded'), None
-        version = _snapshot_file_version(file, disk_size)
+        required = spec.get('require_version', False)
+        version = _snapshot_file_version(file, disk_size, required=required)
+        if required and version is None:
+            return _sync_error(409, 'version_unavailable', 'Cannot preserve the current version; file unchanged'), None
         filename = file.filename
         try:
             storage.store_file_staged(filename, payload_path)
@@ -472,7 +523,8 @@ def _sync_replace_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce
             storage.rollback_staged_file(filename)
             _file_version_discard(version)
             raise
-        _finish_committed_rewrite(filename, file_id, version, 'SYNC REPLACE')
+        if not _finish_committed_rewrite(filename, file_id, version, 'SYNC REPLACE'):
+            return _sync_busy(_REWRITE_PENDING_ERROR), None
         _sync_publish_replaced_thumbnail(file, thumbnail_part, thumbnail_nonce)
     finally:
         _release_lifecycle_lock(lifecycle_lock)
@@ -625,6 +677,8 @@ def _sync_committed_session_response(session):
     file = _sync_load_owned_file(session.committed_file_id) if session.committed_file_id else None
     if not file:
         return _sync_error(404, 'not_found', 'The uploaded file no longer exists')
+    if session.replace_file_id and _staged_rewrite_pending(file):
+        return _sync_busy(_REWRITE_PENDING_ERROR)
     return _sync_existing_response(file)
 
 
@@ -677,7 +731,7 @@ def apiv1_sync_upload_session_create():
         return _sync_error(400, 'bad_request', 'chunk_count must be at least 1', field='chunk_count')
     # Streaming clients do not know the digest yet: they may send it with complete.
     cipher_sha256 = body.get('cipher_sha256')
-    if cipher_sha256 is None:
+    if cipher_sha256 is None and g.device.platform not in _PHOTO_BACKUP_ENDPOINTS:
         cipher_sha256 = ''
     elif not isinstance(cipher_sha256, str) or not _SYNC_SHA256_RE.fullmatch(cipher_sha256.lower()):
         return _sync_error(400, 'bad_request', 'cipher_sha256 must be a SHA-256 hex digest', field='cipher_sha256')
@@ -731,6 +785,8 @@ def apiv1_sync_upload_session_create():
                         session.header_b64, session.chunk_count, int(session.cipher_size)) != (
                         header_b64, chunk_count, cipher_size):
                     return _sync_error(409, 'conflict', 'This upload_id has an open session for different content')
+                if spec['require_version'] and not _sync_session_spec(session).get('require_version'):
+                    return _sync_error(409, 'version_unavailable', 'Existing session does not require versioning')
                 return jsonify(_sync_session_json(session))
             # Aborted or expired: start over under the same upload_id.
             stale_id = session.id
@@ -765,7 +821,8 @@ def apiv1_sync_upload_session_create():
             disk_lock = _acquire_upload_disk_lock()
             if disk_lock is None:
                 return _sync_busy()
-            error = _upload_disk_error(cipher_size + _upload_stored_size(spec['mode'], cipher_size))
+            copies = 1 if spec['replace_file_id'] else 2
+            error = _upload_disk_error(cipher_size + copies * _upload_stored_size(spec['mode'], cipher_size))
             if error:
                 return error
 
@@ -774,7 +831,7 @@ def apiv1_sync_upload_session_create():
                 file_id=spec['file_id'] or str(uuid.uuid4()), folder_id=spec['folder_id'],
                 replace_file_id=spec['replace_file_id'], base_content_version=spec['base_content_version'],
                 mode=spec['mode'], chunk_count=chunk_count, cipher_size=cipher_size, cipher_sha256=cipher_sha256,
-                header_b64=header_b64, meta_json=json.dumps({key: spec[key] for key in _SYNC_META_KEYS}),
+                header_b64=header_b64, meta_json=json.dumps({key: spec[key] for key in (*_SYNC_META_KEYS, 'require_version')}),
                 parts_received='[]', expires_at=_sync_session_expiry(), state='open')
             db.session.add(session)
             db.session.commit()
@@ -806,6 +863,8 @@ def apiv1_sync_upload_session_status(session_id):
         data.update(state='finalizing', error=None)
     elif session.state == 'committed':
         file = _sync_load_owned_file(session.committed_file_id) if session.committed_file_id else None
+        if file and session.replace_file_id and _staged_rewrite_pending(file):
+            return _sync_busy(_REWRITE_PENDING_ERROR)
         data['node'] = _sync_uploaded_node(file) if file else None
     return jsonify(data)
 
@@ -974,7 +1033,8 @@ def apiv1_sync_upload_complete(session_id):
         finally:
             _upload_end_build(SyncUploadSession, sid)
 
-    if body.get('async') is not True:
+    # Photo receipts require the authenticated request's scoped upload.
+    if body.get('async') is not True or g.device.platform in _PHOTO_BACKUP_ENDPOINTS:
         return _sync_with_upload_key(session.upload_id, work)
     resp = _upload_run_complete(SyncUploadSession, session.id, _upload_session_scope(session), work,
                                 user_id=g.api_user.id, device_id=g.device.id)

@@ -290,7 +290,7 @@ def upload():
             total_zip_size, upload_content_hash, upload_payload_checksum = _upload_zip_and_encrypt(
                 saved_file_paths, total_files, temp_dir, temp_encrypted_path, progress_id)
 
-        # Compute actual on-disk size (encrypted) before moving to final location
+        # The verified publisher keeps this source until the local copy is durable.
         upload_disk_size = os.path.getsize(temp_encrypted_path)
 
         # Repeat the authoritative lookup immediately before quota work, payload
@@ -328,6 +328,9 @@ def upload():
                 return _resp, 503
 
         if not registered_user:
+            disk_error = _upload_disk_error(upload_disk_size, guest=True)
+            if disk_error:
+                return disk_error
             _cap_error, guest_temp_cap_lock = _upload_guest_cap_finalize(upload_disk_size, progress_id)
             if _cap_error is not None:
                 return _cap_error
@@ -343,7 +346,7 @@ def upload():
             print(f'[UPLOAD] Individual files: {[f"{name} ({size} B)" for name, size in individual_file_sizes]}')
         print(f'[UPLOAD] Total files: {total_files}, Total size: {total_size} B, Total zip size: {total_zip_size} B, Disk size: {upload_disk_size} B')
 
-        # Store file via StorageManager (move semantics for local, put for remote)
+        # Publish verified copies via StorageManager.
         set_upload_progress(progress_id, 'finalizing', 100)
 
         orig_name = f'files_{total_files}.zip' if total_files > 1 else sanitize_plaintext_name(saved_file_paths[0][2] if saved_file_paths else 'upload.zip')

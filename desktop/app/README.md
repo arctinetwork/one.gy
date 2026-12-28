@@ -55,7 +55,9 @@ npm run dist                          # engine + installers for this OS into dis
 node scripts/dist.js --linux deb rpm  # some Linux targets (rpm needs rpmbuild)
 ```
 
-The version comes from `../VERSION` (`package.json` keeps `0.0.0-dev`).
+The version comes from `../../client/VERSION` (`package.json` keeps `0.0.0-dev`).
+Release CI accepts stable `major.minor.patch` versions on `main` and verifies both update feeds against the packaged files.
+Only `arctinetwork/one.gy` publishes releases, on a change to `client/VERSION` or a manual run on `main`. An existing tag is never replaced.
 `scripts/dist.js` builds each Linux target in its own electron-builder run and
 merges their `*-linux.yml` (see `electron-builder.yml` for why). Release builds
 run in `.github/workflows/desktop-release.yml`:

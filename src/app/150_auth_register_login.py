@@ -380,7 +380,7 @@ def register():
         create_welcome_folder(user)
         
         # Set flag so notification system can detect fresh registration after login
-        session['just_registered'] = True
+        session['just_registered'] = str(user.id)
         
         if is_ajax:
             return jsonify({'success': True, 'redirect': url_for('login')})
@@ -997,7 +997,7 @@ def login():
             # Preserve guest session ID if it exists
             _clear_failed_login(normalized_login_user)
             old_guest_id = session.get('user_id')
-            was_just_registered = session.get('just_registered', False)
+            was_just_registered = session.get('just_registered') == str(user.id)
             
             # Clear old session to prevent session fixation
             session.clear()
@@ -1021,7 +1021,7 @@ def login():
             session.pop('_session_notif_dismissed', None)
             session.pop('_session_notif_active', None)
             if was_just_registered:
-                session['just_registered'] = True
+                session['just_registered'] = str(user.id)
             
             print(f'[AUTH] User logged in: {username}')
             

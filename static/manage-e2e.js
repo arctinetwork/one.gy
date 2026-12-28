@@ -158,10 +158,22 @@ window.ManageModalE2E = function(m) {
     return formData
   }
 
-  function _postForm(url, formData) {
+  function _conversionRevision(response, ...metadata) {
+    const revision = response.headers.get('X-File-Revision')
+    if (!/^[a-f0-9]{64}$/.test(revision || '')) throw new Error('MISSING FILE REVISION. REFRESH AND TRY AGAIN')
+    // The name and key can come from a modal or listing fetched before the bytes.
+    if (metadata.some(info => info.revision && info.revision !== revision)) {
+      throw new Error('FILE CHANGED DURING CONVERSION. REFRESH AND TRY AGAIN')
+    }
+    return revision
+  }
+
+  function _postForm(url, formData, revision) {
+    const headers = { 'X-Requested-With': 'XMLHttpRequest' }
+    if (revision) headers['X-File-Revision'] = revision
     return fetch(url, {
       method: 'POST',
-      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      headers,
       body: formData
     })
   }
@@ -238,6 +250,7 @@ window.ManageModalE2E = function(m) {
 
     const dlResp = await fetch(`/file/${target.id}/preview`)
     if (!dlResp.ok) throw new Error('FAILED TO DOWNLOAD FILE')
+    const revision = _conversionRevision(dlResp, target)
     // A Blob (not an ArrayBuffer) lets encryptFileData stream it in slices.
     const plainData = await dlResp.blob()
     // AUDIT FIX: make-private replaces the only copy, so a short download must stop here.
@@ -271,7 +284,7 @@ window.ManageModalE2E = function(m) {
     updateReencryptToast(t, 'UPLOADING ENCRYPTED FILE...', 60)
 
     const formData = _makePrivateForm(encryptedData, wrappedKey, encThumb, encNameData, target.name)
-    const makeResp = await _postForm(`/f/${target.id}/make-private`, formData)
+    const makeResp = await _postForm(`/f/${target.id}/make-private`, formData, revision)
     if (!makeResp.ok) {
       const err = await makeResp.json().catch(() => ({}))
       throw new Error(err.error || `FAILED TO ENCRYPT FILE (HTTP ${makeResp.status})`)
@@ -339,8 +352,9 @@ window.ManageModalE2E = function(m) {
 
     updateReencryptToast(t, 'DOWNLOADING ENCRYPTED FILE...', 20, realName)
 
-    const encResp = await fetch(`/f/${target.id}/encrypted`)
+    const encResp = await fetch(`/f/${target.id}/encrypted?preview=1`)
     if (!encResp.ok) throw new Error('FAILED TO DOWNLOAD ENCRYPTED FILE')
+    const revision = _conversionRevision(encResp, target, keyInfo)
 
     // Each chunk decrypts as soon as it has downloaded.
     const fileKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(keyInfo.encrypted_file_key, keyInfo.file_key_nonce, masterKey)
@@ -351,7 +365,7 @@ window.ManageModalE2E = function(m) {
 
     updateReencryptToast(t, 'RE-ENCRYPTING ON SERVER...', 60)
 
-    const makeResp = await _postForm(`/f/${target.id}/make-public`, _makePublicForm(decrypted, realName))
+    const makeResp = await _postForm(`/f/${target.id}/make-public`, _makePublicForm(decrypted, realName), revision)
     if (!makeResp.ok) {
       const err = await makeResp.json().catch(() => ({}))
       throw new Error(err.error || 'FAILED TO DECRYPT FILE')
@@ -654,6 +668,7 @@ window.ManageModalE2E = function(m) {
       console.error(`[MANAGE MODAL] Failed to download ${fileInfo.name}`)
       return result
     }
+    const revision = _conversionRevision(dlResp, fileInfo)
     const plainData = await dlResp.blob()
     if (_sizeMismatch(plainData, fileInfo)) {
       console.error(`[MANAGE MODAL] Incomplete download of ${fileInfo.name}: ${plainData.size} of ${fileInfo.size} bytes`)
@@ -673,7 +688,7 @@ window.ManageModalE2E = function(m) {
 
     const nameRes = await OneGyCrypto.encryptFileName(fileInfo.name, fileKey)
     const formData = _makePrivateForm(encryptedData, wrappedKey, encThumb, nameRes, fileInfo.name)
-    const makeResp = await _postForm(`/f/${fileInfo.id}/make-private`, formData)
+    const makeResp = await _postForm(`/f/${fileInfo.id}/make-private`, formData, revision)
 
     if (!makeResp.ok) {
       console.error(`[MANAGE MODAL] make-private failed for ${fileInfo.name}`)
@@ -799,15 +814,16 @@ window.ManageModalE2E = function(m) {
   // One file of a folder batch; true when the server accepted the plaintext.
   // The wrapped file key is the listing's (_decryptFolderFileNames checked it).
   async function _decryptFolderFile(fileInfo, masterKey) {
-    const encResp = await fetch(`/f/${fileInfo.id}/encrypted`)
+    const encResp = await fetch(`/f/${fileInfo.id}/encrypted?preview=1`)
     if (!encResp.ok) {
       console.error(`[MANAGE MODAL] Failed to download ${fileInfo.name}`)
       return false
     }
+    const revision = _conversionRevision(encResp, fileInfo)
     const fileKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(fileInfo.encrypted_file_key, fileInfo.file_key_nonce, masterKey)
     const decrypted = await OneGyCrypto.decryptResponse(encResp, fileKey)
 
-    const makeResp = await _postForm(`/f/${fileInfo.id}/make-public`, _makePublicForm(decrypted, fileInfo.name))
+    const makeResp = await _postForm(`/f/${fileInfo.id}/make-public`, _makePublicForm(decrypted, fileInfo.name), revision)
     if (!makeResp.ok) {
       console.error(`[MANAGE MODAL] make-public failed for ${fileInfo.name}`)
       return false

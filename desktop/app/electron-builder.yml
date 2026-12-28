@@ -24,7 +24,7 @@ extraResources:
 asar: true
 publish:
   provider: generic
-  url: https://github.com/tifuck/one.gy/releases/latest/download
+  url: https://github.com/arctinetwork/one.gy/releases/latest/download
 generateUpdatesFilesForAllChannels: true
 electronFuses:
   runAsNode: false

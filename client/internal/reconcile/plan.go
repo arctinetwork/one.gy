@@ -40,7 +40,7 @@ type run struct {
 	localDests    map[string]bool // keys of planned local destinations
 	vacated       map[string]bool // keys of local paths planned to be moved away
 	trashedNew    []string        // new remote folders trashed by local_source
-	newDeletes    map[int]bool    // indexes of ops deleting items no base row covers (mirror, initial source)
+	newDeletes    map[int]bool    // indexes of initial-source remote deletes with no base row
 
 	localMoves, remoteMoves []move
 
@@ -203,7 +203,8 @@ func Reconcile(in *Input) *Plan {
 	}
 	r.decideNew(newLocal, newRemote)
 	r.finish()
-	return &Plan{Ops: order(r.ops), Issues: r.issues}
+	r.guardRemoteTrash()
+	return &Plan{Ops: order(r.ops, !r.k.up), Issues: r.issues}
 }
 
 // baseItems pairs every synced row with its current local entry and remote node.
